@@ -15,6 +15,8 @@ rem ---- Settings for this machine: edit these lines ------------------
 set "MODEL_PATH_FILE=%~dp0model_path.txt"
 set "PORT=8003"
 set "IDLE_RESET_SECS=3600"
+set "UNIFIED_DECODE_GRAPH=1"
+set "PREFILL_CHUNK=1024"
 rem -------------------------------------------------------------------
 
 if not exist "%MODEL_PATH_FILE%" (
@@ -92,7 +94,7 @@ echo Starting Lumine 2 Server - NVFP4 low-memory preset
 echo   python      : %PYTHON%
 echo   model       : %MODEL_PATH%
 echo   launcher    : %LAUNCHER%
-echo   preset      : native NVFP4, no default VRAM budget; full context and history
+echo   preset      : native NVFP4 + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK%; full context and history
 echo   port        : %PORT%
 echo   idle reset  : %IDLE_RESET_SECS% s
 echo.
