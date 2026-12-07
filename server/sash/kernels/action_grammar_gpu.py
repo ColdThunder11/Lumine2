@@ -123,23 +123,27 @@ class DeviceActionGrammar:
             if weights is None:
                 raise ValueError('Sparse grammar head requires model weights')
             self.ids = torch.as_tensor(compiled.action_token_ids.copy(), dtype=torch.long, device=device)
-            lm_w = getattr(weights, 'lm_q8', None)
-            if lm_w is None:
-                lm_w = weights.lm_fp8
-            if lm_w.shape[0] == self.vocab:
-                self.short_w = lm_w.index_select(0, self.ids).contiguous()
-                self.short_s = weights.lm_s.reshape(-1).index_select(0, self.ids).contiguous()
+            lm_mixed = getattr(weights, 'lm_mixed', None)
+            if lm_mixed is not None:
+                self.short_w, self.short_s = lm_mixed.gather_fp8_rows(self.ids)
             else:
-                # TP2 sharded lm_head: gather the small 473-row action union from temporary CPU copy.
-                lm_cpu = getattr(weights, '_lm_fp8_cpu', None)
-                ls_cpu = getattr(weights, '_lm_s_cpu', None)
-                if lm_cpu is None or ls_cpu is None:
-                    raise ValueError('Sharded weights missing temporary _lm_fp8_cpu for sparse grammar head')
-                ids_cpu = self.ids.cpu()
-                self.short_w = lm_cpu.index_select(0, ids_cpu).to(device).contiguous()
-                self.short_s = ls_cpu.reshape(-1).index_select(0, ids_cpu).to(device).contiguous()
-                del weights._lm_fp8_cpu
-                del weights._lm_s_cpu
+                lm_w = getattr(weights, 'lm_q8', None)
+                if lm_w is None:
+                    lm_w = weights.lm_fp8
+                if lm_w.shape[0] == self.vocab:
+                    self.short_w = lm_w.index_select(0, self.ids).contiguous()
+                    self.short_s = weights.lm_s.reshape(-1).index_select(0, self.ids).contiguous()
+                else:
+                    # TP2 sharded lm_head: gather the small 473-row action union from temporary CPU copy.
+                    lm_cpu = getattr(weights, '_lm_fp8_cpu', None)
+                    ls_cpu = getattr(weights, '_lm_s_cpu', None)
+                    if lm_cpu is None or ls_cpu is None:
+                        raise ValueError('Sharded weights missing temporary _lm_fp8_cpu for sparse grammar head')
+                    ids_cpu = self.ids.cpu()
+                    self.short_w = lm_cpu.index_select(0, ids_cpu).to(device).contiguous()
+                    self.short_s = ls_cpu.reshape(-1).index_select(0, ids_cpu).to(device).contiguous()
+                    del weights._lm_fp8_cpu
+                    del weights._lm_s_cpu
 
     def reset(self):
         self.state.fill_(self.compiled.initial_state)
@@ -209,6 +213,16 @@ class DeviceActionGrammar:
         # Mixed steps retain the full head. Ordinary action-only steps load only
         # the exact grammar union; per-state legality is applied during sampling.
         full = (self.scan(tokens) == self.thought).any()
+        lm_mixed = getattr(weights, 'lm_mixed', None)
+        if lm_mixed is not None:
+            out = phase_adaptive_draft_head(
+                hidden, lm_mixed.hot_w, lm_mixed.hot_s, self.short_w, self.short_s,
+                self.ids, full,
+                reason_w=lm_mixed.hot_w, reason_scale=lm_mixed.hot_s,
+                reason_ids=lm_mixed.hot_ids, vocab_size=self.vocab,
+            )
+            lm_mixed.project_cold_into_(out, hidden, pred_flag=full)
+            return out.bfloat16()
         lm_w = getattr(weights, 'lm_q8', None)
         if lm_w is None:
             lm_w = weights.lm_fp8

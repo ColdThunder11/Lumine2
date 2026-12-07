@@ -808,6 +808,45 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         _load_draft_head(w, lm_fp8_full, lm_s_full, tp_rank=tp_rank, tp_size=tp_size)
         del lm_fp8_full, lm_s_full
 
+    w.lm_mixed = None
+    w.draft_row_ids = None
+    w.reason_draft_row_ids = None
+    if config.get_bool("MIXED_LM_HEAD") and torch.device(DEVICE).type == "cuda":
+        if tp_size != 1 or use_ampere or getattr(w, "lm_fp8", None) is None:
+            print("[lm_head] MIXED_LM_HEAD=1 requires single-GPU FP8 lm_head; keeping resident head", flush=True)
+        elif w.lm_fp8 is getattr(w, "embed_fp8", None):
+            print("[lm_head] MIXED_LM_HEAD=1 skipped: tied lm_head shares GPU embed_tokens "
+                  "(enable PINNED_EMBED_OFFLOAD=1 to save VRAM)", flush=True)
+        else:
+            from sash.kernels.mixed_lm_head import MixedPrecisionLMHead, select_default_hot_ids
+            hot_ids = select_default_hot_ids(
+                w.lm_fp8.shape[0],
+                draft_ids=getattr(w, "draft_ids", None),
+                reason_draft_ids=getattr(w, "reason_draft_ids", None),
+            )
+            lm_mixed = MixedPrecisionLMHead.from_fp8(w.lm_fp8, w.lm_s, hot_ids)
+            w.lm_mixed = lm_mixed
+            w.lm_fp8 = None
+            w.lm_s = None
+            if getattr(w, "draft_ids", None) is not None and getattr(w, "draft_lm_fp8", None) is None:
+                w.draft_lm_fp8 = lm_mixed.hot_w
+                w.draft_lm_s = lm_mixed.hot_s
+                w.draft_row_ids = (
+                    None if lm_mixed.is_exact_hot_order(w.draft_ids)
+                    else lm_mixed.local_hot_indices(w.draft_ids)
+                )
+            if getattr(w, "reason_draft_ids", None) is not None and getattr(w, "reason_draft_lm_fp8", None) is None:
+                w.reason_draft_lm_fp8 = lm_mixed.hot_w
+                w.reason_draft_lm_s = lm_mixed.hot_s
+                w.reason_draft_row_ids = (
+                    None if lm_mixed.is_exact_hot_order(w.reason_draft_ids)
+                    else lm_mixed.local_hot_indices(w.reason_draft_ids)
+                )
+            print(f"[lm_head] mixed FP8/NVFP4 enabled "
+                  f"(hot={lm_mixed.n_hot} FP8, cold={lm_mixed.n_cold} NVFP4: "
+                  f"{lm_mixed.original_bytes / 1e6:.1f} MB -> {lm_mixed.resident_bytes / 1e6:.1f} MB VRAM, "
+                  f"~{lm_mixed.saved_vram_bytes / 1e6:.1f} MB saved)", flush=True)
+
     w.layers = []
     for i in range(N_LAYERS):
         lp = f"model.language_model.layers.{i}."
@@ -972,6 +1011,10 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             w.vit.pos_emb = (pe_q * pe_s).to(DTYPE).contiguous()
             del pe_q, pe_s
         w.vit.blocks  = []
+        vit_offload = None
+        if config.get_bool("PINNED_VIT_OFFLOAD") and torch.device(DEVICE).type == "cuda":
+            from sash.kernels.vit_offload import StreamingViTOffload
+            vit_offload = StreamingViTOffload(DEVICE, use_ampere=use_ampere)
         qt = fp8_quant_w_tensor
         for i in range(w.vit.depth):
             bp = vp + f"blocks.{i}."; vb = W()
@@ -1010,6 +1053,8 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 pad_k = ((vb.fc2_fp8.shape[1] + 127) // 128) * 128
                 if pad_k > vb.fc2_fp8.shape[1]:
                     vb.fc2_fp8 = F.pad(vb.fc2_fp8, (0, pad_k - vb.fc2_fp8.shape[1])).contiguous()
+            if vit_offload is not None:
+                vit_offload.add_block(vb)
             w.vit.blocks.append(vb)
         mp2 = vp + "merger."
         w.vit.mn_w = t(mp2 + "norm.weight")
@@ -1022,6 +1067,14 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         else:
             w.vit.mfc1_fp8, w.vit.mfc1_s = qt_key(mp2+"linear_fc1.weight"); w.vit.mfc1_b = t(mp2+"linear_fc1.bias")
             w.vit.mfc2_fp8, w.vit.mfc2_s = qt_key(mp2+"linear_fc2.weight"); w.vit.mfc2_b = t(mp2+"linear_fc2.bias")
+        if vit_offload is not None:
+            vit_offload.finalize_merger(w.vit)
+            w.vit.streaming_offload = vit_offload
+            print(f"[vit] streaming pinned offload enabled "
+                  f"({vit_offload.offloaded_bytes / 1e6:.1f} MB -> {vit_offload.staging_bytes / 1e6:.1f} MB VRAM, "
+                  f"~{vit_offload.saved_vram_bytes / 1e6:.1f} MB saved)", flush=True)
+        else:
+            w.vit.streaming_offload = None
     else:
         w.vit = None
 
@@ -1349,6 +1402,8 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
         return hidden_last, None
     if getattr(ex.w, "use_ampere_quant", False):
         return hidden_last, int8w_bf16a_gemm(hidden_last, ex.w.lm_q8, ex.w.lm_s)  # [B, 1, VOCAB]
+    if getattr(ex.w, "lm_mixed", None) is not None:
+        return hidden_last, ex.w.lm_mixed.forward(hidden_last)  # [B, 1, VOCAB]
     return hidden_last, fp8w_bf16a_gemm(hidden_last, ex.w.lm_fp8, ex.w.lm_s)  # [B, 1, VOCAB]
 
 # ── decode helpers ────────────────────────────────────────────────────────────
@@ -1538,6 +1593,7 @@ def _mtp_body(h, ex, cos, sin):
     if tp_ctx is not None:
         tp_ctx.allreduce_bf16_(mtp_down, channel="mtp")
     act = fused_add_gemma_rms_norm(h, mtp_down, w.mtp.norm)
+    lm_mixed = getattr(w, "lm_mixed", None)
     lm_w = w.lm_q8 if ampere else w.lm_fp8
     draft_w = w.draft_lm_q8 if ampere else w.draft_lm_fp8
     reason_w = getattr(w, "reason_draft_lm_q8", None) if ampere else getattr(w, "reason_draft_lm_fp8", None)
@@ -1591,6 +1647,34 @@ def _mtp_body(h, ex, cos, sin):
                 vocab_size=VOCAB, compact_reason_out=True).bfloat16()
             tp_ctx.gather_vocab_half_bf16(compact, 1, v_half, pred_flag=ex.mtp_phase_out)
             return act, compact.float()
+        if lm_mixed is not None:
+            r_ids = getattr(w, "reason_draft_ids", None)
+            if r_ids is not None:
+                return act, phase_adaptive_draft_head(
+                    act, lm_mixed.hot_w, lm_mixed.hot_s, draft_w, w.draft_lm_s,
+                    w.draft_ids, ex.mtp_phase_out,
+                    reason_w=reason_w,
+                    reason_scale=getattr(w, "reason_draft_lm_s", None),
+                    reason_ids=r_ids,
+                    reason_temp=MTP_REASONING_TEMPERATURE,
+                    action_temp=MTP_ACTION_TEMPERATURE,
+                    vocab_size=VOCAB,
+                    short_row_ids=getattr(w, "draft_row_ids", None),
+                    reason_row_ids=getattr(w, "reason_draft_row_ids", None))
+            # Full-vocab reasoning draft with mixed FP8/NVFP4 lm_head (REASONING_DRAFT_VOCAB=0)
+            logits = phase_adaptive_draft_head(
+                act, lm_mixed.hot_w, lm_mixed.hot_s, draft_w, w.draft_lm_s,
+                w.draft_ids, ex.mtp_phase_out,
+                reason_w=lm_mixed.hot_w,
+                reason_scale=lm_mixed.hot_s,
+                reason_ids=lm_mixed.hot_ids,
+                reason_temp=MTP_REASONING_TEMPERATURE,
+                action_temp=MTP_ACTION_TEMPERATURE,
+                vocab_size=VOCAB,
+                short_row_ids=getattr(w, "draft_row_ids", None))
+            lm_mixed.project_cold_into_(
+                logits, act, pred_flag=ex.mtp_phase_out, temp=MTP_REASONING_TEMPERATURE)
+            return act, logits
         return act, phase_adaptive_draft_head(
             act, lm_w, w.lm_s, draft_w, w.draft_lm_s,
             w.draft_ids, ex.mtp_phase_out,
@@ -1613,6 +1697,8 @@ def _mtp_body(h, ex, cos, sin):
             return act, full
         tp_ctx.gather_vocab_half_bf16(half, act.shape[0] * act.shape[1], v_half)
         return act, half
+    if lm_mixed is not None:
+        return act, lm_mixed.forward(act)
     return act, (int8w_bf16a_gemm(act, lm_w, w.lm_s)
                  if ampere else fp8w_bf16a_gemm(act, w.lm_fp8, w.lm_s))
 
@@ -1764,8 +1850,10 @@ def _vit_block(x, vb, cos, sin, vit_w):
     fused_add_bias_(x, fc2_out, vb.fc2_b)
     return x
 
+
 def _vit_forward_eager(pixel_values, grid_thw, vit_w):
     M = vit_w.merge   # spatial_merge_size
+    offload = getattr(vit_w, "streaming_offload", None)
 
     # patch embedding: pixel_values already flattened [N_patches, 3*T*P*P], weight pre-reshaped at load
     x = F.linear(pixel_values, vit_w.patch_w, vit_w.patch_b)  # [N_patches, hidden]
@@ -1791,6 +1879,8 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
             and (vit_w.hidden // vit_w.heads) == 72
         ):
             xi = vit_blocks_forward_fp8(xi, vit_w, cos, sin, tp_ctx=get_tp_ctx())
+        elif offload is not None:
+            xi = offload.run_blocks(xi, vit_w, cos, sin, _vit_block)
         else:
             for vb in vit_w.blocks:
                 xi = _vit_block(xi, vb, cos, sin, vit_w)
@@ -1799,13 +1889,17 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
         xi = F.layer_norm(xi, [vit_w.hidden], vit_w.mn_w, vit_w.mn_b)
         xi = xi.view(T * (H // M) * (W // M), M * M * vit_w.hidden)
         if getattr(vit_w, "use_ampere_quant", False):
-            xi = F.gelu(int8_linear_w8a8(xi, vit_w.mfc1_q8, vit_w.mfc1_s8, bias=vit_w.mfc1_b), approximate='tanh')
-            xi = int8_linear_w8a8(xi, vit_w.mfc2_q8, vit_w.mfc2_s8, bias=vit_w.mfc2_b)
+            mfc1_w = offload.stage_mfc1() if offload is not None else vit_w.mfc1_q8
+            xi = F.gelu(int8_linear_w8a8(xi, mfc1_w, vit_w.mfc1_s8, bias=vit_w.mfc1_b), approximate='tanh')
+            mfc2_w = offload.stage_mfc2() if offload is not None else vit_w.mfc2_q8
+            xi = int8_linear_w8a8(xi, mfc2_w, vit_w.mfc2_s8, bias=vit_w.mfc2_b)
         else:
             xi_fp8, sa = fp8_quant_tensor(xi)
-            xi = F.gelu(fp8_linear_tensor(xi_fp8, sa, vit_w.mfc1_fp8, vit_w.mfc1_s) + vit_w.mfc1_b, approximate='tanh')
+            mfc1_w = offload.stage_mfc1() if offload is not None else vit_w.mfc1_fp8
+            xi = F.gelu(fp8_linear_tensor(xi_fp8, sa, mfc1_w, vit_w.mfc1_s) + vit_w.mfc1_b, approximate='tanh')
             xi_fp8, sa = fp8_quant_tensor(xi)
-            xi = fp8_linear_tensor(xi_fp8, sa, vit_w.mfc2_fp8, vit_w.mfc2_s) + vit_w.mfc2_b
+            mfc2_w = offload.stage_mfc2() if offload is not None else vit_w.mfc2_fp8
+            xi = fp8_linear_tensor(xi_fp8, sa, mfc2_w, vit_w.mfc2_s) + vit_w.mfc2_b
 
         outputs.append(xi)
         offset += n
@@ -1836,7 +1930,8 @@ def vit_forward(pixel_values, grid_thw, vit_w):
     output is borrowed until the next call (prefill immediately copies it into
     its embedding tensor). Weights must remain immutable while graphs exist.
     """
-    if torch.is_grad_enabled() or grid_thw.shape[0] != 1:
+    if (torch.is_grad_enabled() or grid_thw.shape[0] != 1
+            or getattr(vit_w, "streaming_offload", None) is not None):
         return _vit_forward_eager(pixel_values, grid_thw, vit_w)
     cpu_grid = getattr(grid_thw, "_cpu_grid", None)
     grid = tuple(tuple(row) for row in (cpu_grid if cpu_grid is not None else grid_thw.tolist()))
@@ -1892,6 +1987,8 @@ def _target_head(hidden, ex):
         return half
     if getattr(ex.w, "use_ampere_quant", False):
         return int8w_bf16a_gemm(hidden, ex.w.lm_q8, ex.w.lm_s)
+    if getattr(ex.w, "lm_mixed", None) is not None:
+        return ex.w.lm_mixed.forward(hidden)
     return fp8w_bf16a_gemm(hidden, ex.w.lm_fp8, ex.w.lm_s)
 
 

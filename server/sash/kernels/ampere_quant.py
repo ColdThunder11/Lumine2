@@ -861,7 +861,9 @@ def vit_blocks_forward_int8(
     from sash.kernels.kernels import fused_add_bias_, fused_vit_qkv_bias_rope
 
     N = xi.shape[0]
-    for vb in vit_w.blocks:
+    offload = getattr(vit_w, "streaming_offload", None)
+    block_iter = (vb for _, vb in offload.iter_blocks(vit_w)) if offload is not None else vit_w.blocks
+    for vb in block_iter:
         h = F.layer_norm(xi, [vit_w.hidden], vb.n1w, vb.n1b)
         qkv_raw = int8_linear_w8a8(h, vb.qkv_q8, vb.qkv_s8)
         q, k, v = fused_vit_qkv_bias_rope(qkv_raw, vb.qkv_b, cos, sin, vit_w.heads)

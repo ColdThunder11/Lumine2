@@ -406,8 +406,9 @@ def vit_blocks_forward_fp8(
     use_split96 = profile.vit_attn_mode == "sm90_split96_wgmma"
     use_fast_accum = profile.use_fast_accum
 
+    offload = getattr(vit_w, "streaming_offload", None)
     d_in_fc1 = int(blocks[0].fc1_b.shape[0])
-    d_pad_fc2 = int(blocks[0].fc2_fp8.shape[1])
+    d_pad_fc2 = int(offload.fc2_k_dim) if offload is not None else int(blocks[0].fc2_fp8.shape[1])
     block_d = max(128, triton.next_power_of_2(D))
     block_d_attn = max(128, triton.next_power_of_2(D_attn))
     assert block_d <= 2048, f"hidden dim {D} exceeds single-CTA LN block"
@@ -438,7 +439,8 @@ def vit_blocks_forward_fp8(
     )
 
     n_blocks = len(blocks)
-    for bi, vb in enumerate(blocks):
+    block_iter = offload.iter_blocks(vit_w) if offload is not None else enumerate(blocks)
+    for bi, vb in block_iter:
         qkv_raw = torch._scaled_mm(
             h_fp8, vb.qkv_fp8.t(), scale_a=unit, scale_b=unit,
             out_dtype=torch.bfloat16, use_fast_accum=use_fast_accum,

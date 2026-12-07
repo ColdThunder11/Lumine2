@@ -37,6 +37,7 @@ class Setting:
     help_zh: str
     advanced: bool = False  # tuning / debugging switch rather than a user option
     choices: tuple[str, ...] | None = None  # allowed values of a str setting
+    custom: bool = False  # local fork extension documented in CONFIGURATION_MODIFY.md
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -45,8 +46,8 @@ class Setting:
             raise ValueError(f"{self.name}: choices apply to str settings only")
 
 
-def _s(name, kind, default, group, help, help_zh, advanced=False, choices=None):
-    return Setting(name, kind, default, group, help, help_zh, advanced, choices)
+def _s(name, kind, default, group, help, help_zh, advanced=False, choices=None, custom=False):
+    return Setting(name, kind, default, group, help, help_zh, advanced, choices, custom)
 
 
 MODEL, CONTEXT, SAMPLING, MTP, ACTION, SERVER, HARDWARE, PARALLEL, DEBUG = (
@@ -67,7 +68,7 @@ SETTINGS: tuple[Setting, ...] = (
        advanced=True),
     _s("PREFILL_CHUNK", "int", "2048", MODEL,
        "Maximum tokens per prefill chunk; smaller chunks reduce temporary VRAM use.",
-       "每个预填充分块的最大 token 数；减小此值可降低临时显存占用。", advanced=True),
+       "每个预填充分块的最大 token 数；减小此值可降低临时显存占用。", advanced=True, custom=True),
     # ── context ──────────────────────────────────────────────────────────────
     _s("ACTION_WINDOW_FRAMES", "int", None, CONTEXT,
        "Frames kept in context, including the current one (default of --action-window-frames; "
@@ -169,11 +170,12 @@ SETTINGS: tuple[Setting, ...] = (
        "NVFP4 checkpoint execution: native requires SM120 and a working native kernel; "
        "reference explicitly selects the slower dequantization reference path.",
        "NVFP4 检查点执行模式：native 要求 SM120 和可用的原生内核；reference 显式选择较慢的反量化参考路径。",
-       choices=("native", "reference")),
+       choices=("native", "reference"), custom=True),
     _s("NVFP4_VRAM_BUDGET_GIB", "float", "0", HARDWARE,
        "Opt-in NVFP4 server VRAM budget in GiB; 0 disables the budget check. "
        "The launcher leaves this disabled and reports memory after warmup; this does not reserve memory for the game.",
-       "NVFP4 服务显存预算（GiB）；0 表示不启用预算检查。启动脚本默认关闭限制，在预热后打印显存占用；此设置不会为游戏预留显存。"),
+       "NVFP4 服务显存预算（GiB）；0 表示不启用预算检查。启动脚本默认关闭限制，在预热后打印显存占用；此设置不会为游戏预留显存。",
+       custom=True),
     _s("KV_CACHE_DTYPE", "str", "fp8", HARDWARE,
        "KV cache of the attention layers. fp8 uses the architecture's FP8 layout (paged on "
        "SM120 and other GPUs, contiguous on SM90); bf16 keeps contiguous BF16 keys and values "
@@ -209,6 +211,14 @@ SETTINGS: tuple[Setting, ...] = (
        "Keep embed_tokens in zero-copy pinned host RAM (via cudaHostGetDevicePointer) to save ~2 GB VRAM; CUDA-graph compatible.",
        "将 embed_tokens 驻留在零拷贝锁页主机内存中（通过 cudaHostGetDevicePointer），可节省约 2 GB 显存且兼容 CUDA Graph。",
        advanced=True),
+    _s("PINNED_VIT_OFFLOAD", "bool", "0", HARDWARE,
+       "Keep ViT block and merger weights in pinned host RAM and stream them per layer through double-buffered GPU slots during image prefill (~400 MiB VRAM saved; disables ViT CUDA Graph).",
+       "将 ViT 各层及 merger 权重驻留在锁页主机内存中，在图像预填充期间通过双缓冲按层流式加载到 GPU（可节省约 400 MiB 显存，并关闭 ViT CUDA Graph）。",
+       advanced=True, custom=True),
+    _s("MIXED_LM_HEAD", "bool", "0", HARDWARE,
+       "Keep high-frequency/action lm_head rows (draft and reasoning shortlists) in FP8 and quantize the remaining cold vocabulary rows to group-16 NVFP4 (~310-415 MiB VRAM saved on 9B; single-GPU CUDA-graph compatible).",
+       "将高频和动作词表（草稿及思考候选词表）的 lm_head 权重保留为 FP8，其余冷门低频词表行量化为 group-16 NVFP4（9B 模型可节省约 310-415 MiB 显存；单卡兼容 CUDA Graph）。",
+       advanced=True, custom=True),
     # ── tensor parallelism ───────────────────────────────────────────────────
     _s("TP_SIZE", "int", "1", PARALLEL, "1 or 2 GPUs.", "使用 1 张或 2 张 GPU。"),
     _s("TP2_ALLOW_ANY_PAIR", "bool", "0", PARALLEL,
@@ -611,7 +621,7 @@ def markdown(lang: str = "en") -> str:
         lines += ["", f'<a id="{anchor}"></a>', "", f"## {chr(65 + index)}. {title}",
                   "", intro_zh if zh else intro_en]
         for advanced in (False, True):
-            settings = [s for s in SETTINGS if s.group == group and s.advanced == advanced]
+            settings = [s for s in SETTINGS if not s.custom and s.group == group and s.advanced == advanced]
             if not settings:
                 continue
             subtitle = ("高级参数" if advanced else "常用参数") if zh else (

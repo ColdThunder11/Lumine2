@@ -1,0 +1,428 @@
+"""Opt-in mixed-precision FP8 + NVFP4 language-model head.
+
+Enabled via ``MIXED_LM_HEAD=1`` (default off). Keeps high-frequency and action
+vocabulary rows (e.g. ``draft_vocab`` union ``reason_draft_vocab``, up to 65K
+rows) in exact FP8 and quantizes the remaining cold vocabulary rows to group-16
+NVFP4 (low-nibble-first E2M1 + E4M3FN scales + FP32 global scale), saving
+~310-415 MiB VRAM on Qwen3.5-9B while keeping action/grammar tokens bit-exact
+FP8 and CUDA-graph capture fully intact.
+"""
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from sash.kernels.arch_profile import get_arch_profile
+from sash.kernels.decode_dequant import _dq_e4m3_bf16
+from sash.kernels.nvfp4 import GROUP_SIZE, _SCALE_MIN, pack_e2m1, unpack_e2m1
+
+
+@triton.jit
+def _fp8_scatter_gemv_kernel(
+    X, W, S, IDS, PRED_FLAG, OUT, TEMP,
+    M, N, V, K,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    HAS_PRED: tl.constexpr, OUT_FP32: tl.constexpr, USE_FP16: tl.constexpr,
+):
+    if HAS_PRED:
+        if not tl.load(PRED_FLAG):
+            return
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_mask = rows < M
+    col_mask = cols < N
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    cols_i64 = cols.to(tl.int64)
+    rows_i64 = rows.to(tl.int64)
+    for k_off in tl.range(0, K, BLOCK_K):
+        kk = k_off + tl.arange(0, BLOCK_K)
+        k_mask = kk < K
+        x = tl.load(
+            X + rows_i64[:, None] * K + kk[None, :],
+            mask=row_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        w_raw = tl.load(
+            W + cols_i64[:, None] * K + kk[None, :],
+            mask=col_mask[:, None] & k_mask[None, :],
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        if USE_FP16:
+            acc = tl.dot(x.to(tl.float16), tl.trans(w_raw.to(tl.float16)), acc=acc, out_dtype=tl.float32)
+        else:
+            weight = _dq_e4m3_bf16(w_raw)
+            acc = tl.dot(x, tl.trans(weight), acc=acc, out_dtype=tl.float32)
+
+    scale = tl.load(S + cols_i64, mask=col_mask, other=1.0)
+    vals = (acc * scale[None, :]).to(tl.bfloat16)
+    out_cols = tl.load(IDS + cols_i64, mask=col_mask, other=0).to(tl.int64)
+    if OUT_FP32:
+        vals_f32 = vals.to(tl.float32)
+        vals_f32 = tl.where(TEMP == 1.0, vals_f32, vals_f32 / TEMP)
+        tl.store(
+            OUT + rows_i64[:, None] * V + out_cols[None, :],
+            vals_f32,
+            mask=row_mask[:, None] & col_mask[None, :],
+        )
+    else:
+        tl.store(
+            OUT + rows_i64[:, None] * V + out_cols[None, :],
+            vals,
+            mask=row_mask[:, None] & col_mask[None, :],
+        )
+
+
+@triton.jit
+def _nvfp4_scatter_gemv_kernel(
+    X, W_PACKED, W_SCALE, W_GLOBAL, IDS, PRED_FLAG, OUT, TEMP,
+    M, N, V, K,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    HAS_PRED: tl.constexpr, OUT_FP32: tl.constexpr,
+):
+    if HAS_PRED:
+        if not tl.load(PRED_FLAG):
+            return
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_mask = rows < M
+    col_mask = cols < N
+    kk_local = tl.arange(0, BLOCK_K)
+    global_scale = tl.load(W_GLOBAL)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    cols_i64 = cols.to(tl.int64)
+    rows_i64 = rows.to(tl.int64)
+    k_half = K // 2
+    k_groups = K // 16
+
+    for start in range(tl.cdiv(K, BLOCK_K)):
+        k = start * BLOCK_K + kk_local
+        k_mask = k < K
+        p = tl.load(
+            W_PACKED + cols_i64[:, None] * k_half + (k[None, :] // 2),
+            mask=col_mask[:, None] & k_mask[None, :],
+            other=0,
+            eviction_policy="evict_first",
+        )
+        code = (p >> ((k[None, :] & 1) * 4)) & 15
+        mag = code & 7
+        val = tl.where(
+            mag < 4,
+            mag.to(tl.float32) * 0.5,
+            tl.where(mag < 6, mag.to(tl.float32) - 2.0, (mag.to(tl.float32) - 4.0) * 2.0),
+        )
+        val = tl.where((code & 8) != 0, -val, val)
+        sb = tl.load(
+            W_SCALE + cols_i64[:, None] * k_groups + (k[None, :] // 16),
+            mask=col_mask[:, None] & k_mask[None, :],
+            other=0,
+            eviction_policy="evict_first",
+        )
+        scale = sb.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        w = ((val * scale) * global_scale).to(tl.bfloat16)
+        x = tl.load(
+            X + rows_i64[:, None] * K + k[None, :],
+            mask=row_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(x, tl.trans(w), acc)
+
+    vals = acc.to(tl.bfloat16)
+    out_cols = tl.load(IDS + cols_i64, mask=col_mask, other=0).to(tl.int64)
+    if OUT_FP32:
+        vals_f32 = vals.to(tl.float32)
+        vals_f32 = tl.where(TEMP == 1.0, vals_f32, vals_f32 / TEMP)
+        tl.store(
+            OUT + rows_i64[:, None] * V + out_cols[None, :],
+            vals_f32,
+            mask=row_mask[:, None] & col_mask[None, :],
+        )
+    else:
+        tl.store(
+            OUT + rows_i64[:, None] * V + out_cols[None, :],
+            vals,
+            mask=row_mask[:, None] & col_mask[None, :],
+        )
+
+
+def select_default_hot_ids(
+    vocab_size: int,
+    draft_ids: torch.Tensor | None = None,
+    reason_draft_ids: torch.Tensor | None = None,
+    fallback_hot_rows: int = 32768,
+) -> torch.Tensor:
+    """Choose the sorted unique vocabulary IDs to keep in exact FP8."""
+    parts = []
+    if draft_ids is not None and draft_ids.numel() > 0:
+        parts.append(draft_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1))
+    if reason_draft_ids is not None and reason_draft_ids.numel() > 0:
+        parts.append(reason_draft_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1))
+    if parts:
+        return torch.unique(torch.cat(parts), sorted=True)
+    # Fallback when both draft shortlists are disabled: keep lowest BPE IDs + tail special tokens.
+    k = min(vocab_size, fallback_hot_rows)
+    if k >= vocab_size:
+        return torch.arange(vocab_size, dtype=torch.long)
+    tail = min(512, vocab_size - k)
+    head = k - tail
+    return torch.unique(
+        torch.cat([torch.arange(head, dtype=torch.long), torch.arange(vocab_size - tail, vocab_size, dtype=torch.long)]),
+        sorted=True,
+    )
+
+
+class MixedPrecisionLMHead:
+    """Mixed FP8 (hot/action rows) + group-16 NVFP4 (cold rows) vocabulary head."""
+
+    def __init__(
+        self,
+        *,
+        vocab: int,
+        hidden: int,
+        hot_ids: torch.Tensor,
+        hot_w: torch.Tensor,
+        hot_s: torch.Tensor,
+        cold_ids: torch.Tensor,
+        cold_packed: torch.Tensor | None,
+        cold_block_scale: torch.Tensor | None,
+        cold_global_scale: torch.Tensor | None,
+        vocab_to_hot_cpu: torch.Tensor,
+        vocab_to_cold_cpu: torch.Tensor,
+    ):
+        self.vocab = int(vocab)
+        self.hidden = int(hidden)
+        self.device = hot_w.device
+        self.hot_ids = hot_ids
+        self.hot_w = hot_w
+        self.hot_s = hot_s
+        self.cold_ids = cold_ids
+        self.cold_packed = cold_packed
+        self.cold_block_scale = cold_block_scale
+        self.cold_global_scale = cold_global_scale
+        self._vocab_to_hot_cpu = vocab_to_hot_cpu
+        self._vocab_to_cold_cpu = vocab_to_cold_cpu
+
+        self.n_hot = int(hot_ids.numel())
+        self.n_cold = int(cold_ids.numel())
+        self.original_bytes = self.vocab * self.hidden + self.vocab * 4
+        resident = (
+            hot_w.numel() * hot_w.element_size()
+            + hot_s.numel() * hot_s.element_size()
+            + hot_ids.numel() * hot_ids.element_size()
+            + cold_ids.numel() * cold_ids.element_size()
+        )
+        if cold_packed is not None:
+            resident += cold_packed.numel() * cold_packed.element_size()
+        if cold_block_scale is not None:
+            resident += cold_block_scale.numel() * cold_block_scale.element_size()
+        if cold_global_scale is not None:
+            resident += cold_global_scale.numel() * cold_global_scale.element_size()
+        self.resident_bytes = int(resident)
+
+    @property
+    def saved_vram_bytes(self) -> int:
+        return max(0, self.original_bytes - self.resident_bytes)
+
+    @classmethod
+    def from_fp8(
+        cls,
+        lm_fp8: torch.Tensor,
+        lm_s: torch.Tensor,
+        hot_ids: torch.Tensor,
+        *,
+        chunk_rows: int = 4096,
+    ) -> "MixedPrecisionLMHead":
+        """Split a GPU FP8 lm_head into exact FP8 hot rows and group-16 NVFP4 cold rows."""
+        if lm_fp8.ndim != 2 or lm_fp8.dtype != torch.float8_e4m3fn or not lm_fp8.is_cuda:
+            raise ValueError("MixedPrecisionLMHead requires a 2D CUDA float8_e4m3fn lm_head")
+        vocab, hidden = lm_fp8.shape
+        if hidden % GROUP_SIZE != 0:
+            raise ValueError(f"MixedPrecisionLMHead requires hidden % {GROUP_SIZE} == 0, got {hidden}")
+        lm_s_flat = lm_s.reshape(-1).to(device=lm_fp8.device, dtype=torch.float32).contiguous()
+        if lm_s_flat.numel() != vocab:
+            raise ValueError(f"lm_s size mismatch: expected {vocab}, got {lm_s_flat.numel()}")
+
+        device = lm_fp8.device
+        hot_cpu = torch.unique(hot_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1), sorted=True)
+        if hot_cpu.numel() == 0 or int(hot_cpu[0]) < 0 or int(hot_cpu[-1]) >= vocab:
+            raise ValueError("hot_ids must be non-empty valid vocabulary indices")
+
+        hot_mask = torch.zeros(vocab, dtype=torch.bool)
+        hot_mask[hot_cpu] = True
+        cold_cpu = (~hot_mask).nonzero(as_tuple=False).reshape(-1).to(torch.long)
+
+        vocab_to_hot_cpu = torch.full((vocab,), -1, dtype=torch.int32)
+        vocab_to_hot_cpu[hot_cpu] = torch.arange(hot_cpu.numel(), dtype=torch.int32)
+        vocab_to_cold_cpu = torch.full((vocab,), -1, dtype=torch.int32)
+        if cold_cpu.numel() > 0:
+            vocab_to_cold_cpu[cold_cpu] = torch.arange(cold_cpu.numel(), dtype=torch.int32)
+
+        hot_ids_gpu = hot_cpu.to(device=device, dtype=torch.long).contiguous()
+        cold_ids_gpu = cold_cpu.to(device=device, dtype=torch.long).contiguous()
+        hot_w = lm_fp8.index_select(0, hot_ids_gpu).contiguous()
+        hot_s = lm_s_flat.index_select(0, hot_ids_gpu).reshape(1, -1).contiguous()
+
+        n_cold = int(cold_ids_gpu.numel())
+        if n_cold > 0:
+            cold_amax = torch.zeros((), dtype=torch.float32, device=device)
+            for start in range(0, n_cold, chunk_rows):
+                cids = cold_ids_gpu[start : start + chunk_rows]
+                row_amax = lm_fp8.index_select(0, cids).float().abs().amax(dim=1) * lm_s_flat.index_select(0, cids).abs()
+                cold_amax = torch.maximum(cold_amax, row_amax.amax())
+            global_scale = (cold_amax * (1.0 / (448.0 * 6.0))).clamp_min(
+                torch.finfo(torch.float32).tiny
+            ).reshape(1).contiguous()
+
+            cold_packed = torch.empty((n_cold, hidden // 2), dtype=torch.uint8, device=device)
+            cold_block_scale = torch.empty((n_cold, hidden // GROUP_SIZE), dtype=torch.uint8, device=device)
+            for start in range(0, n_cold, chunk_rows):
+                end = min(start + chunk_rows, n_cold)
+                cids = cold_ids_gpu[start:end]
+                w_chunk = lm_fp8.index_select(0, cids).float() * lm_s_flat.index_select(0, cids).unsqueeze(1)
+                groups = (w_chunk / global_scale).reshape(end - start, hidden // GROUP_SIZE, GROUP_SIZE)
+                sc = (groups.abs().amax(-1) / 6.0).clamp(_SCALE_MIN, 448.0).to(torch.float8_e4m3fn)
+                packed = pack_e2m1((groups / sc.float().unsqueeze(-1)).reshape_as(w_chunk))
+                cold_packed[start:end].copy_(packed)
+                cold_block_scale[start:end].copy_(sc.view(torch.uint8))
+        else:
+            cold_packed = None
+            cold_block_scale = None
+            global_scale = None
+
+        return cls(
+            vocab=vocab,
+            hidden=hidden,
+            hot_ids=hot_ids_gpu,
+            hot_w=hot_w,
+            hot_s=hot_s,
+            cold_ids=cold_ids_gpu,
+            cold_packed=cold_packed,
+            cold_block_scale=cold_block_scale,
+            cold_global_scale=global_scale,
+            vocab_to_hot_cpu=vocab_to_hot_cpu,
+            vocab_to_cold_cpu=vocab_to_cold_cpu,
+        )
+
+    def local_hot_indices(self, vocab_ids: torch.Tensor) -> torch.Tensor | None:
+        """Map real vocab IDs to row indices in ``self.hot_w``, or None if any ID is cold."""
+        ids_cpu = vocab_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+        mapped = self._vocab_to_hot_cpu.index_select(0, ids_cpu)
+        if bool((mapped < 0).any()):
+            return None
+        return mapped.to(device=self.device, dtype=torch.long).contiguous()
+
+    def is_exact_hot_order(self, vocab_ids: torch.Tensor) -> bool:
+        """Return True iff ``vocab_ids`` matches ``self.hot_ids`` 1:1 in order."""
+        if vocab_ids.numel() != self.n_hot:
+            return False
+        return bool(torch.equal(vocab_ids.reshape(-1), self.hot_ids))
+
+    def gather_fp8_rows(self, vocab_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather FP8 weight/scale rows for a small token subset (e.g. action grammar)."""
+        local_hot = self.local_hot_indices(vocab_ids)
+        if local_hot is not None:
+            return (
+                self.hot_w.index_select(0, local_hot).contiguous(),
+                self.hot_s.reshape(-1).index_select(0, local_hot).contiguous(),
+            )
+        # Fallback if a requested token resides in the cold NVFP4 partition.
+        ids_cpu = vocab_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+        n = int(ids_cpu.numel())
+        out_w = torch.empty((n, self.hidden), dtype=torch.uint8, device=self.device)
+        out_s = torch.empty((n,), dtype=torch.float32, device=self.device)
+        hot_rows = self._vocab_to_hot_cpu.index_select(0, ids_cpu)
+        in_hot = hot_rows >= 0
+        if bool(in_hot.any()):
+            pos = in_hot.nonzero(as_tuple=False).reshape(-1).to(self.device)
+            src = hot_rows[in_hot].to(device=self.device, dtype=torch.long)
+            out_w.index_copy_(0, pos, self.hot_w.view(torch.uint8).index_select(0, src))
+            out_s.index_copy_(0, pos, self.hot_s.reshape(-1).index_select(0, src))
+        in_cold = ~in_hot
+        if bool(in_cold.any()):
+            pos = in_cold.nonzero(as_tuple=False).reshape(-1).to(self.device)
+            csrc = self._vocab_to_cold_cpu.index_select(0, ids_cpu[in_cold]).to(device=self.device, dtype=torch.long)
+            q = unpack_e2m1(self.cold_packed.index_select(0, csrc)).reshape(-1, self.hidden // GROUP_SIZE, GROUP_SIZE)
+            bs = self.cold_block_scale.index_select(0, csrc).view(torch.float8_e4m3fn).float().unsqueeze(-1)
+            w_f32 = (q * bs * self.cold_global_scale).reshape(-1, self.hidden)
+            row_amax = w_f32.abs().amax(dim=1).clamp_min(1e-12)
+            row_s = row_amax / 448.0
+            row_q = (w_f32 / row_s.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            out_w.index_copy_(0, pos, row_q.view(torch.uint8))
+            out_s.index_copy_(0, pos, row_s)
+        return out_w.view(torch.float8_e4m3fn), out_s
+
+    def project_hot_into_(
+        self,
+        out: torch.Tensor,
+        x: torch.Tensor,
+        *,
+        pred_flag: torch.Tensor | None = None,
+        temp: float = 1.0,
+    ) -> None:
+        """Project hot FP8 rows and scatter directly into ``out[..., hot_ids]``."""
+        if self.n_hot == 0:
+            return
+        if not out.is_contiguous():
+            raise ValueError("project_hot_into_ requires contiguous output tensor")
+        x2d = x.reshape(-1, self.hidden).contiguous()
+        out2d = out.view(-1, self.vocab)
+        rows = x2d.shape[0]
+        if rows == 0:
+            return
+        profile = get_arch_profile(x.device)
+        block_k = profile.draft_block_h
+        use_fp16 = profile.draft_use_fp16
+        n_stages = 2 if profile.is_rocm else 3
+        has_pred = pred_flag is not None
+        out_fp32 = out2d.dtype == torch.float32
+        _fp8_scatter_gemv_kernel[(triton.cdiv(rows, 16), triton.cdiv(self.n_hot, 64))](
+            x2d, self.hot_w, self.hot_s, self.hot_ids,
+            pred_flag if has_pred else out2d,
+            out2d, float(temp),
+            rows, self.n_hot, self.vocab, self.hidden,
+            BLOCK_M=16, BLOCK_N=64, BLOCK_K=block_k,
+            HAS_PRED=has_pred, OUT_FP32=out_fp32, USE_FP16=use_fp16,
+            num_warps=4, num_stages=n_stages,
+        )
+
+    def project_cold_into_(
+        self,
+        out: torch.Tensor,
+        x: torch.Tensor,
+        *,
+        pred_flag: torch.Tensor | None = None,
+        temp: float = 1.0,
+    ) -> None:
+        """Project cold NVFP4 rows and scatter directly into ``out[..., cold_ids]``."""
+        if self.n_cold == 0:
+            return
+        if not out.is_contiguous():
+            raise ValueError("project_cold_into_ requires contiguous output tensor")
+        x2d = x.reshape(-1, self.hidden).contiguous()
+        out2d = out.view(-1, self.vocab)
+        rows = x2d.shape[0]
+        if rows == 0:
+            return
+        has_pred = pred_flag is not None
+        out_fp32 = out2d.dtype == torch.float32
+        _nvfp4_scatter_gemv_kernel[(triton.cdiv(rows, 16), triton.cdiv(self.n_cold, 32))](
+            x2d, self.cold_packed, self.cold_block_scale, self.cold_global_scale, self.cold_ids,
+            pred_flag if has_pred else out2d,
+            out2d, float(temp),
+            rows, self.n_cold, self.vocab, self.hidden,
+            BLOCK_M=16, BLOCK_N=32, BLOCK_K=64,
+            HAS_PRED=has_pred, OUT_FP32=out_fp32,
+            num_warps=4, num_stages=2,
+        )
+
+    def forward(self, x: torch.Tensor, *, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        """Full-vocabulary projection combining exact FP8 hot rows and NVFP4 cold rows."""
+        if x.dtype != torch.bfloat16 or x.shape[-1] != self.hidden:
+            raise ValueError(f"MixedPrecisionLMHead expects BF16 (..., {self.hidden}), got {x.dtype} {tuple(x.shape)}")
+        out = torch.empty((*x.shape[:-1], self.vocab), dtype=out_dtype, device=x.device)
+        self.project_hot_into_(out, x)
+        self.project_cold_into_(out, x)
+        return out
