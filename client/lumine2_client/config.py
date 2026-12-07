@@ -4,6 +4,8 @@ import json
 
 from lumine2_client.model.action_protocol import canonical_key
 from lumine2_client.env.action_continuity import ContinuitySettings, action_profile
+from lumine2_client.env.post_message import INPUT_METHODS
+from lumine2_client.env.window_capture import CAPTURE_METHODS
 from lumine2_client.paths import CONFIG_PATH
 
 
@@ -11,8 +13,9 @@ from lumine2_client.paths import CONFIG_PATH
 # for every game, and "games" overrides them per prompt name. process_name only
 # makes sense per game.
 REQUIRED_CONFIG_FIELDS = {"default_instruction", "default_handoff_release_keys"}
-CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity"}
-GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys", "action_profile"}
+CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity", "input_method", "capture_method"}
+GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys", "action_profile",
+                      "input_method", "capture_method"}
 
 
 def read_config(config_path, known_games):
@@ -47,6 +50,9 @@ def _check_section(section, allowed, where):
     for field in ("default_instruction", "instruction", "process_name"):
         if field in section and (not isinstance(section[field], str) or not section[field].strip()):
             raise ValueError(f"{where}: {field} must be a non-empty string")
+    for field, choices in (("input_method", INPUT_METHODS), ("capture_method", CAPTURE_METHODS)):
+        if field in section and section[field] not in choices:
+            raise ValueError(f"{where}: {field} must be one of: {', '.join(choices)}")
     for field, parse in (("action_continuity", ContinuitySettings.read), ("action_profile", action_profile)):
         if field in section:
             try:
@@ -80,3 +86,13 @@ def apply_config(args, known_games):
     args.handoff_release_keys = game_config.get("handoff_release_keys", config["default_handoff_release_keys"])
     args.action_continuity = config.get("action_continuity", ContinuitySettings())
     args.action_profile = game_config.get("action_profile", {})
+    args.input_method = (args.input_method or game_config.get("input_method")
+                         or config.get("input_method") or "sendinput")
+    if args.input_method == "postmessage" and not args.process_name:
+        # Without a process, the foreground window at the end of the countdown would receive every action.
+        raise ValueError(f"input_method postmessage requires process_name: set games.{args.game}.process_name "
+                         "in config.json or pass --process-name")
+    # Posted input does not need the game in front, so capture its window itself unless configured otherwise.
+    default_capture = "window" if args.input_method == "postmessage" else "monitor"
+    args.capture_method = (args.capture_method or game_config.get("capture_method")
+                           or config.get("capture_method") or default_capture)

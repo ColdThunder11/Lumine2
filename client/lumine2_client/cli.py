@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 
 from lumine2_client.config import CONFIG_PATH, apply_config
+from lumine2_client.env.post_message import INPUT_METHODS
 from lumine2_client.env.stop_hotkey import StopController
+from lumine2_client.env.window_capture import CAPTURE_METHODS
 from lumine2_client.model.action_protocol import ACTION_FPS, OBS_FPS
 from lumine2_client.model.frame_size import DEFAULT_FRAME_SIZE, parse_frame_size
 from lumine2_client.model.interruptible import InterruptibleModel
@@ -30,7 +32,17 @@ def parse_args(argv=None):
     parser.add_argument("--frame-size", default=None,
                         help="Max model input resolution WxH (e.g. 1280x720, 960x540, 864x480, 640x360, or auto; capped at 1920x1080; overrides LUMINE_FRAME_SIZE, default: 1280x720)")
     parser.add_argument("--no-crop-window", action="store_true",
-                        help="Capture the full monitor instead of cropping to the focused game window")
+                        help="Do not crop to the game window client area: capture the full monitor, or with "
+                             "--capture-method window the whole window frame")
+    parser.add_argument("--input-method", choices=INPUT_METHODS,
+                        help="sendinput: foreground scan-code keyboard and relative mouse (default); "
+                             "postmessage: window messages posted to the game window, which may stay in the "
+                             "background and must be named by --process-name or games.<game>.process_name; "
+                             "overrides input_method in config.json (see docs/INPUT_METHODS.md)")
+    parser.add_argument("--capture-method", choices=CAPTURE_METHODS,
+                        help="monitor: the whole display, cropped to the game window; window: the game window "
+                             "itself, even when other windows cover it; overrides capture_method in config.json "
+                             "(default: window with postmessage input, otherwise monitor)")
     parser.add_argument("--user-mouse-pause-ms", type=float, default=0.0,
                         help="Pause agent for N ms after physical user mouse input (0 disables; try 750 when enabling; default: %(default)s)")
     parser.add_argument("--execution-data-path", type=Path)
@@ -144,7 +156,15 @@ def run_evaluation(run_loop, argv=None):
     from lumine2_client.model.inference import set_target_frame_size
     resolved_size = set_target_frame_size(args.frame_size)
     size_label = f"{resolved_size[0]}x{resolved_size[1]}" if resolved_size else "auto (capped at 1920x1080)"
-    print(f"Capture: {'full monitor' if args.no_crop_window else 'game window crop'} -> model input {size_label}", flush=True)
+    if args.input_method == "postmessage":
+        print("Input method: postmessage (window messages; the game may stay behind other windows)", flush=True)
+    else:
+        print("Input method: sendinput (foreground keyboard and mouse)", flush=True)
+    if args.capture_method == "window":
+        source = "game window, also when covered"
+    else:
+        source = "full monitor" if args.no_crop_window else "game window crop"
+    print(f"Capture: {source} -> model input {size_label}", flush=True)
     save_path = args.execution_data_path or Path(
         f"execution_data/general_game_async_{datetime.now():%Y%m%d_%H%M%S_%f}.jsonl"
     )
@@ -161,14 +181,16 @@ def run_evaluation(run_loop, argv=None):
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()
             if args.process_name:
-                print(f"Model ready; focusing game process {args.process_name} in {args.start_delay:g}s.", flush=True)
+                action = "posting input to" if args.input_method == "postmessage" else "focusing"
+                print(f"Model ready; {action} game process {args.process_name} in {args.start_delay:g}s.", flush=True)
             else:
                 print(f"Model ready; switch to the open game within {args.start_delay:g}s.", flush=True)
             stop.wait(args.start_delay)
             game = GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
                                   monitor_index=args.monitor_index, stop_event=stop.event,
                                   process_name=args.process_name,
-                                  crop_to_window=not args.no_crop_window)
+                                  crop_to_window=not args.no_crop_window,
+                                  input_method=args.input_method, capture_method=args.capture_method)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
                     run_loop(game, model, args, fout, system_prompt=system_prompt)

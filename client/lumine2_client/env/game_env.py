@@ -1,7 +1,10 @@
 """Gymnasium environment for controlling an already-running Windows game.
 
 The operator opens the game. Attach by process name for automatic focus, or
-use the foreground window.
+use the foreground window. With the postmessage input method, input is posted
+to the game window instead, which may then stay behind other windows. That
+method requires a process name, so that the window is known and not guessed
+from whatever is in front.
 """
 
 import ctypes
@@ -19,10 +22,14 @@ import numpy as np
 
 from lumine2_client.env import windows_input as inputs
 from lumine2_client.env.action_continuity import Observation
+from lumine2_client.env.post_message import INPUT_METHODS, PostMessageInput
+from lumine2_client.env.window_capture import CAPTURE_METHODS, client_crop, window_geometry
 
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
 MAX_FRAME_AGE_SECONDS = 2
+WINDOW_CAPTURE_HINT = ("Capture the whole monitor with --capture-method monitor instead, or "
+                       "switch the game from exclusive fullscreen to borderless or windowed mode.")
 
 
 def _open_timer():
@@ -99,10 +106,17 @@ class ActionTimer:
 
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
-                 *, stop_event=None, process_name=None, crop_to_window=True):
+                 *, stop_event=None, process_name=None, crop_to_window=True,
+                 input_method="sendinput", capture_method="monitor"):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
+        if input_method not in INPUT_METHODS or capture_method not in CAPTURE_METHODS:
+            raise ValueError(f"input_method must be one of {INPUT_METHODS} and "
+                             f"capture_method one of {CAPTURE_METHODS}")
+        if input_method == "postmessage" and not process_name:
+            # Whatever window is in front must never receive posted input.
+            raise ValueError("postmessage input requires process_name: posted input must target the game window")
         self._enable_dpi_awareness()
         self.obs_fps = obs_fps
         self.action_fps = action_fps
@@ -113,6 +127,11 @@ class GeneralGameEnv(gym.Env):
         self._action_timer = None
         self.monitor_index = monitor_index
         self.crop_to_window = crop_to_window
+        self.input_method = input_method
+        self.capture_method = capture_method
+        # windows_input is a module with the same four calls as PostMessageInput.
+        self._inputs = PostMessageInput() if input_method == "postmessage" else inputs
+        self._foreground = None
         self._monitor_rect = self._get_monitor_rect(monitor_index)
         self._last_crop_size = None
         self.observation_space = spaces.Box(low=0, high=255, shape=(1080, 1920, 3), dtype=np.uint8)
@@ -221,12 +240,43 @@ class GeneralGameEnv(gym.Env):
         except Exception:
             return frame
 
-    def _init_capture(self):
+    def _crop_window_frame(self, frame):
+        """Crop a captured game window frame to its client area, like the monitor crop."""
+        if not self.crop_to_window or sys.platform != "win32":
+            return frame
+        try:
+            if not self.game_hwnd:
+                return frame
+            window, frame_bounds, client = window_geometry(self.game_hwnd)
+        except Exception:
+            return frame
+        fh, fw = frame.shape[:2]
+        if client[2] < 64 or client[3] < 64 or fw < client[2] or fh < client[3]:
+            return frame
+        x1, y1, x2, y2 = client_crop(frame.shape, window, frame_bounds, client)
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(fw, x2), min(fh, y2)
+        if (x2 - x1) < 64 or (y2 - y1) < 64:
+            return frame
+        size = (x2 - x1, y2 - y1)
+        if size != self._last_crop_size:
+            self._last_crop_size = size
+            print(f"Capture window crop updated: {size[0]}x{size[1]} "
+                  f"(client area at offset {x1},{y1} in a {fw}x{fh} window frame)", flush=True)
+        if x1 == 0 and y1 == 0 and x2 == fw and y2 == fh:
+            return frame
+        return frame[y1:y2, x1:x2].copy()
+
+    def _crop_frame(self, frame):
+        if self.capture_method == "window":
+            return self._crop_window_frame(frame)
+        return self._crop_frame_to_window(frame)
+
+    def _start_capture(self, **target):
         from windows_capture import WindowsCapture, Frame, InternalCaptureControl
         try:
-            capture = WindowsCapture(cursor_capture=True, draw_border=False, monitor_index=self.monitor_index)
+            capture = WindowsCapture(cursor_capture=True, draw_border=False, **target)
         except Exception:
-            capture = WindowsCapture(cursor_capture=True, monitor_index=self.monitor_index)
+            capture = WindowsCapture(cursor_capture=True, **target)
 
         @capture.event
         def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl):
@@ -240,6 +290,21 @@ class GeneralGameEnv(gym.Env):
             self.capture_closed.set()
 
         self.capture_control = capture.start_free_threaded()
+
+    def _init_capture(self):
+        if self.capture_method == "window":
+            return  # The game window is only known once reset() has attached to it.
+        self._start_capture(monitor_index=self.monitor_index)
+
+    def _start_window_capture(self):
+        """Capture the game window itself, so it may stay behind other windows."""
+        with self.frame_lock:
+            self.frame_buffer = None
+        try:
+            self._start_capture(window_hwnd=self.game_hwnd)
+        except Exception as exc:
+            raise RuntimeError(f"Window capture failed for the game window "
+                               f"(HWND {self.game_hwnd:#x}): {exc}. {WINDOW_CAPTURE_HINT}") from exc
 
     def _store_frame(self, frame):
         captured_monotonic, captured_at_unix = time.monotonic(), time.time()
@@ -284,7 +349,7 @@ class GeneralGameEnv(gym.Env):
                     if check_age and age > self.max_frame_age_seconds:
                         stale_age = age
                     else:
-                        return self._crop_frame_to_window(self.frame_buffer.copy()), {
+                        return self._crop_frame(self.frame_buffer.copy()), {
                             "observation_captured_at_unix": self.frame_captured_at_unix,
                             "observation_frame_id": self.frame_num,
                             "observation_age_ms": age * 1000,
@@ -331,7 +396,14 @@ class GeneralGameEnv(gym.Env):
         if not self.process_name:
             self.game_hwnd = win32gui.GetForegroundWindow()
             _, self.game_pid = win32process.GetWindowThreadProcessId(self.game_hwnd)
-        if ctypes.windll.user32.GetKeyState(0x14) & 1:
+        self._bind_input_window()
+        if self.capture_method == "window":
+            self._start_window_capture()
+        if self.input_method == "postmessage":
+            print("Posting input to the game window "
+                  f"{win32gui.GetWindowText(self.game_hwnd)!r} (HWND {self.game_hwnd:#x})", flush=True)
+        # Toggling Caps Lock changes the real keyboard state, which posted keys never depend on.
+        if self.input_method != "postmessage" and ctypes.windll.user32.GetKeyState(0x14) & 1:
             self.active_keys.add("capslock")
             try:
                 self._set_key("capslock", True)
@@ -375,6 +447,11 @@ class GeneralGameEnv(gym.Env):
         self.game_pid, self.game_hwnd = windows[0]
         print(f"Attached to {self.process_name} (PID {self.game_pid})", flush=True)
 
+    def _bind_input_window(self):
+        """Posted input targets the attached game window."""
+        if self.input_method == "postmessage":
+            self._inputs.hwnd = self.game_hwnd
+
     def refocus_game_window(self):
         self._check_stop()
         if self.game_hwnd:
@@ -382,6 +459,9 @@ class GeneralGameEnv(gym.Env):
             import win32gui
             if not win32gui.IsWindow(self.game_hwnd):
                 raise RuntimeError("The selected game window has closed")
+            if self.input_method == "postmessage":
+                # Input is posted to the window, so its foreground state does not matter.
+                return self._check_background_window()
             if win32gui.GetForegroundWindow() != self.game_hwnd:
                 if win32gui.IsIconic(self.game_hwnd):
                     import win32con
@@ -417,6 +497,8 @@ class GeneralGameEnv(gym.Env):
             import win32gui
             if not win32gui.IsWindow(self.game_hwnd):
                 raise RuntimeError("The selected game window has closed")
+            if self.input_method == "postmessage":
+                return self._check_background_window()
             if win32gui.GetForegroundWindow() != self.game_hwnd:
                 held_keys = self.active_keys.copy()
                 started = time.monotonic()
@@ -442,6 +524,22 @@ class GeneralGameEnv(gym.Env):
                 return True
         return False
 
+    def _check_background_window(self):
+        """Posted input needs a live, unminimized window; the foreground stays free."""
+        import win32gui
+        foreground = win32gui.GetForegroundWindow()
+        if self._foreground is not None and foreground != self._foreground:
+            # The window may have seen a real WM_ACTIVATE(WA_INACTIVE) since the last input.
+            self._inputs.on_foreground_change()
+        self._foreground = foreground
+        if win32gui.IsIconic(self.game_hwnd):
+            # A minimized window renders nothing for capture and may ignore input.
+            # Restore it in place without switching to it.
+            win32gui.ShowWindow(self.game_hwnd, 4)  # SW_SHOWNOACTIVATE
+            print("Game window was minimized; restored it without switching focus.", flush=True)
+            return True  # Like a focus change: the next observation waits for a frame rendered since.
+        return False
+
     def _wait_for_game_focus(self, timeout):
         import win32gui
         deadline = time.monotonic() + timeout
@@ -460,6 +558,8 @@ class GeneralGameEnv(gym.Env):
         """Identify the focused window without waiting or restoring any input."""
         import win32gui
 
+        if self.input_method == "postmessage":
+            return self.game_hwnd  # Posted input follows this window, whichever window is in front.
         hwnd = win32gui.GetForegroundWindow()
         return hwnd if hwnd and (not self.game_hwnd or hwnd == self.game_hwnd) else None
 
@@ -509,9 +609,9 @@ class GeneralGameEnv(gym.Env):
 
     def _set_key(self, key, pressed):
         if key in MOUSE_BUTTON_MAPPING:
-            result = inputs.set_mouse_button(MOUSE_BUTTON_MAPPING[key], pressed)
+            result = self._inputs.set_mouse_button(MOUSE_BUTTON_MAPPING[key], pressed)
         else:
-            result = inputs.set_key(key.lower(), pressed)
+            result = self._inputs.set_key(key.lower(), pressed)
         if result is False or result is None:
             raise RuntimeError(f"Input {'press' if pressed else 'release'} failed for {key!r}")
         return result
@@ -545,12 +645,12 @@ class GeneralGameEnv(gym.Env):
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
-            result = inputs.move_mouse(x, y)
+            result = self._inputs.move_mouse(x, y)
             if result is False or result is None:
                 raise RuntimeError("Input mouse movement failed")
         if wheel:
             self._check_realtime_input()
-            result = inputs.scroll(clicks=int(wheel))
+            result = self._inputs.scroll(clicks=int(wheel))
             if result is False or result is None:
                 raise RuntimeError("Input mouse wheel failed")
         # Each slice gets its own duration. Scheduler lateness must not abort
