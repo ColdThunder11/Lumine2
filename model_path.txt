@@ -1,0 +1,2 @@
+# Local NVFP4 model directory path (replace the placeholder below, e.g. D:\Code\models\Lumine2nvfp4)
+C:\path\to\Lumine2nvfp4
