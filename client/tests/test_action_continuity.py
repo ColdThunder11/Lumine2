@@ -103,6 +103,52 @@ class ActionContinuityTests(unittest.TestCase):
         self.assertNotIn("action_continuity", trace)
         self.assertFalse(next_reply.done())
 
+    def test_mouse_drag_hold_bridges_slow_action_and_reasoning_latency(self):
+        drag_batch = [((-20, 10, 0), ["LMB"])] * 6
+        for delay_secs, expect_kept in ((0.15, True), (1.40, True), (3.00, False)):
+            with self.subTest(delay_secs=delay_secs):
+                self.game = Game()
+                self.game.active_keys = {"w", "LMB"}
+                reply, timing = Future(), {}
+                # Game() starts at t=0.20 and 6 slices advance time by 0.20s to t=0.40.
+                target_time = 0.40 + delay_secs
+
+                def wait_for_reply(_, *, timeout):
+                    self.game.time = min(target_time, self.game.time + timeout)
+                    if self.game.time >= target_time:
+                        reply.set_result((None, drag_batch, {}))
+
+                clock = lambda: self.game.time
+                with (patch("lumine2_client.run.time.perf_counter", clock),
+                      patch("lumine2_client.run.wait", wait_for_reply)):
+                    _execute_batch(self.game, drag_batch, timing, {"w"}, reply)
+                # Movement key 'w' is always released at batch boundary, never held during grace.
+                self.assertNotIn("w", self.game.active_keys)
+                if expect_kept:
+                    self.assertIn("LMB", self.game.active_keys)
+                    self.assertAlmostEqual(delay_secs * 1000, timing["action_input_grace_ms"], delta=10.0)
+                else:
+                    self.assertEqual(set(), self.game.active_keys)
+
+    def test_mouse_drag_grace_aborts_immediately_on_user_mouse_takeover(self):
+        drag_batch = [((-10, 0, 0), ["LMB"])] * 6
+        self.game = Game()
+        self.game.active_keys = {"LMB"}
+        reply, timing = Future(), {}
+        waits = 0
+
+        def wait_for_reply(_, *, timeout):
+            nonlocal waits
+            waits += 1
+            self.game.time += timeout
+
+        clock = lambda: self.game.time
+        with (patch("lumine2_client.run.time.perf_counter", clock),
+              patch("lumine2_client.run.wait", wait_for_reply)):
+            _execute_batch(self.game, drag_batch, timing, {"w"}, reply, abort_wait=lambda: waits >= 2)
+        self.assertEqual(set(), self.game.active_keys)
+        self.assertEqual(waits, 2)
+
     def test_ready_low_latency_has_no_grace(self):
         keep, record, waits = self.run_handoff(0.15, ready=True)
         self.assertTrue(keep)

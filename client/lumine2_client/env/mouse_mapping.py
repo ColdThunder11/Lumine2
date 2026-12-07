@@ -1,13 +1,18 @@
 """DPI- and resolution-aware mouse mapping for WGC window capture and high-DPI displays.
 
 Lumine 2 outputs relative mouse deltas (dx, dy) calibrated to a 1920x1080
-100%-DPI reference screen. On high-resolution / scaled displays (such as
-3840x2160 at 175% DPI) or windowed WGC capture:
+reference screen. On high-resolution / DPI-scaled displays (such as 3840x2160
+at 175% DPI) or windowed WGC capture:
 
-1. In free-cursor UI modes (maps, menus, inventory), a model delta must be
-   scaled from the 1920x1080 reference into the game client area's physical
-   pixel dimensions and compensated for Windows' pointer speed multiplier
-   (SPI_GETMOUSESPEED) so the cursor lands where the model expects.
+1. In free-cursor UI modes (maps, menus, inventory, dialogues), Windows scales
+   relative ``SendInput(MOUSEEVENTF_MOVE)`` pointer deltas by both pointer
+   speed (``SPI_GETMOUSESPEED``), optional acceleration curves, and display DPI
+   scaling (e.g. 1.75x at 175% DPI). When the current cursor position is known,
+   ``MouseMapper`` therefore steps the cursor with exact virtual-desktop
+   absolute coordinates (``cx + dx * client_w / 1920``), landing on the exact
+   target physical pixel regardless of OS mouse speed, acceleration, or DPI.
+   When cursor position is unavailable, relative fallback compensates for both
+   ``SPI_GETMOUSESPEED`` and ``dpi_scale``.
 2. In WGC window capture mode (``capture_method="window"``), the model only
    sees the game client area. Clamping UI cursor motion inside the client
    rectangle (and pulling an out-of-bounds cursor back inside) keeps the
@@ -232,6 +237,8 @@ class MouseMapper:
         dx: int,
         dy: int,
         client_rect: tuple[int, int, int, int] | None,
+        *,
+        dpi_scale: float = 1.0,
     ) -> MouseMovePlan:
         """Convert one slice's model (dx, dy) into a relative or absolute SendInput plan."""
         if dx == 0 and dy == 0:
@@ -255,42 +262,35 @@ class MouseMapper:
         cl, ct, cw, ch = client_rect
         sx, sy = self.ui_scale(client_rect)
         px_dx, px_dy = self._consume_pixel_delta(dx, dy, sx, sy)
-        _, speed_factor, accel_enabled = self._mouse_settings_fn()
 
         if cursor_pos is not None:
             cx, cy = cursor_pos
-            max_x = cl + cw - 1
-            max_y = ct + ch - 1
-            in_client = (cl <= cx <= max_x) and (ct <= cy <= max_y)
-
             if self.clamp_to_client:
+                max_x = cl + cw - 1
+                max_y = ct + ch - 1
                 base_x = min(max(cx, cl), max_x)
                 base_y = min(max(cy, ct), max_y)
-                tx = min(max(base_x + px_dx, cl), max_x)
-                ty = min(max(base_y + px_dy, ct), max_y)
-                if not in_client or accel_enabled:
-                    if tx == cx and ty == cy:
-                        return MouseMovePlan("noop")
-                    return MouseMovePlan("absolute", tx, ty)
-                want_dx = tx - cx
-                want_dy = ty - cy
-                if want_dx == 0 and want_dy == 0:
+                raw_tx = base_x + px_dx
+                raw_ty = base_y + px_dy
+                tx = min(max(raw_tx, cl), max_x)
+                ty = min(max(raw_ty, ct), max_y)
+                # Drop sub-pixel carryover on any axis pinned against a client edge.
+                if tx != raw_tx:
                     self._rem_px_x = 0.0
+                if ty != raw_ty:
                     self._rem_px_y = 0.0
-                    self._rem_mickey_x = 0.0
-                    self._rem_mickey_y = 0.0
+                if tx == cx and ty == cy:
                     return MouseMovePlan("noop")
-                mx, my = self._consume_mickey_delta(want_dx, want_dy, speed_factor)
-                if mx == 0 and my == 0:
-                    return MouseMovePlan("noop")
-                return MouseMovePlan("relative", mx, my)
+                return MouseMovePlan("absolute", tx, ty)
+            if px_dx == 0 and px_dy == 0:
+                return MouseMovePlan("noop")
+            return MouseMovePlan("absolute", cx + px_dx, cy + px_dy)
 
-            if accel_enabled:
-                if px_dx == 0 and px_dy == 0:
-                    return MouseMovePlan("noop")
-                return MouseMovePlan("absolute", cx + px_dx, cy + px_dy)
-
-        mx, my = self._consume_mickey_delta(px_dx, px_dy, speed_factor)
+        # Fallback when cursor position is unavailable: compensate for both Windows
+        # pointer speed and display DPI scaling applied by win32kbase.
+        _, speed_factor, _ = self._mouse_settings_fn()
+        effective_factor = speed_factor * (dpi_scale if dpi_scale > 0 else 1.0)
+        mx, my = self._consume_mickey_delta(px_dx, px_dy, effective_factor)
         if mx == 0 and my == 0:
             return MouseMovePlan("noop")
         return MouseMovePlan("relative", mx, my)
@@ -339,8 +339,8 @@ class MouseMapper:
         mode_tag = f"override={self.scale_override:g}" if self.scale_override is not None else "auto"
         rect_tag = f"{client_rect[2]}x{client_rect[3]} @ ({client_rect[0]},{client_rect[1]})" if client_rect else "unknown"
         clamp_tag = ", client-clamped" if self.clamp_to_client else ""
-        accel_tag = ", accel=on(abs)" if accel else f", MouseSpeed={speed}({factor:g}x)"
+        accel_tag = ", accel=on" if accel else f", MouseSpeed={speed}({factor:g}x)"
         return (
             f"Mouse mapping ({mode_tag}{clamp_tag}): client={rect_tag}, "
-            f"DPI={round(dpi_scale * 100)}%, UI scale=({sx:.2f}x, {sy:.2f}x){accel_tag}"
+            f"DPI={round(dpi_scale * 100)}%, UI scale=({sx:.2f}x, {sy:.2f}x), UI=absolute{accel_tag}"
         )

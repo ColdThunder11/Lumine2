@@ -12,7 +12,13 @@ from lumine2_client.cli import run_evaluation
 RETRY_BACKOFF_SECONDS = 0.25
 MAX_RETRY_BACKOFF_SECONDS = 2.0
 INVALID_ACTION_RESET_THRESHOLD = 5
-INPUT_HANDOFF_GRACE_SECONDS = 0.100
+# Grace window to hold non-movement inputs across a batch boundary while the
+# next inference finishes (movement keys in release_keys still stop at 200ms).
+INPUT_HANDOFF_GRACE_SECONDS = 0.500
+# Mouse-button holds (e.g. UI drag-and-drop) stay stationary during waits and
+# must survive slower action or reasoning turns so dragged items are not dropped.
+MOUSE_HOLD_HANDOFF_GRACE_SECONDS = 2.500
+_MOUSE_HOLD_KEYS = frozenset({"LMB", "RMB", "MMB"})
 
 
 @dataclass
@@ -33,7 +39,7 @@ class RetryBackoff:
 
 
 def _execute_batch(game, action, timing, release_keys, next_response=None, *, continuity=None,
-                   next_requested_at=0.0, predicted_latency=0.0):
+                   next_requested_at=0.0, predicted_latency=0.0, abort_wait=None):
     def successor_ready():
         game._check_realtime_input()
         # While the next batch is still being inferred, release_keys (movement,
@@ -42,11 +48,18 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
         if next_response is not None and not next_response.done():
             game._release_keys(game.active_keys & release_keys)
             if game.active_keys:
+                grace_secs = (
+                    MOUSE_HOLD_HANDOFF_GRACE_SECONDS
+                    if (game.active_keys & _MOUSE_HOLD_KEYS)
+                    else INPUT_HANDOFF_GRACE_SECONDS
+                )
                 started = time.perf_counter()
-                deadline = started + INPUT_HANDOFF_GRACE_SECONDS
+                deadline = started + grace_secs
                 try:
                     while not next_response.done():
                         game._check_realtime_input()
+                        if abort_wait is not None and abort_wait():
+                            return False
                         remaining = deadline - time.perf_counter()
                         if remaining <= 0:
                             return False
@@ -56,6 +69,8 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
                     timing["action_input_grace_ms"] = (time.perf_counter() - started) * 1000
         # Inspect the immutable inference result at the action boundary. A
         # merely submitted request (or a failed/empty reply) cannot hold keys.
+        if abort_wait is not None and abort_wait():
+            return False
         if next_response is None or not next_response.done() or next_response.cancelled():
             return False
         if next_response.exception() is not None:
@@ -309,7 +324,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     handoff = {} if latency is None else dict(continuity=continuity, next_requested_at=requested_at,
                                                              predicted_latency=latency.seconds)
                     executing = action_executor.submit(_execute_batch, game, action, active_timing,
-                                                        args.handoff_release_keys, pending, **handoff)
+                                                        args.handoff_release_keys, pending,
+                                                        abort_wait=mouse_guard.is_paused, **handoff)
                     active_record["action_status"] = "executing"
 
                 flush_records()

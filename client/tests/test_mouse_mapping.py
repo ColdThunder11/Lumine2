@@ -53,9 +53,9 @@ class VirtualDesktopNormalizationTests(unittest.TestCase):
 
 
 class MouseMapperTests(unittest.TestCase):
-    def test_4k_ui_cursor_scales_and_compensates_windows_mouse_speed_12(self):
-        # 4K fullscreen client (3840x2160 -> 2.0x reference 1920x1080) with Windows MouseSpeed=12 (1.5x).
-        # Effective relative mickey scale = 2.0 / 1.5 = 4/3.
+    def test_4k_175dpi_ui_cursor_uses_exact_absolute_stepping(self):
+        # 4K fullscreen client (3840x2160 -> 2.0x reference 1920x1080) on 175% DPI with MouseSpeed=12.
+        # Absolute stepping lands on exact physical pixels regardless of DPI or MouseSpeed.
         pos = [1920, 1080]
         mapper = MouseMapper(
             clamp_to_client=True,
@@ -63,21 +63,28 @@ class MouseMapperTests(unittest.TestCase):
             mouse_settings_fn=lambda: (12, 1.5, False),
         )
         client = (0, 0, 3840, 2160)
-        # 6 slices totaling dx=+60, dy=-195 -> target physical delta = (+120, -390).
-        total_phys_x = 0.0
-        total_phys_y = 0.0
+        # 6 slices totaling dx=+60, dy=-195 -> exact target physical delta = (+120, -390).
         for dx, dy in [(10, -33), (10, -33), (10, -33), (10, -32), (10, -32), (10, -32)]:
-            plan = mapper.plan_move(dx, dy, client)
+            plan = mapper.plan_move(dx, dy, client, dpi_scale=1.75)
+            self.assertEqual(plan.mode, "absolute")
+            pos[0], pos[1] = plan.x, plan.y
+        self.assertEqual(tuple(pos), (1920 + 120, 1080 - 390))
+
+    def test_relative_fallback_compensates_both_mouse_speed_and_dpi(self):
+        # When cursor_pos is unavailable in UI mode, relative fallback divides by speed * dpi_scale.
+        mapper = MouseMapper(
+            clamp_to_client=True,
+            cursor_state_fn=lambda: (True, None, False),
+            mouse_settings_fn=lambda: (12, 1.5, False),
+        )
+        client = (0, 0, 3840, 2160)
+        # dx=+295 -> px_dx=590 -> mickeys = 590 / (1.5 * 1.75) = 224.76 -> 225
+        total_mx = 0
+        for dx in (50, 49, 49, 49, 49, 49):
+            plan = mapper.plan_move(dx, 0, client, dpi_scale=1.75)
             self.assertEqual(plan.mode, "relative")
-            # Simulate Windows applying MouseSpeed=12 (1.5x) to the sent mickeys.
-            moved_x = plan.x * 1.5
-            moved_y = plan.y * 1.5
-            pos[0] = int(round(pos[0] + moved_x))
-            pos[1] = int(round(pos[1] + moved_y))
-            total_phys_x += moved_x
-            total_phys_y += moved_y
-        self.assertAlmostEqual(total_phys_x, 120.0, delta=1.5)
-        self.assertAlmostEqual(total_phys_y, -390.0, delta=1.5)
+            total_mx += plan.x
+        self.assertAlmostEqual(total_mx * 1.5 * 1.75, 590.0, delta=3.0)
 
     def test_windowed_wgc_clamps_ui_cursor_inside_client_area(self):
         # 2K window positioned at (1200, 600) on a 4K display.
@@ -88,8 +95,8 @@ class MouseMapperTests(unittest.TestCase):
             mouse_settings_fn=lambda: (10, 1.0, False),
         )
         plan = mapper.plan_move(100, -100, client)
-        # Cannot exceed max_x=3759 (delta <= 9) or min_y=600 (delta >= -10).
-        self.assertEqual(plan, MouseMovePlan("relative", 9, -10))
+        # Cannot exceed max_x=3759 or min_y=600.
+        self.assertEqual(plan, MouseMovePlan("absolute", 3759, 600))
 
         # Already pinned to corner -> noop instead of escaping the game window.
         mapper_corner = MouseMapper(
@@ -98,6 +105,15 @@ class MouseMapperTests(unittest.TestCase):
             mouse_settings_fn=lambda: (10, 1.0, False),
         )
         self.assertEqual(mapper_corner.plan_move(50, -50, client), MouseMovePlan("noop"))
+
+    def test_unclamped_monitor_capture_ui_cursor_uses_exact_absolute_move(self):
+        client = (0, 0, 3840, 2160)
+        mapper = MouseMapper(
+            clamp_to_client=False,
+            cursor_state_fn=lambda: (True, (1920, 1080), False),
+            mouse_settings_fn=lambda: (12, 1.5, False),
+        )
+        self.assertEqual(mapper.plan_move(50, -25, client, dpi_scale=1.75), MouseMovePlan("absolute", 2020, 1030))
 
     def test_out_of_window_cursor_is_pulled_inside_via_absolute_move(self):
         client = (1200, 600, 2560, 1440)

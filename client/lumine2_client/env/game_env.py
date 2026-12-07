@@ -488,10 +488,11 @@ class GeneralGameEnv(gym.Env):
             return None
         return client
 
-    def _log_mouse_mapping(self, client_rect):
+    def _log_mouse_mapping(self, client_rect, dpi_scale=None):
         if sys.platform != "win32":
             return
-        dpi_scale = window_dpi_scale(self.game_hwnd)
+        if dpi_scale is None:
+            dpi_scale = window_dpi_scale(self.game_hwnd)
         summary = self._mouse_mapper.describe(client_rect, dpi_scale=dpi_scale)
         if summary != self._last_mouse_mapping_info:
             self._last_mouse_mapping_info = summary
@@ -727,9 +728,10 @@ class GeneralGameEnv(gym.Env):
                 raise RuntimeError("Input mouse movement failed")
             return
         client_rect = self._game_client_rect()
+        dpi_scale = window_dpi_scale(self.game_hwnd) if sys.platform == "win32" else 1.0
         if client_rect is not None:
-            self._log_mouse_mapping(client_rect)
-        plan = mapper.plan_move(x, y, client_rect)
+            self._log_mouse_mapping(client_rect, dpi_scale=dpi_scale)
+        plan = mapper.plan_move(x, y, client_rect, dpi_scale=dpi_scale)
         if plan.mode == "noop":
             return
         if plan.mode == "absolute":
