@@ -36,6 +36,11 @@
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Endfield.exe"
+    },
+    "neverness_to_everness_cn": {
+      "instruction": "推进游戏主线剧情",
+      "handoff_release_keys": ["W", "A", "S", "D"],
+      "process_name": "HTGame.exe"
     }
   }
 }
