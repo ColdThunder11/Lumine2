@@ -22,8 +22,15 @@ import numpy as np
 
 from lumine2_client.env import windows_input as inputs
 from lumine2_client.env.action_continuity import Observation
+from lumine2_client.env.mouse_mapping import MouseMapper, parse_mouse_scale
 from lumine2_client.env.post_message import INPUT_METHODS, PostMessageInput
-from lumine2_client.env.window_capture import CAPTURE_METHODS, client_crop, window_geometry
+from lumine2_client.env.window_capture import (
+    CAPTURE_METHODS,
+    client_crop,
+    is_dpi_scaled_window_frame,
+    window_dpi_scale,
+    window_geometry,
+)
 
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
@@ -107,7 +114,8 @@ class ActionTimer:
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
                  *, stop_event=None, process_name=None, crop_to_window=True,
-                 input_method="sendinput", capture_method="monitor"):
+                 input_method="sendinput", capture_method="monitor",
+                 mouse_scale=None):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
@@ -117,6 +125,7 @@ class GeneralGameEnv(gym.Env):
         if input_method == "postmessage" and not process_name:
             # Whatever window is in front must never receive posted input.
             raise ValueError("postmessage input requires process_name: posted input must target the game window")
+        parsed_mouse_scale = parse_mouse_scale(mouse_scale)
         self._enable_dpi_awareness()
         self.obs_fps = obs_fps
         self.action_fps = action_fps
@@ -129,6 +138,12 @@ class GeneralGameEnv(gym.Env):
         self.crop_to_window = crop_to_window
         self.input_method = input_method
         self.capture_method = capture_method
+        self.mouse_scale = parsed_mouse_scale
+        self._mouse_mapper = MouseMapper(
+            scale_override=parsed_mouse_scale,
+            clamp_to_client=(input_method == "sendinput" and capture_method == "window"),
+        )
+        self._last_mouse_mapping_info = None
         # windows_input is a module with the same four calls as PostMessageInput.
         self._inputs = PostMessageInput() if input_method == "postmessage" else inputs
         self._foreground = None
@@ -251,7 +266,10 @@ class GeneralGameEnv(gym.Env):
         except Exception:
             return frame
         fh, fw = frame.shape[:2]
-        if client[2] < 64 or client[3] < 64 or fw < client[2] or fh < client[3]:
+        if client[2] < 64 or client[3] < 64:
+            return frame
+        if (fw < client[2] or fh < client[3]) and not is_dpi_scaled_window_frame(
+                frame.shape, window, frame_bounds, client):
             return frame
         x1, y1, x2, y2 = client_crop(frame.shape, window, frame_bounds, client)
         x1, y1, x2, y2 = max(0, x1), max(0, y1), min(fw, x2), min(fh, y2)
@@ -402,6 +420,12 @@ class GeneralGameEnv(gym.Env):
         if self.input_method == "postmessage":
             print("Posting input to the game window "
                   f"{win32gui.GetWindowText(self.game_hwnd)!r} (HWND {self.game_hwnd:#x})", flush=True)
+        else:
+            client_rect = self._game_client_rect()
+            self._log_mouse_mapping(client_rect)
+            recenter = self._mouse_mapper.plan_recenter_if_outside(client_rect)
+            if recenter.mode == "absolute":
+                self._inputs.move_mouse_absolute(recenter.x, recenter.y)
         # Toggling Caps Lock changes the real keyboard state, which posted keys never depend on.
         if self.input_method != "postmessage" and ctypes.windll.user32.GetKeyState(0x14) & 1:
             self.active_keys.add("capslock")
@@ -451,6 +475,27 @@ class GeneralGameEnv(gym.Env):
         """Posted input targets the attached game window."""
         if self.input_method == "postmessage":
             self._inputs.hwnd = self.game_hwnd
+
+    def _game_client_rect(self):
+        """Return (left, top, width, height) of the game client area in physical screen pixels."""
+        if sys.platform != "win32" or not self.game_hwnd:
+            return None
+        try:
+            _, _, client = window_geometry(self.game_hwnd)
+        except Exception:
+            return None
+        if client[2] < 64 or client[3] < 64:
+            return None
+        return client
+
+    def _log_mouse_mapping(self, client_rect):
+        if sys.platform != "win32":
+            return
+        dpi_scale = window_dpi_scale(self.game_hwnd)
+        summary = self._mouse_mapper.describe(client_rect, dpi_scale=dpi_scale)
+        if summary != self._last_mouse_mapping_info:
+            self._last_mouse_mapping_info = summary
+            print(summary, flush=True)
 
     def refocus_game_window(self):
         self._check_stop()
@@ -604,6 +649,9 @@ class GeneralGameEnv(gym.Env):
                 retain_inputs = bool(keep_inputs())
         finally:
             self._executing_realtime = False
+            mapper = getattr(self, "_mouse_mapper", None)
+            if mapper is not None:
+                mapper.reset_residuals()
             if not retain_inputs:
                 self._execute_no_op_action()
 
@@ -645,9 +693,7 @@ class GeneralGameEnv(gym.Env):
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
-            result = self._inputs.move_mouse(x, y)
-            if result is False or result is None:
-                raise RuntimeError("Input mouse movement failed")
+            self._move_mouse_mapped(x, y)
         if wheel:
             self._check_realtime_input()
             result = self._inputs.scroll(clicks=int(wheel))
@@ -658,6 +704,40 @@ class GeneralGameEnv(gym.Env):
         deadline = (started + self.action_duration
                     + self._focus_wait_seconds - focus_wait_before)
         self._wait(deadline - time.monotonic())
+
+    def _move_mouse_mapped(self, x, y):
+        mapper = getattr(self, "_mouse_mapper", None)
+        if mapper is None:
+            result = self._inputs.move_mouse(x, y)
+            if result is False or result is None:
+                raise RuntimeError("Input mouse movement failed")
+            return
+        if self.input_method == "postmessage":
+            client_size = None
+            try:
+                cw, ch, _, _ = self._inputs._client_area()
+                client_size = (cw, ch)
+            except Exception:
+                pass
+            mx, my = mapper.plan_postmessage_delta(x, y, client_size)
+            if not mx and not my:
+                return
+            result = self._inputs.move_mouse(mx, my)
+            if result is False or result is None:
+                raise RuntimeError("Input mouse movement failed")
+            return
+        client_rect = self._game_client_rect()
+        if client_rect is not None:
+            self._log_mouse_mapping(client_rect)
+        plan = mapper.plan_move(x, y, client_rect)
+        if plan.mode == "noop":
+            return
+        if plan.mode == "absolute":
+            result = self._inputs.move_mouse_absolute(plan.x, plan.y)
+        else:
+            result = self._inputs.move_mouse(plan.x, plan.y)
+        if result is False or result is None:
+            raise RuntimeError("Input mouse movement failed")
 
     def _release_keys(self, keys):
         failures = {}

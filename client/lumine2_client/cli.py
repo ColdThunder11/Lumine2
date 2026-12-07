@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from lumine2_client.config import CONFIG_PATH, apply_config
+from lumine2_client.env.mouse_mapping import parse_mouse_scale
 from lumine2_client.env.post_message import INPUT_METHODS
 from lumine2_client.env.stop_hotkey import StopController
 from lumine2_client.env.window_capture import CAPTURE_METHODS
@@ -43,6 +44,10 @@ def parse_args(argv=None):
                         help="monitor: the whole display, cropped to the game window; window: the game window "
                              "itself, even when other windows cover it; overrides capture_method in config.json "
                              "(default: window with postmessage input, otherwise monitor)")
+    parser.add_argument("--mouse-scale", default=None,
+                        help="Mouse movement scale for UI cursor mapping: 'auto' (scale from 1920x1080 "
+                             "reference to game client physical size) or a positive float (e.g. 1.0, 2.0); "
+                             "overrides mouse_scale in config.json")
     parser.add_argument("--user-mouse-pause-ms", type=float, default=0.0,
                         help="Pause agent for N ms after physical user mouse input (0 disables; try 750 when enabling; default: %(default)s)")
     parser.add_argument("--execution-data-path", type=Path)
@@ -75,6 +80,14 @@ def parse_args(argv=None):
         parse_frame_size(args.frame_size)
     except ValueError as exc:
         parser.error(f"--frame-size: {exc}")
+    if args.mouse_scale is not None:
+        try:
+            args.mouse_scale = parse_mouse_scale(args.mouse_scale)
+            args._mouse_scale_explicit = True
+        except ValueError as exc:
+            parser.error(f"--mouse-scale: {exc}")
+    else:
+        args._mouse_scale_explicit = False
     return args
 
 
@@ -190,7 +203,8 @@ def run_evaluation(run_loop, argv=None):
                                   monitor_index=args.monitor_index, stop_event=stop.event,
                                   process_name=args.process_name,
                                   crop_to_window=not args.no_crop_window,
-                                  input_method=args.input_method, capture_method=args.capture_method)
+                                  input_method=args.input_method, capture_method=args.capture_method,
+                                  mouse_scale=args.mouse_scale)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
                     run_loop(game, model, args, fout, system_prompt=system_prompt)

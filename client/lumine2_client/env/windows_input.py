@@ -65,6 +65,8 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_SCANCODE = 0x0008
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
 WHEEL_DELTA = 120
 MOUSE_BUTTON_FLAGS = {"left": (0x0002, 0x0004), "middle": (0x0020, 0x0040), "right": (0x0008, 0x0010)}
 
@@ -264,6 +266,29 @@ def set_mouse_button(button, pressed):
 
 def move_mouse(dx, dy):
     return _send_mouse(dx, dy, 0, MOUSEEVENTF_MOVE)
+
+
+def normalize_virtual_desktop_coords(x, y, virtual_rect):
+    """Map physical virtual-desktop pixel (x, y) to Win32 SendInput absolute [0, 65535] coords."""
+    vleft, vtop, vwidth, vheight = virtual_rect
+    if vwidth <= 0 or vheight <= 0:
+        raise ValueError(f"Invalid virtual screen dimensions: {virtual_rect!r}")
+    clamped_x = min(max(int(x), vleft), vleft + vwidth - 1)
+    clamped_y = min(max(int(y), vtop), vtop + vheight - 1)
+    # Windows maps [0, 65535] via floor(n * dim / 65536); target the pixel centre (+0.5).
+    norm_x = min(65535, max(0, int(((clamped_x - vleft) + 0.5) * 65536 / vwidth)))
+    norm_y = min(65535, max(0, int(((clamped_y - vtop) + 0.5) * 65536 / vheight)))
+    return norm_x, norm_y
+
+
+def move_mouse_absolute(x, y, virtual_rect=None):
+    """Move the cursor to physical screen pixel (x, y) using virtual-desktop absolute SendInput."""
+    if virtual_rect is None:
+        from lumine2_client.env.window_capture import virtual_screen_rect
+        virtual_rect = virtual_screen_rect()
+    norm_x, norm_y = normalize_virtual_desktop_coords(x, y, virtual_rect)
+    return _send_mouse(norm_x, norm_y, 0,
+                       MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
 
 
 def scroll(clicks):

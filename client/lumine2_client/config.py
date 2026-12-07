@@ -4,6 +4,7 @@ import json
 
 from lumine2_client.model.action_protocol import canonical_key
 from lumine2_client.env.action_continuity import ContinuitySettings, action_profile
+from lumine2_client.env.mouse_mapping import parse_mouse_scale
 from lumine2_client.env.post_message import INPUT_METHODS
 from lumine2_client.env.window_capture import CAPTURE_METHODS
 from lumine2_client.paths import CONFIG_PATH
@@ -13,9 +14,9 @@ from lumine2_client.paths import CONFIG_PATH
 # for every game, and "games" overrides them per prompt name. process_name only
 # makes sense per game.
 REQUIRED_CONFIG_FIELDS = {"default_instruction", "default_handoff_release_keys"}
-CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity", "input_method", "capture_method"}
+CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity", "input_method", "capture_method", "mouse_scale"}
 GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys", "action_profile",
-                      "input_method", "capture_method"}
+                      "input_method", "capture_method", "mouse_scale"}
 
 
 def read_config(config_path, known_games):
@@ -53,6 +54,11 @@ def _check_section(section, allowed, where):
     for field, choices in (("input_method", INPUT_METHODS), ("capture_method", CAPTURE_METHODS)):
         if field in section and section[field] not in choices:
             raise ValueError(f"{where}: {field} must be one of: {', '.join(choices)}")
+    if "mouse_scale" in section:
+        try:
+            section["mouse_scale"] = parse_mouse_scale(section["mouse_scale"])
+        except ValueError as exc:
+            raise ValueError(f"{where}: invalid mouse_scale: {exc}") from exc
     for field, parse in (("action_continuity", ContinuitySettings.read), ("action_profile", action_profile)):
         if field in section:
             try:
@@ -96,3 +102,10 @@ def apply_config(args, known_games):
     default_capture = "window" if args.input_method == "postmessage" else "monitor"
     args.capture_method = (args.capture_method or game_config.get("capture_method")
                            or config.get("capture_method") or default_capture)
+    if not getattr(args, "_mouse_scale_explicit", False):
+        if "mouse_scale" in game_config:
+            args.mouse_scale = game_config["mouse_scale"]
+        elif "mouse_scale" in config:
+            args.mouse_scale = config["mouse_scale"]
+        else:
+            args.mouse_scale = None
