@@ -10,8 +10,8 @@ rem  Double-click this file. Wait for "Uvicorn running on ...", then
 rem  start the client with start_client.bat. Press Ctrl+C to stop.
 rem
 rem  Extra arguments are passed to the server, for example:
-rem      start_server_lowraw.bat --no-reasoning
-rem      start_server_lowraw.bat --help
+rem      start_server_lowvraw.bat --no-reasoning
+rem      start_server_lowvraw.bat --help
 rem ===================================================================
 
 rem ---- Settings for this machine: edit these lines ------------------

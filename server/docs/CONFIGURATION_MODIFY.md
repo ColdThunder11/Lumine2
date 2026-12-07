@@ -42,5 +42,5 @@
 
 ## 3. 根目录 Windows 启动配置
 
-- [model_path.txt](../../model_path.txt)：Windows 一键启动脚本 [start_server.bat](../../start_server.bat) 与 [start_server_lowraw.bat](../../start_server_lowraw.bat) 均会从该文件的首个非空、非注释行读取 `MODEL_PATH`（模型本地目录路径）。
-- [start_server_lowraw.bat](../../start_server_lowraw.bat)：极低显存启动脚本，在 `start_nvfp4.ps1` 基础上自动开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`，并将上下文减半（`MAX_LEN=65536`、`ACTION_WINDOW_FRAMES=60`、`FORCE_THINKING_STEPS=60`、`REASONING_HISTORY_ROUNDS=8`、`MTP_KV_LEN=8192`）。
+- [model_path.txt](../../model_path.txt)：Windows 一键启动脚本 [start_server.bat](../../start_server.bat) 与 [start_server_lowvraw.bat](../../start_server_lowvraw.bat) 均会从该文件的首个非空、非注释行读取 `MODEL_PATH`（模型本地目录路径）。
+- [start_server_lowvraw.bat](../../start_server_lowvraw.bat)：极低显存启动脚本，在 `start_nvfp4.ps1` 基础上自动开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`，并将上下文减半（`MAX_LEN=65536`、`ACTION_WINDOW_FRAMES=60`、`FORCE_THINKING_STEPS=60`、`REASONING_HISTORY_ROUNDS=8`、`MTP_KV_LEN=8192`）。
