@@ -115,12 +115,6 @@ Checkpoint location, KV cache capacity and the context length used during fine-t
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">131072</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Context length the checkpoint was fine-tuned at; RoPE is in-distribution up to here. <em>(advanced)</em></td>
     </tr>
-    <tr>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PREFILL_<wbr>CHUNK</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">2048</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Maximum tokens per prefill chunk; smaller chunks reduce temporary VRAM use. <em>(advanced)</em></td>
-    </tr>
   </tbody>
 </table>
 
@@ -508,18 +502,6 @@ KV cache precision, attention backends and architecture-specific kernel switches
     </tr>
   </thead>
   <tbody>
-    <tr>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NVFP4_<wbr>MODE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">native</code> | <code style="white-space: normal; overflow-wrap: anywhere;">reference</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">native</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">NVFP4 checkpoint execution: native requires SM120 and a working native kernel; reference explicitly selects the slower dequantization reference path.</td>
-    </tr>
-    <tr>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NVFP4_<wbr>VRAM_<wbr>BUDGET_<wbr>GIB</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Opt-in NVFP4 server VRAM budget in GiB; 0 disables the budget check. The launcher leaves this disabled and reports memory after warmup; this does not reserve memory for the game.</td>
-    </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>

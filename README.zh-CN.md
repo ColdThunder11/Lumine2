@@ -15,6 +15,13 @@
 
 **Lumine 2** 是一个开源的通用游戏智能体，像人一样直接看屏幕画面、用键盘鼠标操作，并在需要时动态思考规划，能实时打通整部现代 3A 游戏，也能直接上手训练中从未见过的新游戏。它基于 **Qwen3.5-9B**，以 5 Hz 读取 720p 游戏画面、以 30 Hz 输出键鼠操作，借助 **SASH** 双层记忆机制同时记住最近 24 秒的画面与几分钟前的思考。配合自研实时推理引擎，在**单张 RTX 5090 D v2 显卡**上就能边跑游戏边实时游玩。
 
+### Fork修改内容
+本fork从[DeSinc的fork](https://github.com/DeSinc/Lumine2)和各个项目的启发，优化了截图和输入模块，并且提供了更小的量化版本模型的推理支持，目标是为16G显存的显卡提供单机运行模型和游戏的能力，默认启动脚本为5070Ti配置，将显存占用控制在10GB以内来留出一定显存给游戏运行。
+| 模型 | 下载地址 | 备注 |
+| :--- | :---: | ---: |
+| Lumine2-CN-FP8-NVFP4-GPTQ-EXP | [Google Drive](https://drive.google.com/drive/folders/1T9kuQAxEPGsFAv-6jUwTklVCA95N83sD?usp=drive_link) | 供50系显卡使用 |
+| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=drive_link) | 供30-40系显卡使用 |
+
 <a id="overview"></a>
 <a id="highlights"></a>
 

@@ -15,6 +15,14 @@
 
 **Lumine 2** is an open-source generalist game agent that watches the screen, plays with a keyboard and mouse, and thinks adaptively when needed just like a human. It completes full-length modern AAA games in real time and plays games it never saw during training. Built on **Qwen3.5-9B**, it observes 720p gameplay at 5 Hz and outputs keyboard and mouse actions at 30 Hz, using **SASH** two-timescale memory to combine the last 24 seconds of frames with thoughts from minutes ago. Powered by our custom real-time serving engine, it runs smoothly alongside the game on a **single RTX 5090 D v2** GPU.
 
+### Fork Modifications
+Inspired by [DeSinc's fork](https://github.com/DeSinc/Lumine2) and related projects, this fork optimizes the screen capture and input modules and adds inference support for smaller quantized model variants. The goal is to enable co-running both the model and the game on a single 16 GB VRAM GPU; the default launch script targets an RTX 5070 Ti configuration, keeping model VRAM usage under 10 GB to leave headroom for the game.
+
+| Model | Download | Notes |
+| :--- | :---: | ---: |
+| Lumine2-CN-FP8-NVFP4-GPTQ-EXP | [Google Drive](https://drive.google.com/drive/folders/1T9kuQAxEPGsFAv-6jUwTklVCA95N83sD?usp=drive_link) | For RTX 50-series GPUs |
+| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=drive_link) | For RTX 30/40-series GPUs |
+
 <a id="overview"></a>
 <a id="highlights"></a>
 

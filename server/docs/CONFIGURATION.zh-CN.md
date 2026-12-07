@@ -115,12 +115,6 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">131072</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">模型微调时的上下文长度；在此长度以内，RoPE 位置编码处于训练分布范围内。 <em>（高级）</em></td>
     </tr>
-    <tr>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PREFILL_<wbr>CHUNK</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">2048</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">每个预填充分块的最大 token 数；减小此值可降低临时显存占用。 <em>（高级）</em></td>
-    </tr>
   </tbody>
 </table>
 
@@ -508,18 +502,6 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
     </tr>
   </thead>
   <tbody>
-    <tr>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NVFP4_<wbr>MODE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">native</code> | <code style="white-space: normal; overflow-wrap: anywhere;">reference</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">native</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">NVFP4 检查点执行模式：native 要求 SM120 和可用的原生内核；reference 显式选择较慢的反量化参考路径。</td>
-    </tr>
-    <tr>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NVFP4_<wbr>VRAM_<wbr>BUDGET_<wbr>GIB</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">float</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">NVFP4 服务显存预算（GiB）；0 表示不启用预算检查。启动脚本默认关闭限制，在预热后打印显存占用；此设置不会为游戏预留显存。</td>
-    </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
