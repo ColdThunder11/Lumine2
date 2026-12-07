@@ -180,7 +180,8 @@ def _event_summary(e: dict) -> str:
     if ev == "error":
         return f"{e['exc_type']}: {e['msg']}"
     if ev == "startup":
-        return f"model={e['model_path']}  max_len={e['max_len']}  device={e['device']}"
+        return (f"model={e['model_path']}  max_len={e['max_len']}  device={e['device']}  "
+                f"gpu={e.get('gpu', 'unknown')}")
     if ev == "async_context_compact":
         return f"turn={e['turn']}  compact_ms={e['compact_ms']}  kv={e['kv_after']}"
     return str(e)
@@ -193,15 +194,36 @@ def _event_summary(e: dict) -> str:
 # import it freely.
 _weights = None
 _executor: GraphExecutor | None = None
+_gpu_info: dict = {}
 _processor = None
 _ip = None                     # the checkpoint's image processor
 _ps = _ms = _tps = 0           # patch, merge and temporal patch sizes
 _ev: list = []                 # pre-allocated CUDA timing events, reused every request
 
 
+def _describe_gpu(device: torch.device) -> dict:
+    """Read the serving rank's device identity once at startup."""
+    props = torch.cuda.get_device_properties(device.index)
+    raw_uuid = getattr(props, "uuid", None)
+    gpu_uuid = str(raw_uuid) if raw_uuid is not None else ""
+    if gpu_uuid and torch.version.hip is None:
+        gpu_uuid = "GPU-" + gpu_uuid.removeprefix("GPU-")
+    pci_address = None
+    domain, bus, slot = (getattr(props, field, None)
+                         for field in ("pci_domain_id", "pci_bus_id", "pci_device_id"))
+    if all(part is not None for part in (domain, bus, slot)):
+        pci_address = f"{domain:04x}:{bus:02x}:{slot:02x}"
+    return {
+        "gpu": props.name,
+        "gpu_uuid": gpu_uuid or None,
+        "gpu_device_index": device.index,
+        "gpu_pci_address": pci_address,
+    }
+
+
 def init_engine() -> None:
     """Load weights, build the CUDA-graph executor and warm it up (TP rank 0)."""
-    global _weights, _executor, _processor, _ip, _ps, _ms, _tps, _ev
+    global _weights, _executor, _gpu_info, _processor, _ip, _ps, _ms, _tps, _ev
     from sash.nvfp4_memory import NVFP4MemoryMonitor
     memory_monitor = NVFP4MemoryMonitor.begin(MODEL_PATH, engine.DEVICE)
     print(f"Loading weights from {MODEL_PATH} ...", flush=True)
@@ -211,6 +233,7 @@ def init_engine() -> None:
     _executor = GraphExecutor(_weights)
     if memory_monitor is not None:
         memory_monitor.record("executor_and_graphs")
+    _gpu_info = _describe_gpu(_executor.kv_seq.device)
     _processor = AutoProcessor.from_pretrained(MODEL_PATH)
     _ip = _processor.image_processor
     _ps, _ms, _tps = _ip.patch_size, _ip.merge_size, _ip.temporal_patch_size
@@ -2391,6 +2414,7 @@ async def health():
             "arch_name": getattr(getattr(_executor, "arch", None), "arch_name", "unknown"),
             "tp_size": int(getattr(_executor, "tp_size", 1)),
             "tp_rank": int(getattr(_executor, "tp_rank", 0)),
+            **_gpu_info,
             "tp2_nv12_p2p": bool(getattr(_executor, "tp_ctx", None) is not None),
             "kv_backend": getattr(getattr(_executor, "kv_backend", None), "kind", "paged_fp8"),
             "decode_nsplit": getattr(getattr(_executor, "arch", None), "decode_nsplit", getattr(engine, "FUSED_DECODE_NSPLIT", 32)),
@@ -2568,6 +2592,7 @@ def main():
         "arch_name": getattr(getattr(_executor, "arch", None), "arch_name", "unknown"),
         "tp_size": int(getattr(_executor, "tp_size", 1)),
         "tp_rank": int(getattr(_executor, "tp_rank", 0)),
+        **_gpu_info,
         "tp2_nv12_p2p": bool(getattr(_executor, "tp_ctx", None) is not None),
         "kv_backend": getattr(getattr(_executor, "kv_backend", None), "kind", "paged_fp8"),
         "decode_nsplit": getattr(getattr(_executor, "arch", None), "decode_nsplit", engine.FUSED_DECODE_NSPLIT),

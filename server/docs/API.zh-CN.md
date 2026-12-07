@@ -62,4 +62,6 @@ print(json.load(urllib.request.urlopen(request))["choices"][0]["message"]["conte
 | `POST /reset` | 清空当前会话 |
 | `GET /health` | 查看引擎、模式、缓存与内核状态 |
 
+`/health` 与启动日志报告 HTTP 服务所在的推理进程（`tp_rank`）使用的显卡，包括 `gpu`（名称）、`gpu_device_index`（进程内 CUDA 或 HIP 设备编号）、`gpu_uuid` 和 `gpu_pci_address`（PCI 域、总线和设备槽位）。运行时未提供 UUID 或 PCI 地址时，对应字段为 `null`。
+
 </details>

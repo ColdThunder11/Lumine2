@@ -256,6 +256,21 @@ $env:STRICT_NO_POST_WARMUP_JIT = "1"
 python -m sash.check_install --verify-warmup
 ```
 
+#### 在多 GPU Windows 主机上选择推理显卡
+
+如果一张显卡运行游戏，另一张显卡负责单卡推理，请在运行 Server 的 PowerShell 中通过 UUID 选择推理显卡。安装阶段需要运行 GPU 冒烟测试时，使用相同的选择。
+
+```powershell
+nvidia-smi --query-gpu=index,name,uuid --format=csv
+$env:CUDA_VISIBLE_DEVICES = Read-Host 'Inference GPU UUID (GPU-...)'
+$env:TP_SIZE = '1'
+python -m sash.server --host 127.0.0.1 --port 8000 --idle-reset-secs 3600
+```
+
+使用已安装的 Server 环境，并按上文设置 `MODEL_PATH`。指定显卡在 Server 进程内映射为 CUDA 设备 0。通过 `/health` 的 `gpu` 和 `gpu_uuid` 确认推理设备。
+
+Windows Client 负责采集游戏画面和发送键鼠输入。可在 **设置 → 系统 → 屏幕 → 显卡** 中为游戏可执行文件选择渲染显卡。游戏提供独立显卡设置或启动参数时，按需使用，并通过游戏的渲染日志或任务管理器的 **GPU 引擎** 列确认实际设备。
+
 <a id="installer-notes"></a>
 
 <details>

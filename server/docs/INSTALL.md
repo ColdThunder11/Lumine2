@@ -317,6 +317,21 @@ $env:STRICT_NO_POST_WARMUP_JIT = "1"
 python -m sash.check_install --verify-warmup
 ```
 
+#### Choose an inference GPU on a multi-GPU Windows PC
+
+To run the game on one GPU and single-GPU inference on another, select the inference GPU by UUID in the PowerShell that runs the server. Apply the same selection before any installation smoke test.
+
+```powershell
+nvidia-smi --query-gpu=index,name,uuid --format=csv
+$env:CUDA_VISIBLE_DEVICES = Read-Host 'Inference GPU UUID (GPU-...)'
+$env:TP_SIZE = '1'
+python -m sash.server --host 127.0.0.1 --port 8000 --idle-reset-secs 3600
+```
+
+Use the installed server environment and set `MODEL_PATH` as above. The selected GPU becomes CUDA device 0 inside the server. Compare the `gpu` and `gpu_uuid` fields in `/health` with the intended device.
+
+The Windows client captures the game window or display and sends input. Set the game's rendering adapter in **Settings → System → Display → Graphics** for the game executable. If the game provides its own adapter setting or launcher option, use it as needed. Verify the actual renderer in the game's graphics log or in Task Manager's **GPU engine** column.
+
 <a id="installer-notes"></a>
 
 <details>
