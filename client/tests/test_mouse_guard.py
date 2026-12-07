@@ -36,7 +36,10 @@ class UserMouseGuardTests(unittest.TestCase):
 
     def test_cli_parses_and_validates_user_mouse_pause_ms(self):
         default_args = parse_args(["--game", "cyberpunk_2077_en"])
-        self.assertEqual(default_args.user_mouse_pause_ms, 0.0)
+        self.assertEqual(default_args.user_mouse_pause_ms, 1000.0)
+
+        disabled_args = parse_args(["--game", "cyberpunk_2077_en", "--user-mouse-pause-ms", "0"])
+        self.assertEqual(disabled_args.user_mouse_pause_ms, 0.0)
 
         custom_args = parse_args(["--game", "cyberpunk_2077_en", "--user-mouse-pause-ms", "750"])
         self.assertEqual(custom_args.user_mouse_pause_ms, 750.0)

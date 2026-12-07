@@ -18,7 +18,7 @@ from lumine2_client.paths import PROMPT_ROOT
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Manually open a game and run real-time evaluation. Press Ctrl+F12 to stop.")
+        description="Manually open a game and run real-time evaluation. Press Ctrl+F12 to pause/resume, Ctrl+C to stop.")
     parser.add_argument("--instruction",
                         help="Task instruction; overrides games.<game>.instruction and "
                              "default_instruction in config.json")
@@ -29,7 +29,7 @@ def parse_args(argv=None):
     parser.add_argument("--start-delay", type=float, default=5,
                         help="Seconds before focusing/controlling the game (default: %(default)s)")
     parser.add_argument("--monitor-index", type=int, default=1)
-    parser.add_argument("--max-steps", type=int, default=0, help="0 runs until Ctrl+F12")
+    parser.add_argument("--max-steps", type=int, default=0, help="0 runs until Ctrl+C")
     parser.add_argument("--frame-size", default=None,
                         help="Max model input resolution WxH (e.g. 1280x720, 960x540, 864x480, 640x360, or auto; capped at 1920x1080; overrides LUMINE_FRAME_SIZE, default: 1280x720)")
     parser.add_argument("--no-crop-window", action="store_true",
@@ -48,13 +48,25 @@ def parse_args(argv=None):
                         help="Mouse movement scale for UI cursor mapping: 'auto' (scale from 1920x1080 "
                              "reference to game client physical size) or a positive float (e.g. 1.0, 2.0); "
                              "overrides mouse_scale in config.json")
-    parser.add_argument("--user-mouse-pause-ms", type=float, default=0.0,
-                        help="Pause agent for N ms after physical user mouse input (0 disables; try 750 when enabling; default: %(default)s)")
+    parser.add_argument("--user-mouse-pause-ms", type=float, default=1000.0,
+                        help="Pause agent for N ms after physical user mouse input (0 disables; default: %(default)s)")
     parser.add_argument("--execution-data-path", type=Path)
     parser.add_argument("--config", type=Path,
                         help=f"JSON config file (default: {CONFIG_PATH.name} in the client directory)")
     parser.add_argument("--model-api-url", metavar="URL",
                         help="Use a compatible model service for this run; overrides MODEL_API_URL and MODEL_BASE_URL")
+    parser.add_argument("--advisor-api-url", metavar="URL",
+                        help="Optional OpenAI Responses API endpoint for stuck-recovery guidance "
+                             "(e.g. https://api.openai.com/v1/responses; overrides ADVISOR_API_URL)")
+    parser.add_argument("--advisor-model", metavar="MODEL",
+                        help="Enable cloud multimodal advisor with this Responses API model name "
+                             "(overrides advisor.model and ADVISOR_MODEL)")
+    parser.add_argument("--advisor-stuck-seconds", type=float, default=None,
+                        help="Seconds of visual stagnation before auto-consulting the advisor")
+    parser.add_argument("--advisor-cooldown-seconds", type=float, default=None,
+                        help="Minimum seconds between automatic advisor consultations")
+    parser.add_argument("--advisor-pause-while-waiting", action="store_true",
+                        help="Pause local actions while waiting for the cloud advisor response")
     args = parser.parse_args(argv)
     if args.model_api_url is not None:
         from lumine2_client.model.client import normalize_endpoint
@@ -63,6 +75,21 @@ def parse_args(argv=None):
             args.model_api_url = normalize_endpoint(args.model_api_url)
         except ValueError as exc:
             parser.error(f"--model-api-url: {exc}")
+    if args.advisor_api_url is not None:
+        from lumine2_client.model.advisor import normalize_responses_endpoint
+
+        try:
+            args.advisor_api_url = normalize_responses_endpoint(args.advisor_api_url)
+        except ValueError as exc:
+            parser.error(f"--advisor-api-url: {exc}")
+    if args.advisor_model is not None:
+        args.advisor_model = args.advisor_model.strip()
+        if not args.advisor_model:
+            parser.error("--advisor-model must not be empty")
+    if args.advisor_stuck_seconds is not None and not 0 < args.advisor_stuck_seconds < float("inf"):
+        parser.error("--advisor-stuck-seconds must be finite and > 0")
+    if args.advisor_cooldown_seconds is not None and not 0 <= args.advisor_cooldown_seconds < float("inf"):
+        parser.error("--advisor-cooldown-seconds must be finite and >= 0")
     if args.process_name is not None:
         args.process_name = args.process_name.strip()
         if not args.process_name:
@@ -183,13 +210,29 @@ def run_evaluation(run_loop, argv=None):
     )
     save_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Execution log: {save_path.resolve()}", flush=True)
-    print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
+    if args.advisor.enabled:
+        print(
+            f"Advisor (OpenAI Responses): model={args.advisor.model} url={args.advisor.api_url} "
+            f"(stuck={args.advisor.stuck_seconds:g}s, cooldown={args.advisor.cooldown_seconds:g}s, "
+            "hotkey=Ctrl+F11)",
+            flush=True,
+        )
+    print("Press Ctrl+F12 to pause/resume capture and control; press Ctrl+C in the console to stop.", flush=True)
     try:
         with StopController() as stop, make_model_client(endpoint=args.model_api_url) as client:
             server_config = stop.call(client.check_server_config, log_path=save_path)
             prompt = load_prompt(args.game, client.mode)
-            system_prompt = build_system_prompt(
-                prompt, args.instruction, server_config.get("reasoning_history_rounds"))
+            history_rounds = server_config.get("reasoning_history_rounds")
+            system_prompt = build_system_prompt(prompt, args.instruction, history_rounds)
+            advisor = None
+            if args.advisor.enabled:
+                from lumine2_client.model.advisor import AdvisorCoordinator
+                advisor = AdvisorCoordinator(
+                    args.advisor,
+                    base_instruction=args.instruction,
+                    game_name=args.game,
+                    language=prompt_language(args.game),
+                )
             model = InterruptibleModel(client, stop)
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()
@@ -201,14 +244,24 @@ def run_evaluation(run_loop, argv=None):
             stop.wait(args.start_delay)
             game = GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
                                   monitor_index=args.monitor_index, stop_event=stop.event,
+                                  pause_event=stop.pause_event,
                                   process_name=args.process_name,
                                   crop_to_window=not args.no_crop_window,
                                   input_method=args.input_method, capture_method=args.capture_method,
                                   mouse_scale=args.mouse_scale)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
-                    run_loop(game, model, args, fout, system_prompt=system_prompt)
+                    run_loop(
+                        game, model, args, fout,
+                        system_prompt=system_prompt,
+                        prompt_template=prompt,
+                        reasoning_history_rounds=history_rounds,
+                        advisor=advisor,
+                        advisor_event=stop.advisor_event,
+                    )
             finally:
+                if advisor is not None:
+                    advisor.close()
                 game.close()
     except KeyboardInterrupt:
         print("Stopped. Model-controlled keys and mouse buttons released.", flush=True)

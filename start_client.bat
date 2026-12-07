@@ -8,8 +8,8 @@ rem     "Uvicorn running on ...".
 rem  2. Open the game and enter a playable scene.
 rem  3. Double-click this file and pick the game.
 rem
-rem  Ctrl+F12 stops the agent at any time. Extra arguments are passed
-rem  to the client, for example:
+rem  Ctrl+F12 pauses/resumes capture and control; Ctrl+C stops the client.
+rem  Extra arguments are passed to the client, for example:
 rem      start_client.bat --game genshin_impact_cn
 rem      start_client.bat --help
 rem ===================================================================
@@ -49,7 +49,8 @@ cd /d "%CLIENT_DIR%"
 echo Starting Lumine 2 Client
 echo   server : %SERVER_URL%
 echo   capture: %CAPTURE_METHOD%
-echo   stop   : Ctrl+F12 at any time
+echo   pause  : Ctrl+F12 to pause/resume
+echo   stop   : Ctrl+C in this window
 echo.
 set "PYTHONUNBUFFERED=1"
 "%PYTHON%" run.py --model-api-url "%SERVER_URL%/v1/chat/completions" --capture-method "%CAPTURE_METHOD%" %*

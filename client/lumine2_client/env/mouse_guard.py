@@ -1,7 +1,7 @@
 """Low-level Windows hook that detects physical user mouse input (ignoring injected SendInput).
 
 When the user physically moves or clicks the mouse, the agent pauses for
-`pause_seconds` (default 0.75s) after the last physical mouse event so the user
+`pause_seconds` (default 1.0s) after the last physical mouse event so the user
 can take over smoothly without fighting the model.
 """
 
@@ -37,7 +37,7 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
 
 
 class UserMouseGuard:
-    def __init__(self, pause_seconds: float = 0.75) -> None:
+    def __init__(self, pause_seconds: float = 1.0) -> None:
         self.pause_seconds = max(0.0, float(pause_seconds))
         self._pause_until = 0.0
         self._lock = threading.Lock()
@@ -68,6 +68,10 @@ class UserMouseGuard:
         with self._lock:
             if deadline > self._pause_until:
                 self._pause_until = deadline
+
+    def clear(self) -> None:
+        with self._lock:
+            self._pause_until = 0.0
 
     def __enter__(self) -> "UserMouseGuard":
         if self.pause_seconds <= 0 or sys.platform != "win32":

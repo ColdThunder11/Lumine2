@@ -14,7 +14,7 @@ MAX_RETRY_BACKOFF_SECONDS = 2.0
 INVALID_ACTION_RESET_THRESHOLD = 5
 # Grace window to hold non-movement inputs across a batch boundary while the
 # next inference finishes (movement keys in release_keys still stop at 200ms).
-INPUT_HANDOFF_GRACE_SECONDS = 0.500
+INPUT_HANDOFF_GRACE_SECONDS = 0.700
 # Mouse-button holds (e.g. UI drag-and-drop) stay stationary during waits and
 # must survive slower action or reasoning turns so dragged items are not dropped.
 MOUSE_HOLD_HANDOFF_GRACE_SECONDS = 2.500
@@ -210,13 +210,32 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
         model_client.reset()
         game.reset()
         with UserMouseGuard(pause_seconds=user_mouse_pause_secs) as mouse_guard:
+            pause_event = getattr(game, "pause_event", None)
+
+            def is_manual_paused() -> bool:
+                return bool(pause_event is not None and pause_event.is_set())
+
+            def is_any_paused() -> bool:
+                return is_manual_paused() or mouse_guard.is_paused()
+
+            manual_paused = False
             mouse_paused = False
-            pending = submit_observation()
             while True:
                 game._check_stop()
                 logger.check()
-                if mouse_guard.is_paused():
-                    if not mouse_paused:
+                manual_now = is_manual_paused()
+                if manual_paused and not manual_now:
+                    manual_paused = False
+                    mouse_guard.clear()
+                    print("[Resumed: Ctrl+F12] Resuming capture and control.", flush=True)
+                mouse_now = (not manual_now) and mouse_guard.is_paused()
+                if manual_now or mouse_now:
+                    if manual_now and not manual_paused:
+                        manual_paused = True
+                        mouse_paused = False
+                        print("[Paused: Ctrl+F12] Capture and control paused; releasing inputs. "
+                              "Press Ctrl+F12 again to resume (Ctrl+C to stop).", flush=True)
+                    elif mouse_now and not mouse_paused:
                         mouse_paused = True
                         pause_ms = int(round(user_mouse_pause_secs * 1000))
                         print(f"[Paused: user mouse takeover ({pause_ms}ms idle wait)] "
@@ -325,7 +344,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                                                              predicted_latency=latency.seconds)
                     executing = action_executor.submit(_execute_batch, game, action, active_timing,
                                                         args.handoff_release_keys, pending,
-                                                        abort_wait=mouse_guard.is_paused, **handoff)
+                                                        abort_wait=is_any_paused, **handoff)
                     active_record["action_status"] = "executing"
 
                 flush_records()

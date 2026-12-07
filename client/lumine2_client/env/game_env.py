@@ -113,7 +113,7 @@ class ActionTimer:
 
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
-                 *, stop_event=None, process_name=None, crop_to_window=True,
+                 *, stop_event=None, pause_event=None, process_name=None, crop_to_window=True,
                  input_method="sendinput", capture_method="monitor",
                  mouse_scale=None):
         super().__init__()
@@ -158,6 +158,7 @@ class GeneralGameEnv(gym.Env):
         self.frame_lock = threading.Lock()
         self.running = True
         self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self.pause_event = pause_event if pause_event is not None else threading.Event()
         self.capture_closed = threading.Event()
         self.capture_error = None
         self.capture_control = None
@@ -299,6 +300,9 @@ class GeneralGameEnv(gym.Env):
         @capture.event
         def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl):
             try:
+                pause_ev = getattr(self, "pause_event", None)
+                if pause_ev is not None and pause_ev.is_set():
+                    return
                 self._store_frame(frame.convert_to_bgr().frame_buffer)
             except Exception as exc:
                 self._capture_failed(exc)
@@ -523,7 +527,7 @@ class GeneralGameEnv(gym.Env):
                 if self._wait_for_game_focus(2):
                     return True
                 print("Could not focus the game automatically; switch to it within 10s "
-                      "with Alt+Tab or a click. (Ctrl+F12 stops)", flush=True)
+                      "with Alt+Tab or a click. (Ctrl+C stops)", flush=True)
                 if self._wait_for_game_focus(10):
                     return True
                 foreground = win32gui.GetForegroundWindow()
@@ -551,7 +555,7 @@ class GeneralGameEnv(gym.Env):
                 while True:
                     self._execute_no_op_action()
                     print("Game lost focus; input paused. Switch back within 10s. "
-                          "(Ctrl+F12 stops)", flush=True)
+                          "(Ctrl+C stops)", flush=True)
                     if not self._wait_for_game_focus(10):
                         raise RuntimeError("Game focus was lost for 10 seconds; aborting input")
                     # Restore even a partly pressed slice before its caller
@@ -638,13 +642,18 @@ class GeneralGameEnv(gym.Env):
         try:
             self._assert_game_focus()
             self._executing_realtime = True
+            pause_ev = getattr(self, "pause_event", None)
             for slice_action in action:
+                if pause_ev is not None and pause_ev.is_set():
+                    break
                 self._execute_one_step(slice_action)
                 if on_slice is not None:
                     on_slice(slice_action)
             if on_batch_complete is not None:
                 on_batch_complete()
-            if keep_inputs is None:
+            if pause_ev is not None and pause_ev.is_set():
+                retain_inputs = False
+            elif keep_inputs is None:
                 self._check_realtime_input()
             else:
                 retain_inputs = bool(keep_inputs())
@@ -680,7 +689,7 @@ class GeneralGameEnv(gym.Env):
         started = time.monotonic()
         focus_wait_before = self._focus_wait_seconds
         desired = {key if key in MOUSE_BUTTON_MAPPING else key.lower() for key in keys}
-        # Reserve the stop chord for the operator.
+        # Reserve the pause/resume chord for the operator.
         if desired & {"ctrl", "ctrlleft", "ctrlright"}:
             desired.discard("f12")
         self._release_keys(self.active_keys - desired)
