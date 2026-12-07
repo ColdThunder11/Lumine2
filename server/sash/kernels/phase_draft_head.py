@@ -31,7 +31,7 @@ def _phase_draft_kernel(X, REASON_W, REASON_S, REASON_IDS, SHORT_W, SHORT_S, SHO
                         COMPACT_REASON_OUT: tl.constexpr,
                         H: tl.constexpr, BLOCK_M: tl.constexpr,
                         BLOCK_N: tl.constexpr, BLOCK_H: tl.constexpr,
-                        USE_FP16: tl.constexpr):
+                        USE_FP16: tl.constexpr, IS_INT8: tl.constexpr):
     tile = tl.program_id(0)
     reasoning = tl.load(PHASE)
     if COMPACT_REASON_OUT and not reasoning:
@@ -53,7 +53,10 @@ def _phase_draft_kernel(X, REASON_W, REASON_S, REASON_IDS, SHORT_W, SHORT_S, SHO
             w_raw = tl.load(
                 weights + cols[:, None] * H + hs[None, :],
                 (cols[:, None] < count) & (hs[None, :] < H), other=0.)
-            if USE_FP16:
+            if IS_INT8:
+                weight = w_raw.to(tl.bfloat16)
+                acc = tl.dot(x, tl.trans(weight), acc=acc, out_dtype=tl.float32)
+            elif USE_FP16:
                 acc = tl.dot(x.to(tl.float16), tl.trans(w_raw.to(tl.float16)),
                              acc=acc, out_dtype=tl.float32)
             else:
@@ -105,8 +108,9 @@ def phase_adaptive_draft_head(x, full_w, full_scale, short_w, short_scale,
         rw, rs, rids = (full_w if reason_w is None else reason_w,
                         full_scale if reason_scale is None else reason_scale,
                         short_ids)
-    if rw.dtype != torch.float8_e4m3fn or short_w.dtype != rw.dtype:
-        raise ValueError('Head weights must be float8_e4m3fn')
+    if rw.dtype not in (torch.float8_e4m3fn, torch.int8) or short_w.dtype != rw.dtype:
+        raise ValueError('Head weights must be float8_e4m3fn or int8')
+    is_int8 = rw.dtype == torch.int8
     if rs.dtype != torch.float32 or short_scale.dtype != torch.float32:
         raise ValueError('Head scales must be float32')
     if short_ids.dtype != torch.long or (has_reason_short and reason_ids.dtype != torch.long):
@@ -145,5 +149,6 @@ def phase_adaptive_draft_head(x, full_w, full_scale, short_w, short_scale,
         M=rows, V=vocab, REASON_N=reason_n, SHORT_N=shortlist,
         HAS_REASON_IDS=has_reason_short, COMPACT_REASON_OUT=compact_reason_out,
         H=hidden, BLOCK_M=16, BLOCK_N=64, BLOCK_H=block_h, USE_FP16=use_fp16,
+        IS_INT8=is_int8,
         num_warps=4, num_stages=n_stages)
     return out.reshape(*x.shape[:-1], out_cols)

@@ -123,8 +123,11 @@ class DeviceActionGrammar:
             if weights is None:
                 raise ValueError('Sparse grammar head requires model weights')
             self.ids = torch.as_tensor(compiled.action_token_ids.copy(), dtype=torch.long, device=device)
-            if weights.lm_fp8.shape[0] == self.vocab:
-                self.short_w = weights.lm_fp8.index_select(0, self.ids).contiguous()
+            lm_w = getattr(weights, 'lm_q8', None)
+            if lm_w is None:
+                lm_w = weights.lm_fp8
+            if lm_w.shape[0] == self.vocab:
+                self.short_w = lm_w.index_select(0, self.ids).contiguous()
                 self.short_s = weights.lm_s.reshape(-1).index_select(0, self.ids).contiguous()
             else:
                 # TP2 sharded lm_head: gather the small 473-row action union from temporary CPU copy.
@@ -206,24 +209,27 @@ class DeviceActionGrammar:
         # Mixed steps retain the full head. Ordinary action-only steps load only
         # the exact grammar union; per-state legality is applied during sampling.
         full = (self.scan(tokens) == self.thought).any()
+        lm_w = getattr(weights, 'lm_q8', None)
+        if lm_w is None:
+            lm_w = weights.lm_fp8
         if tp_ctx is not None:
-            v_half = weights.lm_fp8.shape[0]
+            v_half = lm_w.shape[0]
             rows = hidden.shape[0] * hidden.shape[1]
             if tp_ctx.rank == 0:
                 out = phase_adaptive_draft_head(
-                    hidden, weights.lm_fp8, weights.lm_s, self.short_w, self.short_s,
+                    hidden, lm_w, weights.lm_s, self.short_w, self.short_s,
                     self.ids, full, vocab_size=self.vocab,
                 ).bfloat16()
                 tp_ctx.gather_vocab_half_bf16(out, rows, v_half, pred_flag=full)
                 return out
             half = phase_adaptive_draft_head(
-                hidden, weights.lm_fp8, weights.lm_s, self.short_w, self.short_s,
+                hidden, lm_w, weights.lm_s, self.short_w, self.short_s,
                 self.ids, full, vocab_size=self.vocab, compact_reason_out=True,
             ).bfloat16()
             tp_ctx.gather_vocab_half_bf16(half, rows, v_half, pred_flag=full)
             return half
         return phase_adaptive_draft_head(
-            hidden, weights.lm_fp8, weights.lm_s, self.short_w, self.short_s,
+            hidden, lm_w, weights.lm_s, self.short_w, self.short_s,
             self.ids, full).bfloat16()
 
 

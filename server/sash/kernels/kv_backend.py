@@ -463,10 +463,10 @@ def make_kv_backend(
     arch: ArchProfile, q_heads: int, kv_heads: int, head_dim: int, dtype: torch.dtype,
     kv_cache_dtype: str = "fp8",
 ) -> KVCacheBackend:
-    """FP8 picks the architecture's FP8 layout; bf16 uses ContigBF16Backend everywhere."""
+    """FP8 picks the architecture's FP8 layout; bf16 (or SM8x Ampere) uses ContigBF16Backend."""
     if kv_cache_dtype not in KV_CACHE_DTYPES:
         raise ValueError(f"KV_CACHE_DTYPE={kv_cache_dtype!r}; use one of {', '.join(KV_CACHE_DTYPES)}")
-    if kv_cache_dtype == "bf16":
+    if kv_cache_dtype == "bf16" or arch.kv_backend_kind == "contig_bf16":
         return ContigBF16Backend(arch, q_heads, kv_heads, head_dim, dtype)
     if arch.kv_backend_kind == "sm90_contig_fp8_vt":
         return SM90ContigFP8VTBackend(arch, q_heads, kv_heads, head_dim, dtype)
