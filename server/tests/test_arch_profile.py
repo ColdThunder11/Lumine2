@@ -67,6 +67,21 @@ class ArchProfileTests(unittest.TestCase):
         self.assertTrue(backend.uses_sm120_prefill)
         self.assertEqual(backend.nsplit, 32)
 
+    def test_nvfp4_is_an_explicit_sm120_hardware_trait(self):
+        for cap, rocm, expected in (((12, 0), False, True), ((12, 0), True, False),
+                                    ((9, 0), False, False), ((8, 9), False, False),
+                                    ((8, 6), False, False), ((10, 0), False, False),
+                                    (None, False, False)):
+            with self.subTest(cap=cap, rocm=rocm):
+                prof = ap.resolve_arch_profile(cap, env={}, is_rocm=rocm)
+                self.assertIs(prof.supports_nvfp4, expected)
+
+    def test_nvfp4_trait_preserves_older_profile_constructors(self):
+        prof = ap.resolve_arch_profile((12, 0), env={})
+        previous_fields = dict(vars(prof))
+        previous_fields.pop("supports_nvfp4")
+        self.assertFalse(ap.ArchProfile(**previous_fields).supports_nvfp4)
+
     def test_generic_capability_defaults(self):
         for cap in ((8, 9), None):
             with self.subTest(cap=cap):

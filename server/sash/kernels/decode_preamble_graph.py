@@ -280,10 +280,24 @@ def install(ex):
     saved = [(v, v.clone()) for v in vars(ex).values() if isinstance(v, torch.Tensor)]
     rng = torch.cuda.get_rng_state()
     dev = ex.tok.device
+    graph_pool = getattr(ex, "_graph_pool", None)
     k = ex.mtp_logits_out.shape[-1]
     if not hasattr(ex, "spec_q0") or ex.spec_q0 is None:
         ex.spec_q0 = torch.zeros((1, 1, k), dtype=ex.mtp_logits_out.dtype, device=dev)
     ex.spec_d0 = torch.zeros((1, 1), dtype=torch.long, device=dev)
+    # Persistent cross-graph output buffers live outside the shared graph memory
+    # pool so replaying mtp_graph or vit_graph cannot overwrite spec outputs.
+    ex.spec_d1 = torch.zeros((1, 1), dtype=torch.long, device=dev)
+    ex.spec_d2 = torch.zeros((1, 1), dtype=torch.long, device=dev)
+    ex.spec_draft_ids = torch.zeros((3,), dtype=torch.long, device=dev)
+    ex.spec_accepts = torch.zeros((3,), dtype=torch.int32, device=dev)
+    ex.spec_sampled = torch.zeros((4,), dtype=torch.int32, device=dev)
+    ex.spec_p = None
+    ex.spec_q = None
+    if spec_diag.ENABLED and not (getattr(ex, "tp_ctx", None) is not None and ex.tp_ctx.rank == 1):
+        vocab = ex.out_logits.shape[-1]
+        ex.spec_p = torch.zeros((4, vocab), dtype=torch.float32, device=dev)
+        ex.spec_q = torch.zeros((3, vocab), dtype=torch.float32, device=dev)
 
     tp_ctx = getattr(ex, "tp_ctx", None)
     is_rank1 = tp_ctx is not None and tp_ctx.rank == 1
@@ -391,9 +405,20 @@ def install(ex):
             accepts = torch.zeros(3, dtype=torch.int32, device=dev)
             sampled = torch.zeros(4, dtype=torch.int32, device=dev)
         _sync_verify_consensus(accepts, sampled, drafts)
+        ex.spec_d1.copy_(d1)
+        ex.spec_d2.copy_(d2)
+        ex.spec_draft_ids.copy_(drafts)
+        ex.spec_accepts.copy_(accepts)
+        ex.spec_sampled.copy_(sampled)
+        if ex.spec_p is not None and p is not None:
+            ex.spec_p.copy_(p)
+        if ex.spec_q is not None and q is not None:
+            ex.spec_q.copy_(q)
         if use_unified:
-            _emit_post_verify_and_d0(ex, drafts, accepts, sampled, max_acc=3, chain_entries=2)
-        return d1, d2, drafts, accepts, sampled, p, q
+            _emit_post_verify_and_d0(
+                ex, ex.spec_draft_ids, ex.spec_accepts, ex.spec_sampled,
+                max_acc=3, chain_entries=2,
+            )
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -405,8 +430,8 @@ def install(ex):
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     ex.capturing = True
-    with torch.cuda.graph(graph):
-        outputs = preamble()
+    with torch.cuda.graph(graph, pool=graph_pool):
+        preamble()
     ex.capturing = False
     dn = list(ex.dn.values())
     ex._rec0_list = [d[2] for d in dn]
@@ -416,8 +441,6 @@ def install(ex):
     ex._rec_srcs = [ex._rec0_list, ex._rec1_list, ex._rec2_list]
     ex._rec_srcs_r3 = ex._rec_srcs
     ex.spec_preamble_graph = graph
-    (ex.spec_d1, ex.spec_d2, ex.spec_draft_ids,
-     ex.spec_accepts, ex.spec_sampled, ex.spec_p, ex.spec_q) = outputs
 
     ex.spec_preamble_graph_r2 = None
     ex._rec_srcs_r2 = None
@@ -470,8 +493,9 @@ def install(ex):
             ex.spec_draft_ids.copy_(drafts)
             ex.spec_accepts.copy_(accepts)
             ex.spec_sampled.copy_(sampled)
-            if spec_diag.ENABLED and not is_rank1:
+            if ex.spec_p is not None and p is not None:
                 ex.spec_p.copy_(p)
+            if ex.spec_q is not None and q is not None:
                 ex.spec_q.copy_(q)
             if use_unified:
                 _emit_post_verify_and_d0(
@@ -488,7 +512,7 @@ def install(ex):
         torch.cuda.synchronize()
         graph_r2 = torch.cuda.CUDAGraph()
         ex.capturing = True
-        with torch.cuda.graph(graph_r2):
+        with torch.cuda.graph(graph_r2, pool=graph_pool):
             preamble_r2()
         ex.capturing = False
         dn_r2 = list(ex.dn.values())

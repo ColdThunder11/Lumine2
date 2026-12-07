@@ -65,6 +65,9 @@ SETTINGS: tuple[Setting, ...] = (
        "Context length the checkpoint was fine-tuned at; RoPE is in-distribution up to here.",
        "模型微调时的上下文长度；在此长度以内，RoPE 位置编码处于训练分布范围内。",
        advanced=True),
+    _s("PREFILL_CHUNK", "int", "2048", MODEL,
+       "Maximum tokens per prefill chunk; smaller chunks reduce temporary VRAM use.",
+       "每个预填充分块的最大 token 数；减小此值可降低临时显存占用。", advanced=True),
     # ── context ──────────────────────────────────────────────────────────────
     _s("ACTION_WINDOW_FRAMES", "int", None, CONTEXT,
        "Frames kept in context, including the current one (default of --action-window-frames; "
@@ -162,6 +165,15 @@ SETTINGS: tuple[Setting, ...] = (
        "Skip the startup Triton warmup (first requests will JIT-compile).",
        "跳过启动时的 Triton 预热；最初的请求将触发即时编译（JIT）。", advanced=True),
     # ── kernels and hardware ─────────────────────────────────────────────────
+    _s("NVFP4_MODE", "str", "native", HARDWARE,
+       "NVFP4 checkpoint execution: native requires SM120 and a working native kernel; "
+       "reference explicitly selects the slower dequantization reference path.",
+       "NVFP4 检查点执行模式：native 要求 SM120 和可用的原生内核；reference 显式选择较慢的反量化参考路径。",
+       choices=("native", "reference")),
+    _s("NVFP4_VRAM_BUDGET_GIB", "float", "0", HARDWARE,
+       "Opt-in NVFP4 server VRAM budget in GiB; 0 disables the budget check. "
+       "The launcher leaves this disabled and reports memory after warmup; this does not reserve memory for the game.",
+       "NVFP4 服务显存预算（GiB）；0 表示不启用预算检查。启动脚本默认关闭限制，在预热后打印显存占用；此设置不会为游戏预留显存。"),
     _s("KV_CACHE_DTYPE", "str", "fp8", HARDWARE,
        "KV cache of the attention layers. fp8 uses the architecture's FP8 layout (paged on "
        "SM120 and other GPUs, contiguous on SM90); bf16 keeps contiguous BF16 keys and values "
@@ -306,6 +318,10 @@ def validate(environ=None) -> None:
     for setting in SETTINGS:
         if _raw(setting.name, environ) is not None:
             _GETTERS[setting.kind](setting.name, environ=environ)
+    if get_float("NVFP4_VRAM_BUDGET_GIB", environ=environ) < 0:
+        raise ValueError("NVFP4_VRAM_BUDGET_GIB must be nonnegative (0 disables the budget check)")
+    if get_int("PREFILL_CHUNK", environ=environ) <= 0:
+        raise ValueError("PREFILL_CHUNK must be positive")
 
 
 # ── defaults ─────────────────────────────────────────────────────────────────

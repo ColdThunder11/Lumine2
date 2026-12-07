@@ -201,10 +201,41 @@ def _run_verify_warmup(model_path: str) -> dict:
             tp2_coord.shutdown()
 
 
+def _run_native_nvfp4_smoke(arch) -> dict:
+    """Probe native execution with tiny synthetic weights; never load a checkpoint."""
+    mode = config.get_str("NVFP4_MODE")
+    if mode != "native":
+        return {"status": "skipped", "reason": f"NVFP4_MODE={mode}; native execution was not requested"}
+    if not arch.supports_nvfp4:
+        reason = f"Native NVFP4 requires NVIDIA SM120; found {arch.arch_name} {arch.capability}"
+        if config.get_float("NVFP4_VRAM_BUDGET_GIB") > 0:
+            raise RuntimeError(reason)
+        return {"status": "skipped", "reason": reason}
+    try:
+        import torch
+        # Import lazily: non-NVFP4 checks must work without this optional backend.
+        from sash.kernels.nvfp4 import prepare_nvfp4_weight, nvfp4_linear
+
+        # E2M1 code 2 is +1; each byte contains two +1 weights. All scales are 1.
+        packed = torch.full((128, 64), 0x22, dtype=torch.uint8, device="cuda")
+        block_scale = torch.ones((128, 8), dtype=torch.float32, device="cuda").to(torch.float8_e4m3fn).view(torch.uint8)
+        global_scale = torch.ones(1, dtype=torch.float32, device="cuda")
+        weight = prepare_nvfp4_weight(packed, block_scale, global_scale)
+        x = torch.ones((4, 128), dtype=torch.bfloat16, device="cuda")
+        actual = nvfp4_linear(x, weight, mode="native")
+        # Synchronize before declaring success so asynchronous kernel errors surface here.
+        torch.cuda.synchronize()
+        expected = torch.full((4, 128), 128.0, dtype=torch.bfloat16, device="cuda")
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    except Exception as exc:
+        raise RuntimeError(f"Native NVFP4 probe/kernel failed: {type(exc).__name__}: {exc}") from exc
+    return {"status": "passed", "mode": "native", "shape": [4, 128, 128]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--imports-only', action='store_true', help='No CUDA device required; for image builds')
-    parser.add_argument('--smoke', action='store_true', help='Execute attention, FP8/paged KV, and causal-conv smoke checks on Hopper/SM120 GPUs')
+    parser.add_argument('--smoke', action='store_true', help='Execute attention, FP8/paged KV, causal-conv, and conditional SM120 native NVFP4 smoke checks without model weights')
     parser.add_argument('--verify-warmup', action='store_true', help='Run Engine warmup(), arm strict JIT guard, and assert 0 post-warmup Triton specializations/compiles across a multi-regime stress trajectory')
     parser.add_argument('--model-path', default=None, help='Model directory for --verify-warmup (defaults to MODEL_PATH or cached HF snapshot)')
     args = parser.parse_args()
@@ -279,6 +310,7 @@ def main():
             'sm_count': arch.sm_count,
             'is_rocm': arch.is_rocm,
             'supports_fp8_mm': arch.supports_fp8_mm,
+            'supports_nvfp4': arch.supports_nvfp4,
             'kv_backend_kind': arch.kv_backend_kind,
             'decode_nsplit': arch.decode_nsplit,
             'unified_decode_graph': arch.unified_decode_graph,
@@ -296,6 +328,12 @@ def main():
             result['sm120_fmha'] = f'skipped (requires SM120; found {gpu_tag})'
     if args.smoke:
         with torch.inference_mode():
+            try:
+                result['native_nvfp4'] = _run_native_nvfp4_smoke(arch)
+            except RuntimeError as exc:
+                result['native_nvfp4'] = {'status': 'failed', 'error': str(exc)}
+                print(json.dumps(result, indent=2), flush=True)
+                raise
             for dim in (72, 256):
                 q, k, v = [torch.randn(1, 16, 4, dim, device='cuda', dtype=torch.bfloat16) for _ in range(3)]
                 actual = flash_attn_func(q, k, v, causal=False)

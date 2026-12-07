@@ -232,6 +232,67 @@ python -m sash.check_install --smoke
 
 Expected output includes `"attention_backend": "portable"`, `"gpu_smoke": "passed"`, and either `"sm120_fmha_smoke": "passed"` (RTX 50-series) or `"paged_fp8_triton_prefill_smoke": "passed"` (RTX 40-series SM89).
 
+**RTX 5070 Ti 16 GB: NVFP4 preset for sharing the GPU with a game**
+
+Use an NVFP4 checkpoint with the low-memory preset after installing dependencies. From `server/` in native Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start_nvfp4.ps1 -ModelPath "<path-to-nvfp4-model>" -ServerHost 127.0.0.1 --idle-reset-secs 3600
+```
+
+On Linux/WSL2, use the same preset through the existing Bash launcher:
+
+```bash
+MODEL_PATH=/path/to/nvfp4-model bash start_nvfp4.sh --idle-reset-secs 3600
+```
+
+Both wrappers reuse `start.ps1` / `start.sh`, including saved model paths, cache locations and server arguments. The preset sets only unset environment values:
+
+| Setting | Preset default |
+|---|---|
+| `NVFP4_MODE` | `native` (SM120 required) |
+| `NVFP4_VRAM_BUDGET_GIB` | `0` (no budget limit) |
+| `PINNED_EMBED_OFFLOAD` | `1` (embeddings in pinned host RAM) |
+| `KV_CACHE_DTYPE` | `fp8` |
+| `MAX_LEN` | Server default: `131072` tokens; not overridden |
+| `MTP_KV_LEN` | Server default: `16384` entries; not overridden |
+| `ACTION_WINDOW_FRAMES` | Server default: `120` with reasoning, `135` without; not overridden |
+| `REASONING_HISTORY_ROUNDS` | Server default: `15` thought rounds; not overridden |
+| `FORCE_THINKING_STEPS` | Server default: `120` turns with reasoning; not overridden |
+| `PREFILL_CHUNK` | `512` tokens |
+| `FUSED_FP8_DECODE` | `1` (native FP8 projections in four-token trunk verification) |
+
+The preset preserves the server's full context, action history, thought history and MTP cache defaults. Memory savings come from compressed weights, FP8 KV and pinned embedding offload. Existing environment values and explicit server flags remain effective. The default budget is `0` (disabled): startup reports memory after warmup rather than enforcing a 9 GiB ceiling. The report includes PyTorch allocated, reserved and peak memory, plus free/total device memory; device memory includes the game, desktop and other applications. Pinned embedding offload also needs host RAM.
+
+To reduce temporary prefill workspace without changing context or history:
+
+```powershell
+$env:PREFILL_CHUNK = "256"
+powershell -ExecutionPolicy Bypass -File .\start_nvfp4.ps1
+```
+
+`NVFP4_MODE=reference` explicitly selects the slower reference path for diagnosis; native execution never silently falls back to it. The synthetic native probe below uses tiny tensors and no model weights:
+
+```powershell
+$env:NVFP4_MODE = "native"
+python -m sash.check_install --smoke
+```
+
+On SM120, look for `"supports_nvfp4": true` in `arch_profile` and `"native_nvfp4": {"status": "passed", ...}`. The check executes the native linear kernel, verifies its output, and synchronizes CUDA to expose launch errors. Native backend import, probe and kernel failures produce a failed diagnostic and a nonzero exit. Other GPUs report why native NVFP4 was skipped; with a positive budget and native mode explicitly requested, unsupported hardware is an error. Reference mode reports the native check as skipped.
+
+The notebook stores NVFP4 weights and evaluates BF16 activations. Native Tensor Core execution also quantizes MLP activations to FP4; attention/GDN/ViT/MTP sensitive weights remain FP8. The server uses PyTorch's SM120 block-scaled E2M1 GEMM provider. The W4A16 reference decodes weight tiles inside a kernel rather than expanding a full BF16 model. For aligned projections, packed weight storage is shared; both canonical and swizzled scale layouts are retained (about 0.28 GiB additional scales for the 9B model), and startup accounting includes this storage.
+
+For full-sequence quality validation, prepare a JSON list of cases containing `image`, `system_prompt`, and optionally a teacher `response`. Images resolve relative to the JSON file. Without a response the W4A16 reference generates one. Every response token is compared, including action values and thought text:
+
+```powershell
+$env:MODEL_PATH = "<path-to-nvfp4-model>"
+python tests/verify_nvfp4_quality.py --cases quality_cases.json --max-tokens 128
+```
+
+This compares W4A4 with the same checkpoint's W4A16 reference, not with the original BF16 model. Optional `--max-mean-kl` and `--max-nll-increase` arguments enforce your acceptance thresholds. This diagnostic uses eager execution; separately run `--verify-warmup` and gameplay tests to validate graph coverage, speculative decoding and long histories.
+
+For real-weight timing, run `python tests/bench_context.py --turns 16 --scenario idle`, then repeat with `--scenario gaming` while the game is running. JSON output includes the checkpoint format, prefill/turn times, generated token count, and allocated/reserved/peak memory. A kernel microbenchmark does not establish whole-model speed or gameplay quality.
+
 To run the kernel & config unit tests natively on Windows:
 
 ```powershell

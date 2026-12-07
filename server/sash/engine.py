@@ -54,6 +54,7 @@ from sash.kernels.decode_gemm_bk import (
 )
 from sash.kernels.kv_backend import make_kv_backend
 from sash.kernels.pinned_embed import PinnedBF16Embedding, embed_lookup_pinned_bf16
+from sash.kernels.pinned_fp8 import PinnedFP8Embedding, embed_lookup_fp8
 from sash.kernels.tp2_p2p import (
     get_tp_ctx,
     get_tp_rank,
@@ -139,7 +140,9 @@ MODEL_MAX_POS = _geo["MODEL_MAX_POS"]  # base-model pretrain ceiling (262144 for
 # pretrain ceiling and is not narrowed by fine-tuning.
 TRAIN_LEN    = config.get_int("TRAIN_LEN")
 MAX_LEN      = config.get_int("MAX_LEN")
-PREFILL_CHUNK = 2048  # chunk long prefills to cap VRAM; streaming turns are typically << this
+PREFILL_CHUNK = config.get_int("PREFILL_CHUNK")  # chunk long prefills to cap VRAM
+if PREFILL_CHUNK <= 0:
+    raise ValueError("PREFILL_CHUNK must be positive")
 
 # MTP KV is *speculative-step* granular, not token granular: one entry per mtp_graph
 # replay, i.e. ~3 per decode step plus one primer per started reply. Sizing
@@ -466,16 +469,24 @@ def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_s
         return
     idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
     w.draft_ids = idx
-    gathered = src_w[idx].contiguous()
-    if gathered.dtype == torch.int8:
-        w.draft_lm_q8 = gathered
+    if tp_size == 1 and PHASE_ADAPTIVE_DRAFT:
+        # Phase-adaptive draft head gathers rows directly from lm_head via draft_ids,
+        # avoiding a duplicate weight copy in VRAM.
+        if tp_rank == 0:
+            print(f"[draft head] zero-copy shortlist K={len(ids)} "
+                  f"(0.0 MB extra vs {src_w.numel()/1e6:.0f} MB full), "
+                  f"corpus coverage {meta.get('coverage', float('nan'))*100:.4f}%")
     else:
-        w.draft_lm_fp8 = gathered
-    w.draft_lm_s = src_s[:, idx].contiguous()
-    if tp_rank == 0:
-        print(f"[draft head] shortlist K={len(ids)} "
-              f"({gathered.numel()/1e6:.1f} MB vs {src_w.numel()/1e6:.0f} MB full), "
-              f"corpus coverage {meta.get('coverage', float('nan'))*100:.4f}%")
+        gathered = src_w[idx].contiguous()
+        if gathered.dtype == torch.int8:
+            w.draft_lm_q8 = gathered
+        else:
+            w.draft_lm_fp8 = gathered
+        w.draft_lm_s = src_s[:, idx].contiguous()
+        if tp_rank == 0:
+            print(f"[draft head] shortlist K={len(ids)} "
+                  f"({gathered.numel()/1e6:.1f} MB vs {src_w.numel()/1e6:.0f} MB full), "
+                  f"corpus coverage {meta.get('coverage', float('nan'))*100:.4f}%")
     _load_reasoning_draft_head(w, src_w, src_s, tp_rank=tp_rank, tp_size=tp_size)
 
 
@@ -526,6 +537,10 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
         return
     idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
     w.reason_draft_ids = idx
+    if PHASE_ADAPTIVE_DRAFT:
+        print(f"[reasoning draft head] zero-copy shortlist K={len(ids)} "
+              f"(0.0 MB extra vs {src_fp8.numel()/1e6:.0f} MB full)")
+        return
     gathered = src_fp8[idx].contiguous()
     if gathered.dtype == torch.int8:
         w.reason_draft_lm_q8 = gathered
@@ -575,6 +590,8 @@ class _Checkpoint:
 
 
 def _embed(w, ids):
+    if getattr(w, "embed_fp8", None) is not None:
+        return embed_lookup_fp8(ids, w.embed_fp8, w.embed_fp8_s)
     if getattr(w, "embed_q8", None) is not None:
         return embed_lookup_int8(ids, w.embed_q8, w.embed_s8)
     if isinstance(w.embed, PinnedBF16Embedding):
@@ -586,14 +603,64 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     tp_size = TP_SIZE if tp_size is None else int(tp_size)
     tp_rank = TP_RANK if tp_rank is None else int(tp_rank)
     p_dir = Path(path)
-    pre_quant = (p_dir / "lumine2_quant_config.json").exists()
-    use_ampere = USE_AMPERE_QUANT or pre_quant
+    from sash.quant_checkpoint import inspect_quant_checkpoint, validate_nvfp4_checkpoint
+    checkpoint_kind = inspect_quant_checkpoint(p_dir)
+    use_nvfp4 = checkpoint_kind == "nvfp4"
+    pre_quant = checkpoint_kind == "ampere"
+    use_ampere = not use_nvfp4 and (USE_AMPERE_QUANT or pre_quant)
+    nvfp4_mode = None
+    if use_nvfp4:
+        if tp_size != 1:
+            raise NotImplementedError("Mixed FP8/NVFP4 checkpoints currently require TP_SIZE=1")
+        validate_nvfp4_checkpoint(p_dir)
+        nvfp4_mode = config.get_str("NVFP4_MODE").strip().lower()
+        if nvfp4_mode not in ("native", "reference"):
+            raise ValueError("NVFP4_MODE must be 'native' or 'reference'")
+        if nvfp4_mode == "native" and not _ARCH_PROFILE.supports_nvfp4:
+            raise RuntimeError("Native NVFP4 requires an SM120 CUDA GPU; use NVFP4_MODE=reference for debugging")
+        from sash.kernels.nvfp4 import prepare_nvfp4_weight
     if use_ampere and tp_size != 1:
         raise NotImplementedError("Ampere INT8/W4A16 mode currently supports single-GPU TP_SIZE=1")
 
     sd = _Checkpoint(path)
     def t(key): return sd.pop(key).to(DTYPE).to(DEVICE)
-    def q(key): return fp8_quant_w(sd.pop(key).to(DTYPE).to(DEVICE))
+
+    def load_fp8(key, *, tensor_scale=False):
+        prefix = key.removesuffix(".weight")
+        qkey, skey = prefix + ".qweight", prefix + ".scale"
+        qw = sd.pop(qkey)
+        sc = sd.pop(skey)
+        if qw.dtype != torch.uint8 or qw.ndim != 2:
+            raise ValueError(f"{qkey}: expected uint8 rank-2 E4M3 byte tensor")
+        if sc.dtype != torch.float32 or sc.numel() not in (1, qw.shape[0]):
+            raise ValueError(f"{skey}: expected FP32 scalar or output-row scales")
+        if tensor_scale and sc.numel() != 1:
+            raise ValueError(f"{skey}: accelerated ViT requires a per-tensor scale")
+        # Reinterpret bytes before the device transfer; a numeric cast corrupts FP8.
+        fp8 = qw.contiguous().view(torch.float8_e4m3fn).to(DEVICE)
+        sc = sc.reshape(-1).to(DEVICE)
+        if tensor_scale:
+            return fp8, sc.contiguous()
+        return fp8, sc.view(1, -1).expand(1, qw.shape[0]).contiguous()
+
+    def q(key):
+        if use_nvfp4:
+            return load_fp8(key)
+        return fp8_quant_w(sd.pop(key).to(DTYPE).to(DEVICE))
+
+    def qt_key(key):
+        if use_nvfp4:
+            return load_fp8(key, tensor_scale=True)
+        return fp8_quant_w_tensor(sd.pop(key).to(DEVICE))
+
+    def load_nvfp4(prefix):
+        return prepare_nvfp4_weight(
+            sd.pop(prefix + ".qweight").to(DEVICE).contiguous(),
+            sd.pop(prefix + ".weight_scale").to(DEVICE).contiguous(),
+            sd.pop(prefix + ".weight_scale_2").to(DEVICE).contiguous(),
+            native=(nvfp4_mode == "native"),
+            release_block_scale=(nvfp4_mode == "native"),
+        )
     def slice0(x):
         if tp_size == 1:
             return x
@@ -605,8 +672,12 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         n = x.shape[1] // tp_size
         return x[:, tp_rank * n : (tp_rank + 1) * n].contiguous()
     def q_row_shard(key):
+        if use_nvfp4:
+            return load_fp8(key)
         return fp8_quant_w(slice0(sd.pop(key)).to(DTYPE).to(DEVICE))
     def q_col_shard(key):
+        if use_nvfp4:
+            return load_fp8(key)
         return fp8_quant_w(slice1(sd.pop(key)).to(DTYPE).to(DEVICE))
 
     def load_int8_linear(prefix):
@@ -633,11 +704,47 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.tp_rank = tp_rank
     w.tp_size = tp_size
     w.use_ampere_quant = use_ampere
+    w.use_nvfp4 = use_nvfp4
+    w.nvfp4_mode = nvfp4_mode
 
-    if use_ampere:
-        import os
+    if use_nvfp4:
         emb_prefix = "model.language_model.embed_tokens"
-        use_pinned_embed = os.environ.get("PINNED_EMBED_OFFLOAD", "1").strip().lower() not in ("0", "false", "no", "off")
+        emb_q_cpu = sd[emb_prefix + ".qweight"]
+        emb_s_cpu = sd[emb_prefix + ".scale"]
+        w.embed = w.embed_q8 = w.embed_s8 = None
+        w.embed_fp8_s = None
+        if config.get_bool("PINNED_EMBED_OFFLOAD"):
+            try:
+                w.embed_fp8 = PinnedFP8Embedding(emb_q_cpu, emb_s_cpu)
+                print(f"[nvfp4] FP8 embed_tokens offloaded to pinned host RAM "
+                      f"({w.embed_fp8.nbytes / 1e6:.1f} MB VRAM saved)", flush=True)
+            except Exception as exc:
+                if config.get_float("NVFP4_VRAM_BUDGET_GIB") > 0:
+                    raise RuntimeError("Pinned FP8 embedding offload failed under the NVFP4 memory budget; "
+                                       "disable PINNED_EMBED_OFFLOAD and recheck the GPU budget before retrying") from exc
+                print(f"[nvfp4] pinned FP8 embedding unavailable ({exc}); keeping on GPU", flush=True)
+                w.embed_fp8 = emb_q_cpu.contiguous().view(torch.float8_e4m3fn).to(DEVICE)
+                w.embed_fp8_s = emb_s_cpu.reshape(-1).to(DEVICE).contiguous()
+        else:
+            w.embed_fp8 = emb_q_cpu.contiguous().view(torch.float8_e4m3fn).to(DEVICE)
+            w.embed_fp8_s = emb_s_cpu.reshape(-1).to(DEVICE).contiguous()
+        del emb_q_cpu, emb_s_cpu
+        w.norm = t("model.language_model.norm.weight")
+        if "lm_head.qweight" in sd:
+            w.lm_fp8, w.lm_s = q("lm_head.weight")
+            del sd[emb_prefix + ".qweight"], sd[emb_prefix + ".scale"]
+        elif isinstance(w.embed_fp8, PinnedFP8Embedding):
+            w.lm_fp8, w.lm_s = q(emb_prefix + ".weight")
+        else:
+            # Tied head shares the CUDA FP8 embedding storage when offload is disabled.
+            w.lm_fp8 = w.embed_fp8
+            w.lm_s = w.embed_fp8_s.view(1, -1).expand(1, w.lm_fp8.shape[0]).contiguous()
+            del sd[emb_prefix + ".qweight"], sd[emb_prefix + ".scale"]
+        w.lm_q8 = None
+        _load_draft_head(w, w.lm_fp8, w.lm_s, tp_rank=tp_rank, tp_size=tp_size)
+    elif use_ampere:
+        emb_prefix = "model.language_model.embed_tokens"
+        use_pinned_embed = config.get_bool("PINNED_EMBED_OFFLOAD", True)
         if pre_quant and (emb_prefix + ".qweight") in sd:
             emb_q_cpu = sd.pop(emb_prefix + ".qweight")
             emb_s_cpu = sd.pop(emb_prefix + ".scale")
@@ -741,11 +848,16 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 del qkv_q8, qkv_s8, z_q8, z_s8, b_q8, b_s8, a_q8, a_s8
                 lw.out_q8, lw.out_s8 = load_int8_linear(dp + "out_proj")
         else:
-            gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
-            up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
-            lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
-            lw.gateup_s   = torch.cat([gate_s,   up_s  ], dim=1)
-            lw.down_fp8, lw.down_s = q_col_shard(lp + "mlp.down_proj.weight")
+            if use_nvfp4:
+                lw.gate_nvfp4 = load_nvfp4(lp + "mlp.gate_proj")
+                lw.up_nvfp4 = load_nvfp4(lp + "mlp.up_proj")
+                lw.down_nvfp4 = load_nvfp4(lp + "mlp.down_proj")
+            else:
+                gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
+                up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
+                lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
+                lw.gateup_s   = torch.cat([gate_s,   up_s  ], dim=1)
+                lw.down_fp8, lw.down_s = q_col_shard(lp + "mlp.down_proj.weight")
             if i in ATTN_LAYERS:
                 ap = lp + "self_attn."
                 q_fp8, q_s = q_row_shard(ap + "q_proj.weight")
@@ -754,6 +866,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 # Merge Q/K/V into one matmul; per-column scale_b preserves individual scales.
                 lw.qkv_fp8 = torch.cat([q_fp8, k_fp8, v_fp8], dim=0)
                 lw.qkv_s   = torch.cat([q_s,   k_s,   v_s  ], dim=1)
+                del q_fp8, q_s, k_fp8, k_s, v_fp8, v_s
                 lw.o_fp8, lw.o_s = q_col_shard(ap + "o_proj.weight")
                 lw.qn = t(ap + "q_norm.weight")
                 lw.kn = t(ap + "k_norm.weight")
@@ -765,16 +878,20 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 lw.A_log    = slice0(sd.pop(dp + "A_log")).to(DTYPE).to(DEVICE)
                 lw.dt       = slice0(sd.pop(dp + "dt_bias")).to(DTYPE).to(DEVICE)
                 lw.normw    = t(dp + "norm.weight")
-                qkv_sharded = shard_gdn_qkv(
-                    sd.pop(dp + "in_proj_qkv.weight"), DN_KEY_HEADS, DN_VAL_HEADS, DN_DIM, tp_rank, tp_size
-                )
-                qkv_fp8, qkv_s = fp8_quant_w(qkv_sharded.to(DTYPE).to(DEVICE))
+                if use_nvfp4:
+                    qkv_fp8, qkv_s = q(dp + "in_proj_qkv.weight")
+                else:
+                    qkv_sharded = shard_gdn_qkv(
+                        sd.pop(dp + "in_proj_qkv.weight"), DN_KEY_HEADS, DN_VAL_HEADS, DN_DIM, tp_rank, tp_size
+                    )
+                    qkv_fp8, qkv_s = fp8_quant_w(qkv_sharded.to(DTYPE).to(DEVICE))
                 z_fp8,   z_s   = q_row_shard(dp + "in_proj_z.weight")
                 b_fp8,   b_s   = q_row_shard(dp + "in_proj_b.weight")
                 a_fp8,   a_s   = q_row_shard(dp + "in_proj_a.weight")
                 lw.in_fp8 = torch.cat([qkv_fp8, z_fp8, b_fp8, a_fp8], dim=0)
                 lw.in_s   = torch.cat([qkv_s,   z_s,   b_s,   a_s  ], dim=1)
                 lw.in_split = (qkv_fp8.shape[0], z_fp8.shape[0], b_fp8.shape[0])
+                del qkv_fp8, qkv_s, z_fp8, z_s, b_fp8, b_s, a_fp8, a_s
                 lw.out_fp8, lw.out_s  = q_col_shard(dp + "out_proj.weight")
         w.layers.append(lw)
 
@@ -816,6 +933,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         mup_fp8,   mup_s   = q_row_shard(mp + "layers.0.mlp.up_proj.weight")
         w.mtp.gateup_fp8 = torch.cat([mgate_fp8, mup_fp8], dim=0)
         w.mtp.gateup_s   = torch.cat([mgate_s,   mup_s  ], dim=1)
+        del mq_fp8, mq_s, mk_fp8, mk_s, mv_fp8, mv_s, mgate_fp8, mgate_s, mup_fp8, mup_s
         w.mtp.down_fp8, w.mtp.down_s = q_col_shard(mp + "layers.0.mlp.down_proj.weight")
 
     # ── ViT weights (present when model has a vision encoder) ────────────────
@@ -844,7 +962,10 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         if (vp + "pos_embed.weight") in sd:
             w.vit.pos_emb = sd.pop(vp+"pos_embed.weight").to(DTYPE).to(DEVICE)   # [2304, hidden]
         else:
-            pe_q = sd.pop(vp+"pos_embed.qweight").to(torch.float32).to(DEVICE)
+            pe_q = sd.pop(vp+"pos_embed.qweight")
+            if use_nvfp4:
+                pe_q = pe_q.contiguous().view(torch.float8_e4m3fn)
+            pe_q = pe_q.to(torch.float32).to(DEVICE)
             pe_s = sd.pop(vp+"pos_embed.scale").to(torch.float32).to(DEVICE)
             if pe_s.ndim == 1:
                 pe_s = pe_s.unsqueeze(1)
@@ -881,10 +1002,10 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 vb.fc1_fp8, vb.fc1_s = qt(fc1_w.to(DEVICE)); vb.fc1_b = fc1_b.to(DTYPE).to(DEVICE)
                 vb.fc2_fp8, vb.fc2_s = qt(fc2_w.to(DEVICE)); vb.fc2_b = t(bp+"mlp.linear_fc2.bias")
             else:
-                vb.qkv_fp8, vb.qkv_s = qt(sd.pop(bp+"attn.qkv.weight").to(DEVICE)); vb.qkv_b = t(bp+"attn.qkv.bias")
-                vb.proj_fp8, vb.proj_s = qt(sd.pop(bp+"attn.proj.weight").to(DEVICE)); vb.proj_b = t(bp+"attn.proj.bias")
-                vb.fc1_fp8, vb.fc1_s = qt(sd.pop(bp+"mlp.linear_fc1.weight").to(DEVICE)); vb.fc1_b = t(bp+"mlp.linear_fc1.bias")
-                vb.fc2_fp8, vb.fc2_s = qt(sd.pop(bp+"mlp.linear_fc2.weight").to(DEVICE)); vb.fc2_b = t(bp+"mlp.linear_fc2.bias")
+                vb.qkv_fp8, vb.qkv_s = qt_key(bp+"attn.qkv.weight"); vb.qkv_b = t(bp+"attn.qkv.bias")
+                vb.proj_fp8, vb.proj_s = qt_key(bp+"attn.proj.weight"); vb.proj_b = t(bp+"attn.proj.bias")
+                vb.fc1_fp8, vb.fc1_s = qt_key(bp+"mlp.linear_fc1.weight"); vb.fc1_b = t(bp+"mlp.linear_fc1.bias")
+                vb.fc2_fp8, vb.fc2_s = qt_key(bp+"mlp.linear_fc2.weight"); vb.fc2_b = t(bp+"mlp.linear_fc2.bias")
             if not use_ampere:
                 pad_k = ((vb.fc2_fp8.shape[1] + 127) // 128) * 128
                 if pad_k > vb.fc2_fp8.shape[1]:
@@ -899,12 +1020,14 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             w.vit.mfc2_q8, w.vit.mfc2_s8 = load_int8_linear(mp2 + "linear_fc2")
             w.vit.mfc2_b = t(mp2 + "linear_fc2.bias")
         else:
-            w.vit.mfc1_fp8, w.vit.mfc1_s = qt(sd.pop(mp2+"linear_fc1.weight").to(DEVICE)); w.vit.mfc1_b = t(mp2+"linear_fc1.bias")
-            w.vit.mfc2_fp8, w.vit.mfc2_s = qt(sd.pop(mp2+"linear_fc2.weight").to(DEVICE)); w.vit.mfc2_b = t(mp2+"linear_fc2.bias")
+            w.vit.mfc1_fp8, w.vit.mfc1_s = qt_key(mp2+"linear_fc1.weight"); w.vit.mfc1_b = t(mp2+"linear_fc1.bias")
+            w.vit.mfc2_fp8, w.vit.mfc2_s = qt_key(mp2+"linear_fc2.weight"); w.vit.mfc2_b = t(mp2+"linear_fc2.bias")
     else:
         w.vit = None
 
     sd.close(); gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return w
 
 # ── per-request state ─────────────────────────────────────────────────────────
@@ -990,6 +1113,13 @@ def dn_prefill(h_in, sa, lw, ex, i, return_scaled: bool = False):
                                                z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
     return _fp8_linear_or_raw(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s, raw_ok=return_scaled)
 
+def _nvfp4_mlp(x, lw, mode):
+    """Only activations become BF16; packed checkpoint weights stay compressed."""
+    from sash.kernels.nvfp4 import nvfp4_gate_up, nvfp4_linear
+    gate, up = nvfp4_gate_up(x, lw.gate_nvfp4, lw.up_nvfp4, mode=mode).chunk(2, dim=-1)
+    return nvfp4_linear(fused_silu_mul_bf16(gate, up), lw.down_nvfp4, mode=mode)
+
+
 def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down: bool):
     B, T, D = x.shape
     M = B * T
@@ -1016,6 +1146,13 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
 
     h_res = (attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled=True)
              if i in ATTN_LAYERS else dn_prefill(h_fp8, sa, lw, ex, i, return_scaled=True))
+
+    if getattr(ex.w, "use_nvfp4", False):
+        if isinstance(h_res, tuple):
+            h_res = fp8_epilogue_scale(*h_res, out_dtype=DTYPE).reshape(B, T, D)
+        h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
+        down = _nvfp4_mlp(h2, lw, ex.w.nvfp4_mode)
+        return (down, None, None) if defer_down else (x + down)
 
     if isinstance(h_res, tuple):
         if tp_ctx is not None:
@@ -1096,7 +1233,7 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
         h_n1_fp8, sa1 = fused_rms_norm_fp8(h_fc, mtp.norm1)
         qkv = fp8_linear(h_n1_fp8, sa1, mtp.qkv_fp8, mtp.qkv_s)
     v = qkv[..., (LOCAL_Q_HEADS * 2 + LOCAL_KV_HEADS) * HEAD_DIM :].view(1, M, LOCAL_KV_HEADS, HEAD_DIM)
-    _, k = fused_qk_norm_rope(qkv, mtp.qn, mtp.kn, c_in, s_in, Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS)
+    _, k = fused_qk_norm_rope(qkv, mtp.qn, mtp.kn, c_in, s_in, Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS, HEAD_DIM=HEAD_DIM, ROT_HALF=ROT_DIMS // 2)
     ex.mtp_kc[:, cur : cur + M].copy_(k.view(1, M, LOCAL_KV_HEADS, HEAD_DIM))
     ex.mtp_vc[:, cur : cur + M].copy_(v)
     ex.mtp_seq += M
@@ -1222,7 +1359,7 @@ def attn_decode(h, lw, ex, i, cos, sin):
     gate = qkv[..., :LOCAL_Q_HEADS*2*HEAD_DIM].view(B*T, LOCAL_Q_HEADS, 2*HEAD_DIM)[..., HEAD_DIM:].reshape(B, T, -1)
     v    = qkv[..., (LOCAL_Q_HEADS*2 + LOCAL_KV_HEADS)*HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     q, k = fused_qk_norm_rope(qkv, lw.qn, lw.kn, cos, sin,
-                               Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS)
+                               Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS, HEAD_DIM=HEAD_DIM, ROT_HALF=ROT_DIMS // 2)
     q4 = q.view(B, T, LOCAL_Q_HEADS, HEAD_DIM)
     k4 = k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     out = ex.kv_backend.decode_attn(ex, i, q4, k4, v, ex.kv_seq)
@@ -1240,7 +1377,7 @@ def dn_decode_spec_t4(h, lw, ex, i):
     ampere = getattr(ex.w, "use_ampere_quant", False)
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
-    conv, rec_in, _, _, _, _, mid0, mid1, mid2 = ex.dn[i]
+    conv, rec_in, rec0_buf, rec1_buf, rec2_buf, _, mid0, mid1, mid2 = ex.dn[i]
     out = int8w_bf16a_gemm(h, lw.in_q8, lw.in_s8) if ampere else fp8w_bf16a_gemm(h, lw.in_fp8, lw.in_s)
     iqkv, iz, ib = lw.in_split
     qkv, z, b, a = out.split([iqkv, iz, ib, ib], dim=-1)
@@ -1249,7 +1386,8 @@ def dn_decode_spec_t4(h, lw, ex, i):
     k = qkv_all[..., qk_inner:2*qk_inner].view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
     v = qkv_all[..., 2*qk_inner:].view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
     out4, rec0, rec1, rec2 = gdn_t4(lw.A_log, a, b, lw.dt, q, k, v,
-                                  rec_in, scale=DN_DIM ** -0.5)
+                                  rec_in, scale=DN_DIM ** -0.5,
+                                  rec0=rec0_buf, rec1=rec1_buf, rec2=rec2_buf)
     if ex.capturing or getattr(ex, "_record_dn_snaps", False):
         ex.dn[i][2] = rec0
         ex.dn[i][3] = rec1
@@ -1273,7 +1411,9 @@ def layer_decode(x, prev_down, lw, ex, i, cos, sin):
     else:
         h = dn_decode_spec_t4(h, lw, ex, i)
     h2 = fused_add_gemma_rms_norm(x, h, lw.norm2)
-    if getattr(ex.w, "use_ampere_quant", False):
+    if getattr(ex.w, "use_nvfp4", False):
+        down = _nvfp4_mlp(h2, lw, ex.w.nvfp4_mode)
+    elif getattr(ex.w, "use_ampere_quant", False):
         gate, up = int4w_bf16a_gemm(h2, lw.gateup_q4, lw.gateup_s4).chunk(2, dim=-1)
         act = fused_silu_mul_bf16(gate, up)
         down = int4w_bf16a_gemm(act, lw.down_q4, lw.down_s4)
@@ -1296,7 +1436,8 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     row-wise FP8 quantization epilogues.
     """
     B, T, _ = x.shape
-    if not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
+    if (getattr(w, "use_ampere_quant", False)
+            or not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device))):
         down = None
         for i, lw in enumerate(w.layers):
             x, down = layer_decode(x, down, lw, ex, i, cos, sin)
@@ -1305,6 +1446,8 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     tp_ctx = getattr(ex, "tp_ctx", None)
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     record_snaps = ex.capturing or getattr(ex, "_record_dn_snaps", False)
+    use_nvfp4 = getattr(w, "use_nvfp4", False)
+    norm2_epilogue = splitk_add_gemma_rms_norm_bf16 if use_nvfp4 else splitk_add_rms_norm_fp8
     h_fp8, h_sc = gemma_rms_norm_fp8_row(x, w.layers[0].norm1)
     for i, lw in enumerate(w.layers):
         if i in ATTN_LAYERS:
@@ -1312,15 +1455,15 @@ def decode_trunk_forward(x, w, ex, cos, sin):
             gate = qkv[..., :LOCAL_Q_HEADS*2*HEAD_DIM].view(B*T, LOCAL_Q_HEADS, 2*HEAD_DIM)[..., HEAD_DIM:].reshape(B, T, -1)
             v    = qkv[..., (LOCAL_Q_HEADS*2 + LOCAL_KV_HEADS)*HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
             q, k = fused_qk_norm_rope(qkv, lw.qn, lw.kn, cos, sin,
-                                      Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS)
+                                      Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS, HEAD_DIM=HEAD_DIM, ROT_HALF=ROT_DIMS // 2)
             q4 = q.view(B, T, LOCAL_Q_HEADS, HEAD_DIM)
             k4 = k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
             out = ex.kv_backend.decode_attn(ex, i, q4, k4, v, ex.kv_seq)
             go_fp8, go_sc = sigmoid_mul_fp8_row(out.reshape(B, T, -1), gate)
             o_part, o_sk = fp8a_decode_gemm_part(go_fp8, go_sc, lw.o_fp8, lw.o_s)
-            h2_fp8, h2_sc = splitk_add_rms_norm_fp8(o_part, lw.o_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
+            h2_result = norm2_epilogue(o_part, lw.o_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
         else:
-            conv, rec_in, _, _, _, _, mid0, mid1, mid2 = ex.dn[i]
+            conv, rec_in, rec0_buf, rec1_buf, rec2_buf, _, mid0, mid1, mid2 = ex.dn[i]
             in_out = fp8a_decode_gemm(h_fp8, h_sc, lw.in_fp8, lw.in_s).view(B, T, -1)
             iqkv, iz, ib = lw.in_split
             qkv, z, b, a = in_out.split([iqkv, iz, ib, ib], dim=-1)
@@ -1329,15 +1472,26 @@ def decode_trunk_forward(x, w, ex, cos, sin):
             k = qkv_all[..., qk_inner:2*qk_inner].view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
             v = qkv_all[..., 2*qk_inner:].view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
             out4, rec0, rec1, rec2 = gdn_t4(lw.A_log, a, b, lw.dt, q, k, v,
-                                            rec_in, scale=DN_DIM ** -0.5)
+                                            rec_in, scale=DN_DIM ** -0.5,
+                                            rec0=rec0_buf, rec1=rec1_buf, rec2=rec2_buf)
             if record_snaps:
                 ex.dn[i][2] = rec0
                 ex.dn[i][3] = rec1
                 ex.dn[i][4] = rec2
             g_fp8, g_sc = gdn_norm4_fp8_row(out4, z, lw.normw)
             o_part, o_sk = fp8a_decode_gemm_part(g_fp8, g_sc, lw.out_fp8, lw.out_s)
-            h2_fp8, h2_sc = splitk_add_rms_norm_fp8(o_part, lw.out_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
+            h2_result = norm2_epilogue(o_part, lw.out_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
 
+        if use_nvfp4:
+            down = _nvfp4_mlp(h2_result, lw, w.nvfp4_mode)
+            if i + 1 == N_LAYERS:
+                return fused_add_gemma_rms_norm(x, down, w.norm)
+            h_fp8, h_sc = fused_add_rms_norm_fp8(x, down, w.layers[i + 1].norm1)
+            h_fp8 = h_fp8.reshape(B * T, -1)
+            h_sc = h_sc.reshape(-1)
+            continue
+
+        h2_fp8, h2_sc = h2_result
         gu = fp8a_decode_gemm(h2_fp8, h2_sc, lw.gateup_fp8, lw.gateup_s)
         act_fp8, act_sc = silu_mul_fp8_row(gu)
         d_part, d_sk = fp8a_decode_gemm_part(act_fp8, act_sc, lw.down_fp8, lw.down_s)
@@ -1356,7 +1510,7 @@ def _mtp_attn(h, ex, cos, sin):
     gate = qkv[..., :LOCAL_Q_HEADS*2*HEAD_DIM].view(B*T, LOCAL_Q_HEADS, 2*HEAD_DIM)[..., HEAD_DIM:].reshape(B, T, -1)
     v    = qkv[..., (LOCAL_Q_HEADS*2 + LOCAL_KV_HEADS)*HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     q, k = fused_qk_norm_rope(qkv, w.mtp.qn, w.mtp.kn, cos, sin,
-                               Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS)
+                               Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS, HEAD_DIM=HEAD_DIM, ROT_HALF=ROT_DIMS // 2)
     ex.mtp_seq.clamp_(max=ex.mtp_max_len - T)   # guard BEFORE write: saturate rather than run off the buffer
     out = flash_attn_with_kvcache(q.view(B, T, LOCAL_Q_HEADS, HEAD_DIM), ex.mtp_kc, ex.mtp_vc,
                                   k=k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM), v=v,
@@ -1660,6 +1814,18 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
 
 
 VIT_GRAPH_MAX_SHAPES = 2
+_SHARED_GRAPH_POOLS: dict = {}
+
+
+def _shared_graph_pool(device):
+    """Single shared CUDA Graph memory pool per device for mutually exclusive graphs."""
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    pool = _SHARED_GRAPH_POOLS.get(idx)
+    if pool is None:
+        pool = torch.cuda.graphs.graph_pool_handle()
+        _SHARED_GRAPH_POOLS[idx] = pool
+    return pool
 
 
 def vit_forward(pixel_values, grid_thw, vit_w):
@@ -1690,18 +1856,22 @@ def vit_forward(pixel_values, grid_thw, vit_w):
         stream.wait_stream(torch.cuda.current_stream(pixel_values.device))
         with torch.cuda.stream(stream):
             for _ in range(3):
-                _vit_forward_eager(static_pixels, cpu_grid, vit_w)
+                warm_out = _vit_forward_eager(static_pixels, cpu_grid, vit_w)
         stream.synchronize()
+        static_output = torch.empty_like(warm_out)
+        del warm_out
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        pool = _shared_graph_pool(pixel_values.device)
+        with torch.cuda.graph(graph, pool=pool, stream=stream):
             output = _vit_forward_eager(static_pixels, cpu_grid, vit_w)
-        entry = (graph, static_pixels, output)
+            static_output.copy_(output)
+        entry = (graph, static_pixels, static_output)
         cache[key] = entry
         print(f"[ViT graph] captured grid={grid}, cached_shapes={len(cache)}", flush=True)
-    graph, static_pixels, output = entry
+    graph, static_pixels, static_output = entry
     static_pixels.copy_(pixel_values)
     graph.replay()
-    return output
+    return static_output
 
 
 
@@ -1791,12 +1961,17 @@ class GraphExecutor:
                 qkv_inner = (LOCAL_DN_KEY_HEADS * 2 + LOCAL_DN_VAL_HEADS) * DN_DIM
                 conv      = torch.zeros(1, DN_CONV - 1, qkv_inner, dtype=DTYPE, device=DEVICE).permute(0, 2, 1)
                 rec_in    = torch.zeros(1, LOCAL_DN_VAL_HEADS, DN_DIM, DN_DIM, dtype=torch.float32, device=DEVICE)
+                rec0      = torch.zeros_like(rec_in)
+                rec1      = torch.zeros_like(rec_in)
+                rec2      = torch.zeros_like(rec_in)
                 conv_mid0 = torch.zeros_like(conv)
                 conv_mid1 = torch.zeros_like(conv)
                 conv_mid2 = torch.zeros_like(conv)
-                # [0]=conv [1]=rec_in [2]=rec0 [3]=rec1 [4]=rec2 [5]=rec3 (set at capture)
+                # [0]=conv [1]=rec_in [2]=rec0 [3]=rec1 [4]=rec2 [5]=rec3 (unused)
                 # [6]=conv_mid0  [7]=conv_mid1  [8]=conv_mid2
-                self.dn[i] = [conv, rec_in, None, None, None, None, conv_mid0, conv_mid1, conv_mid2]
+                # Preallocated rec0/1/2 live outside graph memory pools so r3/r2 decode
+                # graphs share one rollback buffer set instead of allocating duplicates.
+                self.dn[i] = [conv, rec_in, rec0, rec1, rec2, None, conv_mid0, conv_mid1, conv_mid2]
         _al = sorted(ATTN_LAYERS)
         self.kv_first_attn = _al[0] if _al else -1
         self.kv_seqlens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
@@ -1875,6 +2050,14 @@ class GraphExecutor:
         self._last_turn_vision = None
         self._next_prefill_vision_embeds = None
         self._next_prefill_skip_lm_head = False
+        if hasattr(self, "_pf_o_scratch"):
+            self._pf_o_scratch = None
+        if hasattr(self, "_pf_lse_scratch"):
+            self._pf_lse_scratch = None
+        if hasattr(self, "_pf_fi"):
+            self._pf_fi = None
+        if hasattr(self, "_pf_ranges"):
+            self._pf_ranges = None
         self.stream_copy.synchronize()           # drain any pending async copies first
         self.kv_seq.zero_()
         for conv, rec_in, *_ in self.dn.values():
@@ -1911,14 +2094,29 @@ class GraphExecutor:
         convs, rec_ins = self._gdn_state_tensors()
         mtp_seq_val = int(self.mtp_seq.item())
         self._mtp_seq_cpu = mtp_seq_val
+        prev = getattr(self, "_reasoning_checkpoint", None)
+        prev_convs = prev["conv"] if prev is not None and len(prev.get("conv", ())) == len(convs) else None
+        prev_recs = prev["rec_in"] if prev is not None and len(prev.get("rec_in", ())) == len(rec_ins) else None
+
+        def _snap_tensor(t: torch.Tensor, existing: torch.Tensor | None) -> torch.Tensor:
+            if t.is_cuda:
+                if (existing is not None and not existing.is_cuda
+                        and existing.shape == t.shape and existing.dtype == t.dtype):
+                    existing.copy_(t.detach())
+                    return existing
+                host = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+                host.copy_(t.detach())
+                return host
+            return t.detach().clone()
+
         checkpoint = {
             "pos": int(req.pos),
             "rope_pos": int(req.rope_pos),
             "kv_seq": int(self.kv_seq.item()),
             "mtp_seq": mtp_seq_val,
             "mtp_seq_cpu": mtp_seq_val,
-            "conv": [c.detach().clone() for c in convs],
-            "rec_in": [r.detach().clone() for r in rec_ins],
+            "conv": [_snap_tensor(c, prev_convs[i] if prev_convs else None) for i, c in enumerate(convs)],
+            "rec_in": [_snap_tensor(r, prev_recs[i] if prev_recs else None) for i, r in enumerate(rec_ins)],
         }
         self._reasoning_checkpoint = checkpoint
         if getattr(self, "_tp2_coord", None) is not None:
@@ -1941,9 +2139,17 @@ class GraphExecutor:
         req.rope_pos = checkpoint["rope_pos"]
         convs, rec_ins = self._gdn_state_tensors()
         if convs:
-            torch._foreach_copy_(convs, checkpoint["conv"])
+            if convs[0].device == checkpoint["conv"][0].device:
+                torch._foreach_copy_(convs, checkpoint["conv"])
+            else:
+                for dst, src in zip(convs, checkpoint["conv"]):
+                    dst.copy_(src, non_blocking=src.is_pinned())
         if rec_ins:
-            torch._foreach_copy_(rec_ins, checkpoint["rec_in"])
+            if rec_ins[0].device == checkpoint["rec_in"][0].device:
+                torch._foreach_copy_(rec_ins, checkpoint["rec_in"])
+            else:
+                for dst, src in zip(rec_ins, checkpoint["rec_in"]):
+                    dst.copy_(src, non_blocking=src.is_pinned())
         self._mtp_prefill_pending = False
         self._prev_mtp_logits = None
         self._step_kv_rows = 0
@@ -2161,42 +2367,40 @@ class GraphExecutor:
             x = _embed(w, self.tok)
             hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
             self.kv_seq += T   # external increment — not captured in graph
-            _target_head(hidden, self)
+            out = _target_head(hidden, self)
             self.mtp_hidden_in.copy_(hidden[:, 0:1, :])
             self.mtp_cos.copy_(self.rope_cos[pos:pos+1])
             self.mtp_sin.copy_(self.rope_sin[pos:pos+1])
-            _, _mtp_warm_logits = _mtp_forward(self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
+            _mtp_warm_h, _mtp_warm_logits = _mtp_forward(self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
             if not is_rank1:
                 _draft_sample(_mtp_warm_logits[0, 0].float(), w)
             pos += T
         torch.cuda.synchronize()
         self.reset(_sync_tp2=False)
-        self.draft_id = torch.zeros(1, 1, dtype=torch.long, device=DEVICE)
-        self.spec_q0 = torch.zeros_like(_mtp_warm_logits)
-        # Graph 1: T=4 main model decode
-        g1 = torch.cuda.CUDAGraph()
-        self.capturing = True
-        with torch.cuda.graph(g1):
-            x = _embed(w, self.tok)
-            hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
-            out = _target_head(hidden, self)   # [1, T, VOCAB] (or half shard on rank 1)
-        self.capturing = False
-        # Graph 2: MTP T=1 decode — exposes output hidden, spec_q0, and sampled next d0 in-graph
+        # Preallocate persistent cross-graph outputs outside the shared graph memory
+        # pool, and skip capturing the unused standalone main-decode graph g1.
+        self._graph_pool    = _shared_graph_pool(self.tok.device)
+        self.hidden         = torch.zeros_like(hidden)
+        self.out_logits     = torch.zeros_like(out)
+        self.mtp_h_out_     = torch.zeros_like(_mtp_warm_h)
+        self.mtp_logits_out = torch.zeros_like(_mtp_warm_logits)
+        self.draft_id       = torch.zeros(1, 1, dtype=torch.long, device=DEVICE)
+        self.spec_q0        = torch.zeros_like(_mtp_warm_logits)
+        del hidden, out, _mtp_warm_h, _mtp_warm_logits
+        # Graph 2: MTP T=1 decode — writes persistent outputs outside the shared pool.
         g2 = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g2):
+        with torch.cuda.graph(g2, pool=self._graph_pool):
             mtp_h_out, mtp_logits = _mtp_forward(
                 self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
+            self.mtp_h_out_.copy_(mtp_h_out)
+            self.mtp_logits_out.copy_(mtp_logits)
             if not is_rank1:
                 self.spec_q0.copy_(mtp_logits)
                 self.draft_id.copy_(_draft_sample(mtp_logits[0, 0].float(), w))
             if getattr(self, "tp_ctx", None) is not None:
                 self.tp_ctx.bcast_i64(self.draft_id)
-        self.graph          = g1
+        self.graph          = None
         self.mtp_graph      = g2
-        self.hidden         = hidden       # graph-internal [1, T, HIDDEN]; valid after g1 replay
-        self.out_logits     = out          # graph-internal [1, T, VOCAB];  valid after g1 replay
-        self.mtp_logits_out = mtp_logits   # graph-internal [1, 1, VOCAB];  valid after g2 replay
-        self.mtp_h_out_     = mtp_h_out    # graph-internal [1, 1, HIDDEN]; valid after g2 replay
         dn_vals = list(self.dn.values())
         self._rec_in_list    = [d[1] for d in dn_vals]
         self._rec0_list      = [d[2] for d in dn_vals]
@@ -2211,6 +2415,7 @@ class GraphExecutor:
         self._conv_srcs = [self._conv_mid0_list, self._conv_mid1_list, self._conv_mid2_list]
         from sash.kernels.decode_preamble_graph import install
         install(self)
+        torch.cuda.empty_cache()
 
     def _restore_slot(self, i: int, rec_srcs=None) -> None:
         """Roll the GDN conv and recurrent state back to the snapshot after slot i+1.
@@ -2530,6 +2735,7 @@ class GraphExecutor:
             torch.set_rng_state(cpu_rng)
             torch.cuda.set_rng_state(cuda_rng)
             torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
     def decode_step_spec4(self, req, confirm_id, draft_id):
         """T=4 speculative decode: 3 drafts (or 2 in reasoning if MTP_REASONING_HOPS=2), emits 1–4 tokens."""

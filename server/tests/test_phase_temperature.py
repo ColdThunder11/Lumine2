@@ -199,6 +199,35 @@ class PhaseTemperatureTests(unittest.TestCase):
         # Non-action tokens outside action_ids must remain -1e30 on action rows.
         self.assertEqual((out[2:] > -1e29).sum().item(), (ref_action > -1e29).sum().item())
 
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+    def test_phase_adaptive_draft_head_zero_copy_matches_gathered(self):
+        """Zero-copy indirect shortlist gather matches copied shortlist weights bit-for-bit."""
+        from sash.kernels.phase_draft_head import phase_adaptive_draft_head
+
+        torch.manual_seed(17)
+        vocab, hidden, k_short, k_reason = 2048, 256, 128, 512
+        x = torch.randn((1, 1, hidden), dtype=torch.bfloat16, device='cuda')
+        full_w = torch.randn((vocab, hidden), dtype=torch.bfloat16, device='cuda').to(torch.float8_e4m3fn)
+        full_s = (torch.rand((1, vocab), dtype=torch.float32, device='cuda') * 0.05 + 0.01).contiguous()
+        short_ids = torch.randperm(vocab, device='cuda')[:k_short].to(torch.long)
+        reason_ids = torch.randperm(vocab, device='cuda')[:k_reason].to(torch.long)
+        short_w, short_s = full_w[short_ids].contiguous(), full_s[:, short_ids].contiguous()
+        reason_w, reason_s = full_w[reason_ids].contiguous(), full_s[:, reason_ids].contiguous()
+
+        for ph in (False, True):
+            phase = torch.tensor(ph, dtype=torch.bool, device='cuda')
+            ref = phase_adaptive_draft_head(
+                x, full_w, full_s, short_w, short_s, short_ids, phase,
+                reason_w=reason_w, reason_scale=reason_s, reason_ids=reason_ids,
+                reason_temp=0.75, action_temp=1.0,
+            )
+            zero_copy = phase_adaptive_draft_head(
+                x, full_w, full_s, None, None, short_ids, phase,
+                reason_w=None, reason_scale=None, reason_ids=reason_ids,
+                reason_temp=0.75, action_temp=1.0,
+            )
+            torch.testing.assert_close(zero_copy, ref, rtol=0, atol=0)
+
 
 if __name__ == '__main__':
     unittest.main()

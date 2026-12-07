@@ -28,6 +28,7 @@ def _phase_draft_kernel(X, REASON_W, REASON_S, REASON_IDS, SHORT_W, SHORT_S, SHO
                         reason_temp, action_temp,
                         M: tl.constexpr, V: tl.constexpr, REASON_N: tl.constexpr,
                         SHORT_N: tl.constexpr, HAS_REASON_IDS: tl.constexpr,
+                        INDIRECT_REASON: tl.constexpr, INDIRECT_SHORT: tl.constexpr,
                         COMPACT_REASON_OUT: tl.constexpr,
                         H: tl.constexpr, BLOCK_M: tl.constexpr,
                         BLOCK_N: tl.constexpr, BLOCK_H: tl.constexpr,
@@ -45,14 +46,25 @@ def _phase_draft_kernel(X, REASON_W, REASON_S, REASON_IDS, SHORT_W, SHORT_S, SHO
     if tile * BLOCK_N < count:
         rows = tl.arange(0, BLOCK_M)
         cols = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+        col_mask = cols < count
+        if reasoning:
+            if HAS_REASON_IDS:
+                output_cols = tl.load(REASON_IDS + cols, col_mask, other=0)
+                w_rows = output_cols if INDIRECT_REASON else cols.to(tl.int64)
+            else:
+                output_cols = cols.to(tl.int64)
+                w_rows = output_cols
+        else:
+            output_cols = tl.load(SHORT_IDS + cols, col_mask, other=0)
+            w_rows = output_cols if INDIRECT_SHORT else cols.to(tl.int64)
         acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
         for offset in tl.range(0, H, BLOCK_H):
             hs = offset + tl.arange(0, BLOCK_H)
             x = tl.load(X + rows[:, None] * H + hs[None, :],
                         (rows[:, None] < M) & (hs[None, :] < H), other=0.)
             w_raw = tl.load(
-                weights + cols[:, None] * H + hs[None, :],
-                (cols[:, None] < count) & (hs[None, :] < H), other=0.)
+                weights + w_rows[:, None] * H + hs[None, :],
+                col_mask[:, None] & (hs[None, :] < H), other=0.)
             if IS_INT8:
                 weight = w_raw.to(tl.bfloat16)
                 acc = tl.dot(x, tl.trans(weight), acc=acc, out_dtype=tl.float32)
@@ -62,7 +74,7 @@ def _phase_draft_kernel(X, REASON_W, REASON_S, REASON_IDS, SHORT_W, SHORT_S, SHO
             else:
                 weight = _dq_e4m3_bf16(w_raw)
                 acc = tl.dot(x, tl.trans(weight), acc=acc, out_dtype=tl.float32)
-        scale = tl.load(scales + cols, cols < count, other=1.)
+        scale = tl.load(scales + w_rows, col_mask, other=1.)
         # Match the original head's BF16 epilogue, then fuse exact proposal
         # temperature scaling in-register (off-shortlist -1e30 sentinels remain untouched).
         values = (acc * scale[None, :]).to(tl.bfloat16).to(tl.float32)
@@ -70,17 +82,10 @@ def _phase_draft_kernel(X, REASON_W, REASON_S, REASON_IDS, SHORT_W, SHORT_S, SHO
         values = tl.where(temp == 1.0, values, values / temp)
         if COMPACT_REASON_OUT:
             tl.store(OUT + rows[:, None] * REASON_N + cols[None, :], values,
-                     (rows[:, None] < M) & (cols[None, :] < count))
+                     (rows[:, None] < M) & col_mask[None, :])
             return
-        if reasoning:
-            if HAS_REASON_IDS:
-                output_cols = tl.load(REASON_IDS + cols, cols < count, other=0)
-            else:
-                output_cols = cols.to(tl.int64)
-        else:
-            output_cols = tl.load(SHORT_IDS + cols, cols < count, other=0)
         tl.store(OUT + rows[:, None] * V + output_cols[None, :], values,
-                 (rows[:, None] < M) & (cols[None, :] < count))
+                 (rows[:, None] < M) & col_mask[None, :])
 
 
 def phase_adaptive_draft_head(x, full_w, full_scale, short_w, short_scale,
@@ -93,38 +98,58 @@ def phase_adaptive_draft_head(x, full_w, full_scale, short_w, short_scale,
 
     Weights/scales use fp8w_bf16a_gemm's [N,H] FP8 / [1,N] FP32 format.
     short_ids (and optional reason_ids) must be unique valid vocabulary IDs.
+    When ``short_w``/``short_scale`` or ``reason_w``/``reason_scale`` are None
+    alongside their ID list, rows are gathered indirectly from ``full_w``/
+    ``full_scale`` without materializing duplicate shortlist weight copies.
     All batch rows share one scalar phase, as in the single-sequence MTP graph.
     """
     if x.dtype != torch.bfloat16 or not x.is_cuda:
         raise ValueError('Phase-adaptive draft head requires CUDA BF16 activations')
     if reasoning_phase.dtype != torch.bool or reasoning_phase.numel() != 1:
         raise ValueError('reasoning_phase must be a scalar bool CUDA tensor')
+    if short_w is None and short_scale is None:
+        sw, ss = full_w, full_scale
+        indirect_short = True
+    elif short_w is not None and short_scale is not None:
+        sw, ss = short_w, short_scale
+        indirect_short = False
+    else:
+        raise ValueError('short_w and short_scale must both be provided or both be None')
     has_reason_short = reason_ids is not None
     if has_reason_short:
-        if reason_w is None or reason_scale is None:
-            raise ValueError('reason_w and reason_scale are required when reason_ids is provided')
-        rw, rs, rids = reason_w, reason_scale, reason_ids
+        if reason_w is None and reason_scale is None:
+            rw, rs, rids = full_w, full_scale, reason_ids
+            indirect_reason = True
+        elif reason_w is not None and reason_scale is not None:
+            rw, rs, rids = reason_w, reason_scale, reason_ids
+            indirect_reason = False
+        else:
+            raise ValueError('reason_w and reason_scale must both be provided or both be None')
     else:
         rw, rs, rids = (full_w if reason_w is None else reason_w,
                         full_scale if reason_scale is None else reason_scale,
                         short_ids)
-    if rw.dtype not in (torch.float8_e4m3fn, torch.int8) or short_w.dtype != rw.dtype:
+        indirect_reason = False
+    if rw.dtype not in (torch.float8_e4m3fn, torch.int8) or sw.dtype != rw.dtype:
         raise ValueError('Head weights must be float8_e4m3fn or int8')
     is_int8 = rw.dtype == torch.int8
-    if rs.dtype != torch.float32 or short_scale.dtype != torch.float32:
+    if rs.dtype != torch.float32 or ss.dtype != torch.float32:
         raise ValueError('Head scales must be float32')
     if short_ids.dtype != torch.long or (has_reason_short and reason_ids.dtype != torch.long):
         raise ValueError('short_ids and reason_ids must be int64 real vocabulary IDs')
-    tensors = (rw, rs, rids, short_w, short_scale, short_ids, reasoning_phase)
+    tensors = (rw, rs, rids, sw, ss, short_ids, reasoning_phase)
     if any(t.device != x.device or not t.is_contiguous() for t in tensors):
         raise ValueError('All head inputs must be contiguous on the activation device')
     hidden = x.shape[-1]
     vocab = int(vocab_size) if vocab_size is not None else full_w.shape[0]
-    reason_n, shortlist = rw.shape[0], short_w.shape[0]
-    if (rw.shape != (reason_n, hidden) or short_w.shape != (shortlist, hidden)
-            or rs.numel() != reason_n or short_scale.numel() != shortlist
+    shortlist = short_ids.numel() if indirect_short else sw.shape[0]
+    reason_n = reason_ids.numel() if indirect_reason else rw.shape[0]
+    if (rw.ndim != 2 or sw.ndim != 2 or rw.shape[1] != hidden or sw.shape[1] != hidden
+            or rs.numel() != rw.shape[0] or ss.numel() != sw.shape[0]
             or short_ids.numel() != shortlist or not 0 < shortlist <= vocab
-            or (has_reason_short and (reason_ids.numel() != reason_n or not 0 < reason_n <= vocab))):
+            or (indirect_short and sw.shape[0] < vocab)
+            or (has_reason_short and (reason_ids.numel() != reason_n or not 0 < reason_n <= vocab))
+            or (indirect_reason and rw.shape[0] < vocab)):
         raise ValueError('Head shape mismatch')
     x2d = x.reshape(-1, hidden).contiguous()
     rows = x2d.shape[0]
@@ -144,10 +169,12 @@ def phase_adaptive_draft_head(x, full_w, full_scale, short_w, short_scale,
     use_fp16 = profile.draft_use_fp16
     n_stages = 2 if profile.is_rocm else 3
     _phase_draft_kernel[(triton.cdiv(max_n, 64),)](
-        x2d, rw, rs, rids, short_w, short_scale, short_ids, reasoning_phase, out,
+        x2d, rw, rs, rids, sw, ss, short_ids, reasoning_phase, out,
         float(reason_temp), float(action_temp),
         M=rows, V=vocab, REASON_N=reason_n, SHORT_N=shortlist,
-        HAS_REASON_IDS=has_reason_short, COMPACT_REASON_OUT=compact_reason_out,
+        HAS_REASON_IDS=has_reason_short,
+        INDIRECT_REASON=indirect_reason, INDIRECT_SHORT=indirect_short,
+        COMPACT_REASON_OUT=compact_reason_out,
         H=hidden, BLOCK_M=16, BLOCK_N=64, BLOCK_H=block_h, USE_FP16=use_fp16,
         IS_INT8=is_int8,
         num_warps=4, num_stages=n_stages)

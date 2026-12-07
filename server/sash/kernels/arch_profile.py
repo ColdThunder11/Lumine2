@@ -111,6 +111,7 @@ class ArchProfile:
     tp_size: int = 1             # 1 (single GPU) or 2 (SM90 NV12 Fused P2P TP2)
     is_rocm: bool = False        # True on AMD ROCm/HIP GPUs
     supports_fp8_mm: bool = True # True iff torch._scaled_mm FP8 is supported on this GPU
+    supports_nvfp4: bool = False # SM120 hardware trait; native kernel availability is probed separately
 
     @property
     def is_sm90(self) -> bool:
@@ -177,6 +178,7 @@ def resolve_arch_profile(
         tp_size=tp_size,
         is_rocm=is_rocm,
         supports_fp8_mm=fp8_mm,
+        supports_nvfp4=is_120,
     )
 
 

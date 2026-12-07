@@ -202,9 +202,15 @@ _ev: list = []                 # pre-allocated CUDA timing events, reused every 
 def init_engine() -> None:
     """Load weights, build the CUDA-graph executor and warm it up (TP rank 0)."""
     global _weights, _executor, _processor, _ip, _ps, _ms, _tps, _ev
+    from sash.nvfp4_memory import NVFP4MemoryMonitor
+    memory_monitor = NVFP4MemoryMonitor.begin(MODEL_PATH, engine.DEVICE)
     print(f"Loading weights from {MODEL_PATH} ...", flush=True)
     _weights = engine.load_weights(MODEL_PATH)
+    if memory_monitor is not None:
+        memory_monitor.record("weights")
     _executor = GraphExecutor(_weights)
+    if memory_monitor is not None:
+        memory_monitor.record("executor_and_graphs")
     _processor = AutoProcessor.from_pretrained(MODEL_PATH)
     _ip = _processor.image_processor
     _ps, _ms, _tps = _ip.patch_size, _ip.merge_size, _ip.temporal_patch_size
@@ -215,6 +221,9 @@ def init_engine() -> None:
         atexit.register(_executor._tp2_coord.shutdown)
     print("Model ready.", flush=True)
     _warmup_and_arm_executor()
+    if memory_monitor is not None:
+        memory_monitor.record("warmup")
+        _executor.nvfp4_memory_report = memory_monitor.samples
 
 
 # ── session state ─────────────────────────────────────────────────────────────
