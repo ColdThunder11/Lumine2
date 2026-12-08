@@ -3,8 +3,8 @@ setlocal
 rem ===================================================================
 rem  Lumine 2 Server - extra low-VRAM launcher for native Windows
 rem
-rem  Enables PINNED_VIT_OFFLOAD=1, MIXED_LM_HEAD=1, and halves the
-rem  default context window (64K KV cache / 60 frames / 8 rounds).
+rem  Enables PINNED_VIT_OFFLOAD=1 and MIXED_LM_HEAD=1 while keeping the
+rem  full default context window (128K KV cache / 120 frames / 15 rounds).
 rem
 rem  Double-click this file. Wait for "Uvicorn running on ...", then
 rem  start the client with start_client.bat. Press Ctrl+C to stop.
@@ -25,11 +25,6 @@ rem -------------------------------------------------------------------
 rem ---- Extra low-VRAM overrides -------------------------------------
 set "PINNED_VIT_OFFLOAD=1"
 set "MIXED_LM_HEAD=1"
-set "MAX_LEN=65536"
-set "ACTION_WINDOW_FRAMES=60"
-set "FORCE_THINKING_STEPS=60"
-set "REASONING_HISTORY_ROUNDS=8"
-set "MTP_KV_LEN=8192"
 rem -------------------------------------------------------------------
 
 if not exist "%MODEL_PATH_FILE%" (
@@ -107,8 +102,7 @@ echo Starting Lumine 2 Server - NVFP4 extra low-VRAM preset
 echo   python      : %PYTHON%
 echo   model       : %MODEL_PATH%
 echo   launcher    : %LAUNCHER%
-echo   preset      : native NVFP4 + PINNED_VIT_OFFLOAD=1 + MIXED_LM_HEAD=1 + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK%
-echo   context     : MAX_LEN=%MAX_LEN%, ACTION_WINDOW_FRAMES=%ACTION_WINDOW_FRAMES%, REASONING_HISTORY_ROUNDS=%REASONING_HISTORY_ROUNDS%, MTP_KV_LEN=%MTP_KV_LEN%
+echo   preset      : native NVFP4 + PINNED_VIT_OFFLOAD=1 + MIXED_LM_HEAD=1 + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK%; full context and history
 echo   port        : %PORT%
 echo   idle reset  : %IDLE_RESET_SECS% s
 echo.
