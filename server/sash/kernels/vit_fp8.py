@@ -418,8 +418,9 @@ _VIT_FP8_WS: dict = {}
 
 def _get_vit_ws(
     n: int, h: int, d: int, d_attn: int, d_pad_fc2: int, device: torch.device, use_split96: bool,
+    attn_bn: int = 128,
 ):
-    key = (n, h, d, d_attn, d_pad_fc2, device, use_split96)
+    key = (n, h, d, d_attn, d_pad_fc2, device, use_split96, attn_bn)
     ws = _VIT_FP8_WS.get(key)
     if ws is None:
         if len(_VIT_FP8_WS) >= 8:
@@ -434,7 +435,7 @@ def _get_vit_ws(
         fc1_sc = torch.empty((n,), dtype=torch.float32, device=device)
         if use_split96:
             from triton.tools.tensor_descriptor import TensorDescriptor
-            bm, bn = 64, 128
+            bm, bn = 64, attn_bn
             attn_bf16 = torch.empty((n, d_attn), dtype=torch.bfloat16, device=device)
             q_bf16 = k_bf16 = v_bf16 = None
             q_f8 = torch.zeros((h, n_pad, _D_QK_PAD), dtype=torch.float8_e4m3fn, device=device)
@@ -483,7 +484,8 @@ def vit_blocks_forward_fp8(
     H = int(getattr(vit_w, "local_heads", H_full)) if tp_sharded else H_full
     D_attn = H * HD
     profile = get_arch_profile(xi.device)
-    use_split96 = profile.vit_attn_mode == "sm90_split96_wgmma"
+    use_split96 = (profile.vit_attn_mode == "sm90_split96_wgmma") or profile.is_sm120
+    attn_bn = 64 if profile.is_sm120 else 128
     use_fast_accum = profile.use_fast_accum
 
     offload = getattr(vit_w, "streaming_offload", None)
@@ -498,7 +500,7 @@ def vit_blocks_forward_fp8(
         q_bf16, k_bf16, v_bf16,
         h_fp8, attn_fp8, h_sc, fc1_fp8, fc1_sc,
         q0d, q1d, k0d, k1d, vt0d, vt1d,
-    ) = _get_vit_ws(N, H, D, D_attn, d_pad_fc2, xi.device, use_split96)
+    ) = _get_vit_ws(N, H, D, D_attn, d_pad_fc2, xi.device, use_split96, attn_bn=attn_bn)
 
     xi = xi.contiguous()
     use_1pass_4304 = (d_in_fc1 == 4304 and d_pad_fc2 == 4352)
@@ -539,7 +541,7 @@ def vit_blocks_forward_fp8(
             _vit_fp8_attn_split96[attn_grid](
                 q0d, q1d, k0d, k1d, vt0d, vt1d, q_sc, attn_bf16,
                 N, n_pad, attn_scale, inv_v_gain,
-                H=H, HD=HD, D_V=_D_V_PAD, BLOCK_M=64, BLOCK_N=128, NUM_STAGES=3,
+                H=H, HD=HD, D_V=_D_V_PAD, BLOCK_M=64, BLOCK_N=attn_bn, NUM_STAGES=3,
                 num_warps=4, num_stages=3,
             )
             attn_in = attn_bf16
