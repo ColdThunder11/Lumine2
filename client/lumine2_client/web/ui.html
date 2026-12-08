@@ -1,0 +1,2288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lumine 2 控制台 · Endfield UI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Saira:wdth,wght@50..125,400..800&family=Noto+Sans+SC:wght@400;500;700;900&display=swap" rel="stylesheet" />
+<script>
+  (function () {
+    try {
+      var saved = localStorage.getItem("lumine2-ef-theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+    } catch (_) {}
+  })();
+</script>
+<style>
+  /* ========================================================================
+     Lumine 2 Client Web Console — Endfield-flavoured Industrial UI
+     Variant: standard (accent: yellow #FFFA00, paper: neutral light + dark,
+              cut: standard, ground: contours, density: standard, motion: full)
+     ======================================================================== */
+  :root {
+    --ef-paper: #f4f4f2;
+    --ef-panel: #ffffff;
+    --ef-ink: #161616;
+    --ef-ink-2: #5c5c5c;
+    --ef-rule: #d9d9d6;
+    --ef-chip: #e4e4e0;
+    --ef-signal: #fffa00;
+    --ef-on-signal: #161616;
+    --ef-trace: var(--ef-ink);
+    --ef-tag-bg: #161616;
+    --ef-tag-fg: #ffffff;
+    --ef-danger: #b3261e;
+    --ef-tri-a: #ff00f0;
+    --ef-tri-b: var(--ef-signal);
+    --ef-tri-c: #00ffa2;
+    --ef-contour: color-mix(in srgb, var(--ef-ink) 8%, transparent);
+    --ef-hatch: repeating-linear-gradient(
+      -45deg,
+      transparent 0 5px,
+      color-mix(in srgb, var(--ef-ink) 22%, transparent) 5px 6.5px
+    );
+
+    --ef-font-ui: "Saira", "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+    --ef-font-text: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+    --ef-font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
+
+    --ef-wide: 112%;
+    --ef-wider: 125%;
+    --ef-pad: clamp(1rem, 2.8vw, 2rem);
+    --ef-cut-k: 1;
+    --ef-cut: calc(7px * var(--ef-cut-k));
+
+    --ef-ease: cubic-bezier(0.2, 0.7, 0.1, 1);
+    --ef-snap: cubic-bezier(0.16, 1, 0.3, 1);
+    --ef-mech: cubic-bezier(0.7, 0, 0.2, 1);
+    color-scheme: light;
+  }
+
+  :root[data-theme="dark"] {
+    --ef-paper: #191919;
+    --ef-panel: #222222;
+    --ef-ink: #ededed;
+    --ef-ink-2: #a3a3a3;
+    --ef-rule: #353535;
+    --ef-chip: #2e2e2e;
+    --ef-trace: var(--ef-signal);
+    --ef-tag-bg: #3a3a3a;
+    --ef-tag-fg: #ededed;
+    --ef-danger: #ff8a7a;
+    color-scheme: dark;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background: var(--ef-paper);
+    color: var(--ef-ink);
+    font-family: var(--ef-font-ui);
+    font-size: 0.92rem;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+  }
+
+  /* Two faint open contour patches (upper-right & lower-left), inline SVG data URI */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background: var(--ef-contour);
+    -webkit-mask:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 420'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4'%3E%3Cpath d='M-20 40 C120 10 210 110 340 85 C460 62 520 150 620 130'/%3E%3Cpath d='M-20 95 C135 62 225 162 365 135 C485 112 535 200 620 185'/%3E%3Cpath d='M10 155 C165 120 250 220 390 190 C500 165 550 255 620 240'/%3E%3Cpath d='M50 215 C195 182 280 278 420 248 C525 225 565 305 620 295'/%3E%3Cpath d='M110 278 C240 250 320 338 455 308 C545 288 580 355 620 350'/%3E%3Cpath d='M180 345 C295 322 370 392 495 370 C560 358 595 398 620 395'/%3E%3C/g%3E%3C/svg%3E") right -6rem top -3rem / 44rem auto no-repeat,
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 420'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4'%3E%3Cpath d='M-20 380 C90 340 190 360 300 295 C410 230 500 250 620 210'/%3E%3Cpath d='M-20 320 C95 280 195 302 310 235 C425 170 510 190 620 150'/%3E%3Cpath d='M-20 260 C100 220 205 245 325 178 C435 115 515 132 620 92'/%3E%3Cpath d='M-20 200 C105 162 215 185 335 120 C445 60 520 75 620 35'/%3E%3C/g%3E%3C/svg%3E") left -6rem bottom -6rem / 38rem auto no-repeat;
+    mask:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 420'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4'%3E%3Cpath d='M-20 40 C120 10 210 110 340 85 C460 62 520 150 620 130'/%3E%3Cpath d='M-20 95 C135 62 225 162 365 135 C485 112 535 200 620 185'/%3E%3Cpath d='M10 155 C165 120 250 220 390 190 C500 165 550 255 620 240'/%3E%3Cpath d='M50 215 C195 182 280 278 420 248 C525 225 565 305 620 295'/%3E%3Cpath d='M110 278 C240 250 320 338 455 308 C545 288 580 355 620 350'/%3E%3Cpath d='M180 345 C295 322 370 392 495 370 C560 358 595 398 620 395'/%3E%3C/g%3E%3C/svg%3E") right -6rem top -3rem / 44rem auto no-repeat,
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 420'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4'%3E%3Cpath d='M-20 380 C90 340 190 360 300 295 C410 230 500 250 620 210'/%3E%3Cpath d='M-20 320 C95 280 195 302 310 235 C425 170 510 190 620 150'/%3E%3Cpath d='M-20 260 C100 220 205 245 325 178 C435 115 515 132 620 92'/%3E%3Cpath d='M-20 200 C105 162 215 185 335 120 C445 60 520 75 620 35'/%3E%3C/g%3E%3C/svg%3E") left -6rem bottom -6rem / 38rem auto no-repeat;
+  }
+
+  ::selection { background: var(--ef-signal); color: var(--ef-on-signal); }
+  :focus-visible { outline: 2px solid var(--ef-trace); outline-offset: 2px; }
+
+  /* ---------- Three-colour strip ---------- */
+  .ef-tri {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    height: 3px;
+  }
+  .ef-tri > i:nth-child(1) { background: var(--ef-tri-a); }
+  .ef-tri > i:nth-child(2) { background: var(--ef-tri-b); }
+  .ef-tri > i:nth-child(3) { background: var(--ef-tri-c); }
+
+  /* ---------- Command Bar (always dark) ---------- */
+  .ef-cmdbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem 1.25rem;
+    padding: 0.5rem var(--ef-pad);
+    background: #161616;
+    color: #ededed;
+    border-bottom: 1px solid #2b2b2b;
+  }
+  .ef-cmdbar .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    font-stretch: var(--ef-wider);
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    font-size: 0.95rem;
+  }
+  .ef-cmdbar .seal {
+    display: grid;
+    place-items: center;
+    width: 2.15rem;
+    height: 2.15rem;
+    background: linear-gradient(-45deg, transparent calc(0.45rem * var(--ef-cut-k)), var(--ef-signal) calc(0.45rem * var(--ef-cut-k) + 0.5px));
+    color: var(--ef-on-signal);
+    font-size: 0.95rem;
+    font-weight: 900;
+    letter-spacing: 0;
+  }
+  .cmd-telemetry {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem 0;
+    margin-right: auto;
+    font-size: 0.78rem;
+    font-stretch: var(--ef-wide);
+    font-variant-numeric: tabular-nums;
+    color: #b8b8b8;
+  }
+  .cmd-telemetry > span {
+    padding: 0 0.75rem;
+    border-left: 1px solid #333333;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+  .cmd-telemetry b { color: #ffffff; font-weight: 700; }
+  .cmd-state {
+    display: inline-block;
+    padding: 0.05rem 0.55rem;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    border: 1px solid #666666;
+    color: #ededed;
+  }
+  .cmd-state.is-live {
+    background: var(--ef-signal);
+    border-color: var(--ef-signal);
+    color: var(--ef-on-signal);
+  }
+  .cmd-state.is-paused {
+    border-style: dashed;
+    border-color: var(--ef-signal);
+    color: #ededed;
+  }
+  .cmd-state.is-alert {
+    background: var(--ef-signal);
+    border-color: var(--ef-signal);
+    color: var(--ef-on-signal);
+  }
+  .cmd-util {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .ef-cmdbar .ef-btn {
+    --fill: #2a2a2a;
+    color: #ededed;
+  }
+  .ef-cmdbar .ef-btn.go {
+    --fill: var(--ef-signal);
+    --wipe: #ffffff;
+    color: var(--ef-on-signal);
+  }
+  .ef-cmdbar .ef-btn.danger {
+    --fill: #2a2a2a;
+    --wipe: #b3261e;
+    color: #ff8a7a;
+  }
+  .ef-cmdbar .ef-btn.danger:is(:hover, :focus-visible):not(:disabled) {
+    color: #ffffff;
+  }
+
+  /* ---------- Typography Marks ---------- */
+  .ef-eyebrow {
+    font-family: var(--ef-font-ui);
+    font-size: 0.68rem;
+    font-stretch: var(--ef-wider);
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    line-height: 1.35;
+    text-transform: uppercase;
+    color: var(--ef-ink-2);
+  }
+  .ef-eyebrow.slash::before {
+    content: "// ";
+    letter-spacing: 0;
+  }
+  .ef-pair {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    line-height: 1.15;
+  }
+  .ef-pair > :last-child {
+    font-weight: 800;
+    font-size: 1.05rem;
+  }
+  .ef-field {
+    font-family: var(--ef-font-ui);
+    font-size: 0.8rem;
+    font-stretch: var(--ef-wide);
+    letter-spacing: 0.02em;
+    color: var(--ef-ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-read {
+    font-family: var(--ef-font-text);
+    font-weight: 400;
+  }
+
+  /* ---------- Cut-corner Tags & Chips ---------- */
+  .ef-tag, .ef-chip {
+    --fill: var(--ef-chip);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35em;
+    font-family: var(--ef-font-ui);
+    font-size: 0.78rem;
+    font-stretch: var(--ef-wide);
+    font-weight: 600;
+    line-height: 1.45;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    color: var(--ef-ink);
+    background: linear-gradient(-45deg, transparent calc(var(--ef-cut) - 0.5px), var(--fill) var(--ef-cut));
+    border: 0;
+  }
+  .ef-tag {
+    --fill: var(--ef-tag-bg);
+    padding: 0.08rem calc(0.45rem + var(--ef-cut)) 0.08rem 0.45rem;
+    color: var(--ef-tag-fg);
+  }
+  .ef-tag.is-current, .ef-chip.is-active {
+    --fill: var(--ef-signal);
+    color: var(--ef-on-signal);
+    font-weight: 800;
+  }
+  .ef-chip {
+    padding: 0.12rem calc(0.48rem + var(--ef-cut)) 0.12rem 0.5rem;
+  }
+
+  .ef-state {
+    display: inline-block;
+    padding: 0 0.45em;
+    border: 1px solid currentColor;
+    font-size: 0.7rem;
+    font-stretch: var(--ef-wide);
+    font-weight: 600;
+    line-height: 1.6;
+    white-space: nowrap;
+  }
+  .ef-state.is-draft { color: var(--ef-ink-2); border-style: dashed; }
+  .ef-state.is-alert {
+    border-color: var(--ef-signal);
+    background: var(--ef-signal);
+    color: var(--ef-on-signal);
+    font-weight: 800;
+  }
+
+  /* ---------- Notices (yellow flag + ink border; red NOT used for warnings) ---------- */
+  .notice-stack {
+    max-width: 96rem;
+    margin: 0.9rem auto 0;
+    padding-inline: var(--ef-pad);
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+  .ef-notice {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.55rem 0.8rem;
+    border: 1px solid var(--ef-ink);
+    background: var(--ef-panel);
+  }
+  .ef-notice.show { display: flex; }
+  .ef-notice .notice-main {
+    display: flex;
+    align-items: baseline;
+    gap: 0.65rem;
+    min-width: 0;
+  }
+  .ef-notice .flag {
+    flex: none;
+    padding: 0 0.45em;
+    background: var(--ef-signal);
+    color: var(--ef-on-signal);
+    font-size: 0.72rem;
+    font-weight: 800;
+    line-height: 1.65;
+    letter-spacing: 0.04em;
+  }
+
+  /* ---------- Cut-corner Mechanical Buttons ---------- */
+  .ef-btn {
+    --fill: var(--ef-chip);
+    --wipe: var(--ef-signal);
+    position: relative;
+    isolation: isolate;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5em;
+    padding: 0.52rem 1.35rem 0.52rem 0.95rem;
+    border: 0;
+    border-radius: 0;
+    background: var(--fill);
+    -webkit-mask: linear-gradient(-45deg, transparent calc(0.5rem * var(--ef-cut-k)), #000 calc(0.5rem * var(--ef-cut-k) + 0.5px));
+    mask: linear-gradient(-45deg, transparent calc(0.5rem * var(--ef-cut-k)), #000 calc(0.5rem * var(--ef-cut-k) + 0.5px));
+    color: var(--ef-ink);
+    font-family: var(--ef-font-ui);
+    font-size: 0.86rem;
+    font-weight: 700;
+    line-height: 1.35;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: color 0.12s 0.05s, transform 0.1s;
+  }
+  .ef-btn.go {
+    --fill: var(--ef-ink);
+    color: var(--ef-panel);
+  }
+  .ef-btn.small {
+    padding: 0.32rem 1.05rem 0.32rem 0.72rem;
+    font-size: 0.78rem;
+  }
+  .ef-btn.danger {
+    --wipe: var(--ef-danger);
+    color: var(--ef-danger);
+  }
+  .ef-btn::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: var(--wipe);
+    transform: translateX(-101%);
+    transition: transform 0.24s var(--ef-mech);
+  }
+  .ef-btn:is(:hover, :focus-visible):not(:disabled) {
+    color: var(--ef-on-signal);
+  }
+  .ef-btn.danger:is(:hover, :focus-visible):not(:disabled) {
+    color: var(--ef-panel);
+  }
+  .ef-btn:is(:hover, :focus-visible):not(:disabled)::before {
+    transform: none;
+  }
+  .ef-btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  .ef-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  .ef-btn[aria-busy="true"] {
+    background: var(--ef-hatch), var(--fill);
+    cursor: progress;
+  }
+  @media (hover: none) {
+    .ef-btn.go {
+      --fill: var(--ef-signal);
+      color: var(--ef-on-signal);
+    }
+  }
+
+  /* ---------- Main Console Layout ---------- */
+  main {
+    max-width: 96rem;
+    margin-inline: auto;
+    padding: 1.1rem var(--ef-pad) 3rem;
+  }
+
+  .ef-head {
+    display: grid;
+    grid-template-columns: auto minmax(2rem, 1fr);
+    align-items: center;
+    gap: 0.25rem 1.25rem;
+    margin-bottom: 1.2rem;
+  }
+  .ef-head::after {
+    content: "";
+    grid-column: 2;
+    grid-row: 1;
+    height: 0.8rem;
+    background: var(--ef-hatch);
+    border-left: 0.8rem solid var(--ef-ink);
+  }
+  .ef-head h1 {
+    display: flex;
+    align-items: baseline;
+    gap: 0.7rem;
+    margin: 0;
+    font-size: clamp(1.35rem, 2.6vw, 1.85rem);
+    font-weight: 800;
+    line-height: 1.15;
+  }
+  .ef-head h1 small {
+    font-size: 0.68rem;
+    font-stretch: var(--ef-wider);
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--ef-ink-2);
+  }
+
+  .console-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.42fr) minmax(350px, 1fr);
+    gap: 1.25rem;
+    align-items: start;
+  }
+  @media (max-width: 1080px) {
+    .console-grid { grid-template-columns: 1fr; }
+  }
+  .col {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+    min-width: 0;
+  }
+
+  /* ---------- Panel (hairline + heavy top rail tab) ---------- */
+  .ef-panel {
+    position: relative;
+    min-width: 0;
+    padding: 1rem 1.15rem 1.15rem;
+    background: var(--ef-panel);
+    border: 1px solid var(--ef-rule);
+  }
+  .ef-panel::before {
+    content: "";
+    position: absolute;
+    top: -1px;
+    left: -1px;
+    right: -1px;
+    height: 4px;
+    background: var(--ef-ink);
+    transform: scaleX(0.14);
+    transform-origin: left;
+    transition: transform 0.36s var(--ef-mech);
+    pointer-events: none;
+  }
+  .ef-panel.tab-right::before { transform-origin: right; }
+  .ef-panel:is(:hover, :focus-within)::before { transform: none; }
+
+  .panel-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding-bottom: 0.65rem;
+    margin-bottom: 0.85rem;
+    border-bottom: 1px solid var(--ef-rule);
+  }
+
+  /* ---------- Hero Frame (Live Game Feed) ---------- */
+  .feed-stage {
+    position: relative;
+    margin: 0 0.75rem 0.9rem 0;
+  }
+  .feed-stage::before {
+    content: "";
+    position: absolute;
+    inset: 0.85rem -0.75rem -0.75rem 0.85rem;
+    background: var(--ef-hatch);
+    pointer-events: none;
+  }
+  .feed-window {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #111111;
+    border: 1px solid var(--ef-ink);
+    --fcut: 24px;
+    clip-path: polygon(
+      var(--fcut) 0, 100% 0,
+      100% calc(100% - var(--fcut)), calc(100% - var(--fcut)) 100%,
+      0 100%, 0 var(--fcut)
+    );
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+  .feed-window img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: none;
+  }
+  .feed-window img.active { display: block; }
+  .feed-empty {
+    padding: 1.5rem;
+    text-align: center;
+    color: #a3a3a3;
+    max-width: 28rem;
+  }
+  .feed-empty strong {
+    display: block;
+    color: #ededed;
+    font-size: 0.95rem;
+    margin-bottom: 0.35rem;
+  }
+  .feed-plate {
+    position: absolute;
+    left: 0;
+    bottom: 0.75rem;
+    z-index: 2;
+    padding: 0.3rem 1.2rem 0.32rem 0.7rem;
+    background: linear-gradient(-45deg, transparent 9px, #161616 9.5px);
+    color: #ededed;
+    font-size: 0.74rem;
+    font-stretch: var(--ef-wide);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
+    display: none;
+  }
+  .feed-plate.show { display: inline-block; }
+
+  /* ---------- Input Telemetry Strip ---------- */
+  .input-grid {
+    display: grid;
+    grid-template-columns: 152px minmax(0, 1fr);
+    gap: 1rem;
+    padding-top: 0.85rem;
+    border-top: 1px solid var(--ef-rule);
+    align-items: start;
+  }
+  @media (max-width: 680px) {
+    .input-grid { grid-template-columns: 1fr; }
+  }
+  .mouse-plate {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.55rem;
+    border: 1px solid var(--ef-rule);
+    background: var(--ef-paper);
+  }
+  .mouse-readout {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.74rem;
+    font-stretch: var(--ef-wide);
+    font-variant-numeric: tabular-nums;
+    border-top: 1px solid var(--ef-rule);
+    padding-top: 0.35rem;
+  }
+  .keys-block {
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+    min-width: 0;
+  }
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    min-height: 1.75rem;
+    align-items: center;
+  }
+  .slices-row {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    border-top: 1px solid var(--ef-ink);
+    border-left: 1px solid var(--ef-rule);
+  }
+  .slice-cell {
+    border-right: 1px solid var(--ef-rule);
+    border-bottom: 1px solid var(--ef-rule);
+    padding: 0.38rem 0.25rem;
+    text-align: center;
+    background: var(--ef-panel);
+    font-variant-numeric: tabular-nums;
+    min-height: 3.4rem;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .slice-cell.active {
+    background: var(--ef-paper);
+    box-shadow: inset 0 3px 0 var(--ef-trace);
+  }
+  .slice-idx {
+    font-size: 0.64rem;
+    font-stretch: var(--ef-wider);
+    color: var(--ef-ink-2);
+  }
+  .slice-keys {
+    font-size: 0.76rem;
+    font-weight: 800;
+    word-break: break-all;
+  }
+  .slice-xy {
+    font-size: 0.66rem;
+    color: var(--ef-ink-2);
+  }
+
+  /* ---------- Forms ---------- */
+  .ef-form .form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.75rem;
+  }
+  @media (max-width: 680px) {
+    .ef-form .form-grid { grid-template-columns: 1fr; }
+  }
+  .ef-form .field {
+    display: grid;
+    gap: 0.3rem;
+    min-width: 0;
+  }
+  .ef-form .field.full { grid-column: 1 / -1; }
+  .ef-form .field > label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--ef-ink-2);
+  }
+  .ef-form :is(input:not([type="checkbox"]), select, textarea) {
+    width: 100%;
+    min-width: 0;
+    padding: 0.5rem 0.65rem;
+    border: 1px solid var(--ef-rule);
+    border-radius: 0;
+    background: var(--ef-paper);
+    color: var(--ef-ink);
+    font-family: var(--ef-font-text);
+    font-size: 0.88rem;
+    transition: border-color 0.15s;
+  }
+  .ef-form :is(input, select, textarea):hover { border-color: var(--ef-ink-2); }
+  .ef-form :is(input, select, textarea):focus { border-color: var(--ef-ink); outline: 2px solid var(--ef-trace); outline-offset: -1px; }
+  .ef-form :is(input, select, textarea):disabled { opacity: 0.55; cursor: not-allowed; }
+  .ef-form textarea { min-height: 4.5rem; resize: vertical; line-height: 1.55; }
+
+  .goal-row {
+    display: flex;
+    gap: 0.5rem;
+    align-items: stretch;
+  }
+  .goal-row textarea { flex: 1; }
+
+  details.ef-advanced {
+    margin-top: 0.8rem;
+    padding-top: 0.7rem;
+    border-top: 1px dashed var(--ef-rule);
+  }
+  details.ef-advanced summary {
+    cursor: pointer;
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--ef-ink-2);
+    user-select: none;
+    margin-bottom: 0.65rem;
+  }
+  .check-line {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.82rem;
+    cursor: pointer;
+  }
+  .check-line input { accent-color: var(--ef-ink); width: 1rem; height: 1rem; }
+
+  .ef-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem;
+    margin-top: 0.9rem;
+    padding-top: 0.8rem;
+    border-top: 1px solid var(--ef-rule);
+  }
+  .hint-line {
+    margin-top: 0.65rem;
+    font-size: 0.76rem;
+    color: var(--ef-ink-2);
+  }
+
+  /* ---------- Big Figures + Ledger (Non-grid dashboard) ---------- */
+  .ef-figs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.65rem;
+    padding: 0.25rem 0 0.85rem;
+    border-bottom: 1px solid var(--ef-rule);
+  }
+  .ef-figs > div {
+    display: grid;
+    gap: 0.1rem;
+    align-content: start;
+  }
+  .ef-figs b {
+    font-size: clamp(1.55rem, 2.2vw, 2.1rem);
+    font-stretch: var(--ef-wide);
+    font-weight: 800;
+    line-height: 1.05;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-figs .fig-sub {
+    font-size: 0.72rem;
+    font-stretch: var(--ef-wide);
+    color: var(--ef-ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ef-ledger {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .ef-ledger > li {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.45rem 0;
+    border-bottom: 1px solid var(--ef-rule);
+    font-size: 0.83rem;
+  }
+  .ef-ledger > li:last-child { border-bottom: 0; }
+  .ef-ledger .k { color: var(--ef-ink-2); }
+  .ef-ledger .v {
+    font-stretch: var(--ef-wide);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+  .ef-ledger .v.warn {
+    padding: 0 0.42em;
+    background: var(--ef-signal);
+    color: var(--ef-on-signal);
+    font-weight: 800;
+  }
+
+  /* ---------- 24-cell Mechanical Progress Bar ---------- */
+  .ef-progress {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 0.35rem 0.6rem;
+    align-items: baseline;
+    margin-bottom: 0.75rem;
+  }
+  .ef-progress .p-val {
+    font-size: 0.78rem;
+    font-stretch: var(--ef-wide);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-progress > i {
+    --cells: 24;
+    grid-column: 1 / -1;
+    height: 10px;
+    background:
+      linear-gradient(90deg, var(--ef-trace) calc(var(--p, 0) * 100%), transparent 0),
+      var(--ef-chip);
+    -webkit-mask: repeating-linear-gradient(
+      90deg,
+      #000 0 calc(100% / var(--cells) - 2px),
+      transparent 0 calc(100% / var(--cells))
+    );
+    mask: repeating-linear-gradient(
+      90deg,
+      #000 0 calc(100% / var(--cells) - 2px),
+      transparent 0 calc(100% / var(--cells))
+    );
+  }
+  .ef-progress.is-high > i {
+    background:
+      linear-gradient(90deg, var(--ef-signal) calc(var(--p, 0) * 100%), transparent 0),
+      var(--ef-chip);
+  }
+
+  /* ---------- Industrial Line Chart (hairline grid, solid/dashed polylines, hover reticle) ---------- */
+  .chart-wrap {
+    margin-top: 0.85rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--ef-rule);
+  }
+  .chart-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.45rem;
+    margin-bottom: 0.5rem;
+  }
+  .ef-seg {
+    display: inline-flex;
+    border: 1px solid var(--ef-ink);
+  }
+  .ef-seg button {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--ef-ink);
+    padding: 0.2rem 0.6rem;
+    font-family: var(--ef-font-ui);
+    font-size: 0.72rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .ef-seg button[aria-pressed="true"] {
+    background: var(--ef-ink);
+    color: var(--ef-panel);
+  }
+  .chart-legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.4rem 0.9rem;
+    margin-bottom: 0.4rem;
+    font-size: 0.72rem;
+    font-stretch: var(--ef-wide);
+    font-variant-numeric: tabular-nums;
+    color: var(--ef-ink-2);
+  }
+  .legend-keys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: center;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .legend-line {
+    display: inline-block;
+    width: 14px;
+    height: 0;
+    border-top: 2px solid var(--ef-trace);
+  }
+  .legend-line.sec { border-top-color: var(--ef-ink-2); }
+  .legend-line.dash { border-top: 2px dashed var(--ef-ink-2); }
+  .chart-stage {
+    position: relative;
+    background: var(--ef-paper);
+    border: 1px solid var(--ef-rule);
+    border-bottom: 1px solid var(--ef-ink);
+  }
+  .chart-stage canvas {
+    display: block;
+    width: 100%;
+    height: 168px;
+    cursor: crosshair;
+  }
+  .chart-foot {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 0.35rem;
+    font-size: 0.72rem;
+    color: var(--ef-ink-2);
+    font-stretch: var(--ef-wide);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- Thought & Advisor Record Rows ---------- */
+  .ef-rows {
+    margin: 0 -1.15rem -1.15rem;
+    padding: 0;
+    list-style: none;
+    max-height: 21rem;
+    overflow-y: auto;
+    border-top: 1px solid var(--ef-rule);
+  }
+  .ef-rows > li {
+    position: relative;
+    padding: 0.65rem 1.15rem;
+    border-bottom: 1px solid var(--ef-rule);
+    transition: background-color 0.14s;
+  }
+  .ef-rows > li::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 4px;
+    background: var(--ef-trace);
+    transform: scaleY(0);
+    transform-origin: top;
+    transition: transform 0.18s var(--ef-snap);
+  }
+  .ef-rows > li:hover { background: var(--ef-paper); }
+  .ef-rows > li:hover::before { transform: none; }
+  .ef-rows > li:last-child { border-bottom: 0; }
+  .ef-rows .row-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem 0.75rem;
+    margin-bottom: 0.3rem;
+  }
+  .ef-rows .row-body {
+    font-family: var(--ef-font-text);
+    font-size: 0.88rem;
+    line-height: 1.6;
+    word-break: break-word;
+  }
+
+  /* ---------- Toast ---------- */
+  .ef-toast {
+    position: fixed;
+    left: var(--ef-pad);
+    right: var(--ef-pad);
+    bottom: 1.25rem;
+    z-index: 60;
+    max-width: 26rem;
+    margin-inline: auto;
+    padding: 0.65rem 0.9rem 0.65rem calc(6px + 0.9rem);
+    background:
+      linear-gradient(var(--ef-signal), var(--ef-signal)) left / 6px 100% no-repeat,
+      #161616;
+    color: #ededed;
+    font-weight: 700;
+    font-size: 0.86rem;
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 0.18s var(--ef-mech), transform 0.18s var(--ef-mech);
+  }
+  .ef-toast.show {
+    opacity: 1;
+    transform: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition: none !important;
+      animation: none !important;
+    }
+  }
+</style>
+</head>
+<body>
+  <div class="ef-tri" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <!-- Dark Command Bar -->
+  <header class="ef-cmdbar">
+    <div class="brand">
+      <span class="seal" aria-hidden="true">L2</span>
+      <span>LUMINE 2 CONSOLE</span>
+    </div>
+
+    <div class="cmd-telemetry">
+      <span><span id="statusPill" class="cmd-state">空闲</span></span>
+      <span>STEP <b id="stepCount">000</b></span>
+      <span>UPTIME <b id="uptimeVal">00:00</b></span>
+      <span id="privCmdWrap">权限 <b id="privCmdVal">检测中</b></span>
+      <span id="sseWrap">链路 <b id="sseStatus">连接中</b></span>
+    </div>
+
+    <div class="cmd-util">
+      <button id="topPauseBtn" class="ef-btn small" type="button" disabled>暂停</button>
+      <button id="topStopBtn" class="ef-btn small danger" type="button" disabled>停止</button>
+      <button id="topAdvisorBtn" class="ef-btn small" type="button" disabled>求助</button>
+      <button id="themeToggleBtn" class="ef-btn small" type="button">深浅</button>
+    </div>
+  </header>
+
+  <!-- Notices (Yellow flag + ink border) -->
+  <div class="notice-stack">
+    <div id="privBanner" class="ef-notice" role="alert">
+      <div class="notice-main">
+        <span class="flag">权限不足</span>
+        <span id="privBannerText" class="ef-read"></span>
+      </div>
+    </div>
+    <div id="errBanner" class="ef-notice" role="alert">
+      <div class="notice-main">
+        <span class="flag">出错</span>
+        <span id="errBannerText" class="ef-read"></span>
+      </div>
+      <button class="ef-btn small" type="button" onclick="hideErrorBanner()">关闭</button>
+    </div>
+    <div id="subgoalBanner" class="ef-notice">
+      <div class="notice-main">
+        <span class="flag">阶段指引</span>
+        <span id="subgoalBannerText" class="ef-read"></span>
+      </div>
+    </div>
+  </div>
+
+  <main>
+    <div class="ef-head">
+      <h1>
+        <span>实时操控台</span>
+        <small>// LUMINE 2 CLIENT TELEMETRY &amp; CONTROL</small>
+      </h1>
+    </div>
+
+    <div class="console-grid">
+      <!-- Left Column: Visual Feed + Input Telemetry + Thought Log -->
+      <div class="col">
+        <!-- Live Screen & Input Telemetry -->
+        <section class="ef-panel">
+          <div class="panel-head">
+            <div class="ef-pair">
+              <span class="ef-eyebrow slash">Live Feed &amp; Input</span>
+              <span>实时画面与输入遥测</span>
+            </div>
+            <span id="frameMeta" class="ef-field">等待画面</span>
+          </div>
+
+          <div class="feed-stage">
+            <div class="feed-window">
+              <img id="frameStream" alt="实时游戏画面" />
+              <div id="framePlaceholder" class="feed-empty ef-read">
+                <strong>当前未传输游戏画面</strong>
+                请在右侧选择目标游戏并启动控制，启动后此处将实时呈现送入模型的游戏帧。
+              </div>
+              <div id="frameOverlay" class="feed-plate"></div>
+            </div>
+          </div>
+
+          <div class="input-grid">
+            <div class="mouse-plate">
+              <span class="ef-eyebrow">MOUSE VECTOR</span>
+              <canvas id="mouseCanvas" width="124" height="124"></canvas>
+              <div class="mouse-readout">
+                <span>dX <b id="mouseDx">0</b></span>
+                <span>dY <b id="mouseDy">0</b></span>
+                <span>W <b id="mouseWheel">0</b></span>
+              </div>
+            </div>
+
+            <div class="keys-block">
+              <div>
+                <div class="ef-eyebrow" style="margin-bottom:0.35rem;">ACTIVE KEYS / 当前按下按键</div>
+                <div id="activeKeysRow" class="chip-row">
+                  <span class="ef-field">暂无按下按键</span>
+                </div>
+              </div>
+
+              <div>
+                <div class="ef-eyebrow" style="margin-bottom:0.35rem;">200MS SLICES / 33MS × 6 动作时间片</div>
+                <div id="slicesGrid" class="slices-row"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Thought & Advisor Record List -->
+        <section class="ef-panel">
+          <div class="panel-head">
+            <div class="ef-pair">
+              <span class="ef-eyebrow slash">Thought &amp; Advisor</span>
+              <span>模型思考与云端顾问记录</span>
+            </div>
+            <span id="thoughtCountHint" class="ef-field">0 条</span>
+          </div>
+          <ul id="thoughtFeed" class="ef-rows">
+            <li>
+              <div class="row-body ef-field">尚未产生思考记录，启动会话后将按步号倒序显示模型思考与顾问建议。</div>
+            </li>
+          </ul>
+        </section>
+      </div>
+
+      <!-- Right Column: Mission Control + Server Inference + Local Telemetry -->
+      <div class="col">
+        <!-- Mission Control & Hot Goal Update -->
+        <section class="ef-panel tab-right">
+          <div class="panel-head">
+            <div class="ef-pair">
+              <span class="ef-eyebrow slash">Mission Control</span>
+              <span>游戏启动与任务目标</span>
+            </div>
+            <span id="logPathHint" class="ef-field">就绪</span>
+          </div>
+
+          <form class="ef-form" onsubmit="return false">
+            <div class="form-grid">
+              <div class="field">
+                <label for="gameSelect">目标游戏</label>
+                <select id="gameSelect"></select>
+              </div>
+              <div class="field">
+                <label for="processInput">目标进程名</label>
+                <input id="processInput" placeholder="例如 Endfield.exe / YuanShen.exe" />
+              </div>
+              <div class="field full">
+                <label for="instructionInput">任务目标提示词（运行中可热更新）</label>
+                <div class="goal-row">
+                  <textarea id="instructionInput" placeholder="输入希望模型执行的任务目标"></textarea>
+                  <button id="hotUpdateBtn" class="ef-btn go" type="button" disabled>热更新目标</button>
+                </div>
+              </div>
+            </div>
+
+            <details class="ef-advanced">
+              <summary>展开运行参数（输入模式 / 抓屏方式 / 分辨率 / 服务地址 / 顾问开关）</summary>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="inputMethodSelect">输入模式</label>
+                  <select id="inputMethodSelect"></select>
+                </div>
+                <div class="field">
+                  <label for="captureMethodSelect">抓屏模式</label>
+                  <select id="captureMethodSelect"></select>
+                </div>
+                <div class="field">
+                  <label for="frameSizeSelect">输入分辨率</label>
+                  <select id="frameSizeSelect"></select>
+                </div>
+                <div class="field">
+                  <label for="startDelayInput">启动倒计时（秒）</label>
+                  <input id="startDelayInput" type="number" min="0" max="60" step="0.5" value="3" />
+                </div>
+                <div class="field full">
+                  <label for="modelUrlInput">模型服务地址</label>
+                  <input id="modelUrlInput" placeholder="http://127.0.0.1:8003/v1/chat/completions" />
+                </div>
+                <div class="field full">
+                  <label class="check-line">
+                    <input id="advisorEnabledCheck" type="checkbox" />
+                    <span>启用云端 Advisor 脱困辅助（<span id="advisorModelHint" class="ef-field">未配置模型</span>）</span>
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <div class="ef-actions">
+              <button id="startBtn" class="ef-btn go" type="button">启动控制</button>
+              <button id="pauseBtn" class="ef-btn" type="button" disabled>暂停</button>
+              <button id="stopBtn" class="ef-btn danger" type="button" disabled>停止</button>
+              <button id="advisorBtn" class="ef-btn" type="button" disabled>手动触发 Advisor</button>
+            </div>
+            <div class="hint-line ef-read">
+              同屏操作建议使用 postmessage / window 后台模式，或通过局域网地址在手机、平板或副屏上控制。
+            </div>
+          </form>
+        </section>
+
+        <!-- Server Inference Panel -->
+        <section class="ef-panel tab-right">
+          <div class="panel-head">
+            <div class="ef-pair">
+              <span class="ef-eyebrow slash">Server Inference</span>
+              <span>服务端推理遥测</span>
+            </div>
+            <span id="srvModePill" class="ef-state is-draft">检测中</span>
+          </div>
+
+          <div id="srvMetaLine" class="ef-field" style="margin-bottom:0.75rem;">正在检测模型服务端 /health 状态...</div>
+
+          <div id="kvProgress" class="ef-progress" role="progressbar" aria-valuenow="0" style="--p:0">
+            <span class="ef-eyebrow">KV CACHE / 上下文占用</span>
+            <span id="kvText" class="p-val">0 / 0 (0.0%)</span>
+            <i></i>
+          </div>
+
+          <div class="ef-figs">
+            <div>
+              <span class="ef-eyebrow">E2E LATENCY</span>
+              <b id="kpiE2e">--</b>
+              <span id="kpiE2eSub" class="fig-sub">均值 -- ms</span>
+            </div>
+            <div>
+              <span class="ef-eyebrow">PREFILL</span>
+              <b id="kpiPrefill">--</b>
+              <span id="kpiPrefillSub" class="fig-sub">-- tok/s</span>
+            </div>
+            <div>
+              <span class="ef-eyebrow">DECODE</span>
+              <b id="kpiDecode">--</b>
+              <span id="kpiDecodeSub" class="fig-sub">-- tok/s</span>
+            </div>
+          </div>
+
+          <ul class="ef-ledger">
+            <li><span class="k">服务端总耗时 / GPU Wall</span><span id="ledgerSrvWall" class="v">-- / -- ms</span></li>
+            <li><span class="k">图像前处理耗时</span><span id="ledgerPreproc" class="v">-- ms</span></li>
+            <li><span class="k">Token（Prompt / Gen）</span><span id="ledgerTokens" class="v">-- / --</span></li>
+            <li><span class="k">Decode 步数 / 投机接收率</span><span id="ledgerAccept" class="v">-- / --</span></li>
+          </ul>
+
+          <div class="chart-wrap">
+            <div class="chart-toolbar">
+              <span id="chartCaption" class="ef-eyebrow">RECENT 60 STEPS / 延迟趋势 (MS)</span>
+              <div class="ef-seg" role="group" aria-label="折线图指标">
+                <button id="chartModeLatency" type="button" aria-pressed="true" onclick="setChartMode('latency')">延迟 ms</button>
+                <button id="chartModeDecodeTps" type="button" aria-pressed="false" onclick="setChartMode('decode_tps')">Decode tok/s</button>
+                <button id="chartModePrefillTps" type="button" aria-pressed="false" onclick="setChartMode('prefill_tps')">Prefill tok/s</button>
+              </div>
+            </div>
+            <div class="chart-legend">
+              <div id="chartLegendKeys" class="legend-keys"></div>
+              <span id="chartHoverReadout">等待采样</span>
+            </div>
+            <div class="chart-stage">
+              <canvas id="metricsCanvas" height="168" aria-label="推理性能折线图"></canvas>
+            </div>
+            <div class="chart-foot">
+              <span id="chartFootLeft">等待推理采样数据</span>
+              <span id="chartFootRight">范围 --</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Local Machine Performance Panel -->
+        <section class="ef-panel tab-right">
+          <div class="panel-head">
+            <div class="ef-pair">
+              <span class="ef-eyebrow slash">Local Telemetry</span>
+              <span>本机性能与进程状态</span>
+            </div>
+            <span id="sysSampledAt" class="ef-field">--:--:--</span>
+          </div>
+
+          <div id="cpuProgress" class="ef-progress" role="progressbar" aria-valuenow="0" style="--p:0">
+            <span class="ef-eyebrow">CPU / 处理器</span>
+            <span id="cpuText" class="p-val">000%</span>
+            <i></i>
+          </div>
+
+          <div id="ramProgress" class="ef-progress" role="progressbar" aria-valuenow="0" style="--p:0">
+            <span class="ef-eyebrow">MEMORY / 内存</span>
+            <span id="ramText" class="p-val">0.0 / 0.0 GB</span>
+            <i></i>
+          </div>
+
+          <div id="gpuContainer"></div>
+
+          <ul class="ef-ledger" style="margin-top:0.35rem;border-top:1px solid var(--ef-rule);">
+            <li><span class="k">目标游戏进程</span><span id="procNameVal" class="v">未指定</span></li>
+            <li><span class="k">运行状态</span><span id="procStateVal" class="v">未检测</span></li>
+            <li><span class="k">进程详情</span><span id="procDetailVal" class="v">--</span></li>
+          </ul>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <div id="toast" class="ef-toast" role="status" aria-live="polite"></div>
+
+<script>
+const app = {
+  games: [],
+  defaults: {},
+  clientElevated: true,
+  state: {},
+  serverHealth: {},
+  system: {},
+  metricsHistory: [],
+  metricsSummary: {},
+  thoughts: [],
+  advisorEvents: [],
+  latestAction: null,
+  chartMode: "latency",
+  streamConnected: false,
+  es: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function pad3(n) {
+  return String(Math.max(0, Number(n) || 0)).padStart(3, "0");
+}
+
+function fmtNum(v, suffix = "", digits = 1) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+  return `${Number(v).toFixed(digits)}${suffix}`;
+}
+
+function showToast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2400);
+}
+
+function showErrorBanner(msg) {
+  $("errBannerText").textContent = msg;
+  $("errBanner").classList.add("show");
+}
+
+function hideErrorBanner() {
+  $("errBanner").classList.remove("show");
+}
+
+function toggleTheme() {
+  const root = document.documentElement;
+  const cur = root.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  const next = cur === "dark" ? "light" : "dark";
+  root.setAttribute("data-theme", next);
+  try { localStorage.setItem("lumine2-ef-theme", next); } catch (_) {}
+  renderMouseRadar(app.latestAction?.total_dx ?? 0, app.latestAction?.total_dy ?? 0);
+  renderMetricsChart();
+}
+
+async function apiPost(url, body = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+function setProgress(elId, pct) {
+  const el = $(elId);
+  if (!el) return;
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  el.style.setProperty("--p", (clamped / 100).toFixed(4));
+  el.setAttribute("aria-valuenow", String(Math.round(clamped)));
+  el.classList.toggle("is-high", clamped >= 85);
+}
+
+function updatePrivilegeBadge(elevated) {
+  app.clientElevated = Boolean(elevated);
+  $("privCmdVal").textContent = app.clientElevated ? "管理员" : "普通";
+}
+
+function populateSelect(selectEl, items, selectedValue) {
+  selectEl.innerHTML = "";
+  for (const item of items) {
+    const opt = document.createElement("option");
+    opt.value = typeof item === "string" ? item : item.value;
+    opt.textContent = typeof item === "string" ? item : item.label;
+    selectEl.appendChild(opt);
+  }
+  if (selectedValue !== undefined && selectedValue !== null) {
+    selectEl.value = selectedValue;
+  }
+}
+
+function onGameSelected(pushTarget = true) {
+  const name = $("gameSelect").value;
+  const g = app.games.find((x) => x.name === name);
+  if (!g) return;
+  const status = app.state.status || "idle";
+  if (status === "idle" || status === "error") {
+    $("instructionInput").value = g.default_instruction || "";
+    $("processInput").value = g.process_name || "";
+    $("inputMethodSelect").value = g.input_method || "sendinput";
+    $("captureMethodSelect").value = g.capture_method || "window";
+    $("advisorEnabledCheck").checked = Boolean(g.advisor_enabled);
+    $("advisorModelHint").textContent = g.advisor_model || "未配置模型";
+  }
+  if (pushTarget) syncMonitorTarget();
+}
+
+function syncMonitorTarget() {
+  apiPost("/api/monitor/target", {
+    process_name: $("processInput").value.trim(),
+    model_api_url: $("modelUrlInput").value.trim(),
+  }).catch(() => {});
+}
+
+function renderState() {
+  const s = app.state || {};
+  const status = s.status || "idle";
+  const pill = $("statusPill");
+  const active = status === "starting" || status === "running" || status === "paused" || status === "stopping";
+  const runningOrPaused = status === "running" || status === "paused";
+
+  let label = "空闲";
+  let cls = "cmd-state";
+  if (status === "starting") {
+    const cd = Number(s.countdown_remaining || 0);
+    label = cd > 0 ? `倒计时 ${cd.toFixed(1)}S` : "初始化中";
+    cls = "cmd-state is-paused";
+  } else if (status === "running") {
+    label = s.mouse_paused ? "用户键鼠接管" : "运行中";
+    cls = s.mouse_paused ? "cmd-state is-paused" : "cmd-state is-live";
+  } else if (status === "paused") {
+    label = "已暂停";
+    cls = "cmd-state is-paused";
+  } else if (status === "stopping") {
+    label = "停止中";
+    cls = "cmd-state is-paused";
+  } else if (status === "error") {
+    label = "异常";
+    cls = "cmd-state is-alert";
+  }
+  pill.textContent = label;
+  pill.className = cls;
+
+  $("stepCount").textContent = pad3(s.step_count ?? 0);
+  $("logPathHint").textContent = s.log_path ? s.log_path.split(/[\\/]/).pop() : "就绪";
+
+  for (const id of [
+    "gameSelect", "processInput", "inputMethodSelect", "captureMethodSelect",
+    "frameSizeSelect", "startDelayInput", "modelUrlInput", "advisorEnabledCheck",
+  ]) {
+    $(id).disabled = active;
+  }
+
+  $("startBtn").disabled = active;
+  $("hotUpdateBtn").disabled = !(status === "starting" || runningOrPaused);
+
+  const canPause = runningOrPaused;
+  const pauseText = status === "paused" ? "恢复" : "暂停";
+  for (const btn of [$("pauseBtn"), $("topPauseBtn")]) {
+    btn.disabled = !canPause;
+    btn.textContent = pauseText;
+  }
+  for (const btn of [$("stopBtn"), $("topStopBtn")]) {
+    btn.disabled = !active || status === "stopping";
+  }
+  const canAdvisor = runningOrPaused && Boolean(s.advisor_enabled) && !s.advisor_busy;
+  for (const btn of [$("advisorBtn"), $("topAdvisorBtn")]) {
+    btn.disabled = !canAdvisor;
+    btn.setAttribute("aria-busy", s.advisor_busy ? "true" : "false");
+    btn.textContent = s.advisor_busy ? "诊断中" : (btn.id === "topAdvisorBtn" ? "求助" : "手动触发 Advisor");
+  }
+
+  if (s.error) showErrorBanner(s.error);
+  if (s.active_subgoal) {
+    $("subgoalBannerText").textContent = s.active_subgoal;
+    $("subgoalBanner").classList.add("show");
+  } else {
+    $("subgoalBanner").classList.remove("show");
+  }
+
+  renderActiveKeys(s.active_keys || []);
+  renderFrameState();
+}
+
+function renderFrameState() {
+  const s = app.state || {};
+  const img = $("frameStream");
+  const placeholder = $("framePlaceholder");
+  const overlay = $("frameOverlay");
+  const meta = $("frameMeta");
+
+  if (s.has_frame) {
+    if (!app.streamConnected) {
+      app.streamConnected = true;
+      img.src = `/api/stream/frame?t=${Date.now()}`;
+    }
+    img.classList.add("active");
+    placeholder.style.display = "none";
+    const info = `${s.frame_width || 0}×${s.frame_height || 0} / ${fmtNum(s.frame_fps || 0, " FPS", 1)}`;
+    overlay.textContent = info;
+    overlay.classList.add("show");
+    meta.textContent = info;
+  } else {
+    if (app.streamConnected && (s.status === "idle" || s.status === "starting")) {
+      app.streamConnected = false;
+      img.removeAttribute("src");
+    }
+    img.classList.remove("active");
+    placeholder.style.display = "block";
+    overlay.classList.remove("show");
+    meta.textContent = s.status === "starting" ? "等待首帧" : "等待画面";
+  }
+}
+
+function renderActiveKeys(keys) {
+  const row = $("activeKeysRow");
+  if (!keys || keys.length === 0) {
+    row.innerHTML = '<span class="ef-field">暂无按下按键</span>';
+    return;
+  }
+  row.innerHTML = keys.map((k) => `<span class="ef-chip is-active">${escapeHtml(k)}</span>`).join("");
+}
+
+function renderMouseRadar(dx, dy) {
+  const canvas = $("mouseCanvas");
+  const ctx = canvas.getContext("2d");
+  const style = getComputedStyle(document.documentElement);
+  const rule = style.getPropertyValue("--ef-rule").trim() || "#d9d9d6";
+  const ink = style.getPropertyValue("--ef-ink").trim() || "#161616";
+  const trace = style.getPropertyValue("--ef-trace").trim() || "#161616";
+  const signal = style.getPropertyValue("--ef-signal").trim() || "#fffa00";
+
+  const w = canvas.width, h = canvas.height;
+  const cx = w / 2, cy = h / 2, r = w / 2 - 8;
+  ctx.clearRect(0, 0, w, h);
+
+  // Crisp hairline grid + concentric circles (industrial dial, no glow)
+  ctx.strokeStyle = rule;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.rect(8, 8, w - 16, h - 16);
+  ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy);
+  ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 0.55, 0, Math.PI * 2);
+  ctx.stroke();
+
+  const mag = Math.hypot(dx, dy);
+  if (mag > 0.5) {
+    const scale = Math.min(r - 2, Math.log1p(mag) * 10);
+    const ux = dx / mag, uy = dy / mag;
+    const ex = cx + ux * scale, ey = cy + uy * scale;
+    ctx.strokeStyle = trace;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+
+    ctx.fillStyle = signal;
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(ex - 4, ey - 4, 8, 8);
+    ctx.strokeRect(ex - 4, ey - 4, 8, 8);
+  } else {
+    ctx.fillStyle = ink;
+    ctx.fillRect(cx - 2.5, cy - 2.5, 5, 5);
+  }
+}
+
+function renderAction(action) {
+  app.latestAction = action;
+  const dx = action?.total_dx ?? 0;
+  const dy = action?.total_dy ?? 0;
+  const wheel = action?.total_wheel ?? 0;
+  $("mouseDx").textContent = dx;
+  $("mouseDy").textContent = dy;
+  $("mouseWheel").textContent = wheel;
+  renderMouseRadar(dx, dy);
+
+  const slices = action?.slices || [];
+  const cells = [];
+  for (let i = 0; i < 6; i++) {
+    const sl = slices[i] || { dx: 0, dy: 0, wheel: 0, keys: [] };
+    const hasInput = (sl.keys && sl.keys.length > 0) || sl.dx !== 0 || sl.dy !== 0 || sl.wheel !== 0;
+    const keyText = sl.keys && sl.keys.length > 0 ? sl.keys.join("+") : "—";
+    cells.push(`
+      <div class="slice-cell ${hasInput ? "active" : ""}">
+        <span class="slice-idx">S0${i + 1}</span>
+        <span class="slice-keys">${escapeHtml(keyText)}</span>
+        <span class="slice-xy">${sl.dx},${sl.dy}</span>
+      </div>
+    `);
+  }
+  $("slicesGrid").innerHTML = cells.join("");
+}
+
+function renderThoughtFeed() {
+  const combined = [];
+  for (const t of app.thoughts) combined.push({ kind: "thought", ts: t.ts || 0, data: t });
+  for (const a of app.advisorEvents) combined.push({ kind: "advisor", ts: a.ts || 0, data: a });
+  combined.sort((a, b) => b.ts - a.ts);
+  const items = combined.slice(0, 40);
+  $("thoughtCountHint").textContent = `${items.length} 条`;
+
+  const feed = $("thoughtFeed");
+  if (items.length === 0) {
+    feed.innerHTML = '<li><div class="row-body ef-field">尚未产生思考记录，启动会话后将按步号倒序显示模型思考与顾问建议。</div></li>';
+    return;
+  }
+
+  feed.innerHTML = items.map((entry) => {
+    const timeStr = entry.ts ? new Date(entry.ts * 1000).toLocaleTimeString() : "--:--:--";
+    if (entry.kind === "advisor") {
+      const a = entry.data;
+      const body = a.status === "error"
+        ? `顾问请求失败：${a.error || "未知错误"}`
+        : (a.status === "pending"
+          ? "正在分析近期画面与思考上下文..."
+          : `${a.diagnosis || "分析完成"}${a.subgoal ? ` / 阶段指引：${a.subgoal}` : " / 恢复主目标"}`);
+      const sig = a.matched_signals?.length ? ` / 命中：${a.matched_signals.join("、")}` : "";
+      const lat = a.latency_ms ? `${Math.round(a.latency_ms)} ms / ` : "";
+      return `
+        <li>
+          <div class="row-meta">
+            <div>
+              <span class="ef-tag is-current">ADVISOR</span>
+              <span class="ef-field" style="margin-left:0.4rem;">${escapeHtml(a.trigger || "")}${escapeHtml(sig)}</span>
+            </div>
+            <span class="ef-field">${lat}${timeStr}</span>
+          </div>
+          <div class="row-body">${escapeHtml(body)}</div>
+        </li>
+      `;
+    }
+    const t = entry.data;
+    const isErr = Boolean(t.error);
+    const stepNo = t.step != null ? `No.${pad3(t.step + 1)}` : "No.---";
+    const lat = t.latency_ms != null ? `${Math.round(t.latency_ms)} ms / ` : "";
+    return `
+      <li>
+        <div class="row-meta">
+          <div>
+            <span class="ef-tag ${isErr ? "is-current" : ""}">${stepNo}</span>
+            <span class="ef-field" style="margin-left:0.4rem;">${escapeHtml(t.action_summary || "")}</span>
+          </div>
+          <span class="ef-field">${lat}${timeStr}</span>
+        </div>
+        <div class="row-body">${escapeHtml(isErr ? `执行异常：${t.error}` : (t.thought || "（空思考）"))}</div>
+      </li>
+    `;
+  }).join("");
+}
+
+function renderServerHealth() {
+  const h = app.serverHealth || {};
+  const pill = $("srvModePill");
+  const meta = $("srvMetaLine");
+
+  if (!h.reachable) {
+    pill.textContent = "离线";
+    pill.className = "ef-state is-alert";
+    meta.textContent = `不可达 (${h.health_url || "-"}) / ${h.error || "连接失败"}`;
+    return;
+  }
+  pill.textContent = `${String(h.mode || "ok").toUpperCase()} / ${h.busy ? "推理中" : "空闲"}`;
+  pill.className = h.busy ? "ef-state is-alert" : "ef-state";
+
+  const parts = [
+    h.gpu_name || h.arch_name || h.engine || "Server",
+    h.kv_backend ? `KV ${h.kv_backend}` : null,
+    h.unified_decode_graph ? "CUDA Graph" : null,
+    h.mtp_reasoning_hops ? `MTP ${h.mtp_reasoning_hops}` : null,
+    h.latency_ms != null ? `Ping ${h.latency_ms} ms` : null,
+  ].filter(Boolean);
+  meta.textContent = parts.join(" / ");
+
+  const kvSeq = h.kv_seq ?? 0;
+  const maxLen = h.max_len ?? 0;
+  const kvPct = h.kv_util_pct ?? (maxLen > 0 ? Math.round((kvSeq / maxLen) * 1000) / 10 : 0);
+  const thinkInfo = h.force_thinking_steps ? ` / 思考 ${h.steps_since_thinking ?? 0}/${h.force_thinking_steps}` : "";
+  $("kvText").textContent = `${kvSeq} / ${maxLen} (${fmtNum(kvPct, "%", 1)})${thinkInfo}`;
+  setProgress("kvProgress", kvPct);
+}
+
+function renderInferenceMetrics() {
+  const sum = app.metricsSummary || {};
+  const latest = sum.latest || (app.metricsHistory.length ? app.metricsHistory[app.metricsHistory.length - 1] : null);
+
+  $("kpiE2e").textContent = fmtNum(latest?.inference_latency_ms, " ms", 1);
+  $("kpiE2eSub").textContent = `近 20 步均值 ${fmtNum(sum.avg_inference_latency_ms, " ms", 1)}`;
+
+  $("kpiPrefill").textContent = fmtNum(latest?.prefill_ms, " ms", 1);
+  $("kpiPrefillSub").textContent = `${fmtNum(latest?.prefill_tok_s, " tok/s", 0)} (均 ${fmtNum(sum.avg_prefill_ms, " ms", 1)})`;
+
+  $("kpiDecode").textContent = fmtNum(latest?.decode_tok_s, "", 1);
+  $("kpiDecodeSub").textContent = `tok/s / ${fmtNum(latest?.decode_ms, " ms", 1)} (均 ${fmtNum(sum.avg_decode_tok_s, "", 1)})`;
+
+  $("ledgerSrvWall").textContent = `${fmtNum(latest?.server_total_ms, "", 1)} / ${fmtNum(latest?.gpu_wall_ms, " ms", 1)}`;
+  $("ledgerPreproc").textContent = fmtNum(latest?.preprocess_ms, " ms", 1);
+  $("ledgerTokens").textContent = `${latest?.prompt_tokens ?? "--"} / ${latest?.completion_tokens ?? "--"}`;
+  const acc = latest?.accept_rate != null ? `${fmtNum(latest.accept_rate, "x", 2)}` : "--";
+  const accAvg = sum.avg_accept_rate != null ? ` (均 ${fmtNum(sum.avg_accept_rate, "x", 2)})` : "";
+  $("ledgerAccept").textContent = `${latest?.decode_steps ?? "--"} / ${acc}${accAvg}`;
+
+  renderMetricsChart();
+}
+
+function setChartMode(mode) {
+  app.chartMode = mode;
+  app.chartHoverIndex = null;
+  $("chartModeLatency").setAttribute("aria-pressed", mode === "latency" ? "true" : "false");
+  $("chartModeDecodeTps").setAttribute("aria-pressed", mode === "decode_tps" ? "true" : "false");
+  $("chartModePrefillTps").setAttribute("aria-pressed", mode === "prefill_tps" ? "true" : "false");
+  if (mode === "latency") {
+    $("chartCaption").textContent = "RECENT 60 STEPS / 延迟趋势 (MS)";
+  } else if (mode === "decode_tps") {
+    $("chartCaption").textContent = "RECENT 60 STEPS / DECODE 速度 (TOK/S)";
+  } else {
+    $("chartCaption").textContent = "RECENT 60 STEPS / PREFILL 速度 (TOK/S)";
+  }
+  renderMetricsChart();
+}
+
+function _chartSeriesSpec(mode, styles) {
+  if (mode === "latency") {
+    return {
+      unit: "ms",
+      digits: 1,
+      zeroBase: true,
+      threshold: 200,
+      series: [
+        { key: "inference_latency_ms", label: "端到端", color: styles.trace, width: 2.2, dash: [], legendCls: "" },
+        { key: "prefill_ms", label: "Prefill", color: styles.ink2, width: 1.5, dash: [], legendCls: "sec" },
+        { key: "decode_ms", label: "Decode", color: styles.ink2, width: 1.4, dash: [4, 3], legendCls: "dash" },
+      ],
+    };
+  }
+  if (mode === "decode_tps") {
+    return {
+      unit: "tok/s",
+      digits: 1,
+      zeroBase: false,
+      threshold: null,
+      series: [
+        { key: "decode_tok_s", label: "Decode tok/s", color: styles.trace, width: 2.2, dash: [], legendCls: "" },
+      ],
+    };
+  }
+  return {
+    unit: "tok/s",
+    digits: 0,
+    zeroBase: false,
+    threshold: null,
+    series: [
+      { key: "prefill_tok_s", label: "Prefill tok/s", color: styles.trace, width: 2.2, dash: [], legendCls: "" },
+    ],
+  };
+}
+
+function renderMetricsChart() {
+  const canvas = $("metricsCanvas");
+  if (!canvas) return;
+  const style = getComputedStyle(document.documentElement);
+  const styles = {
+    ink: style.getPropertyValue("--ef-ink").trim() || "#161616",
+    ink2: style.getPropertyValue("--ef-ink-2").trim() || "#5c5c5c",
+    rule: style.getPropertyValue("--ef-rule").trim() || "#d9d9d6",
+    trace: style.getPropertyValue("--ef-trace").trim() || "#161616",
+    signal: style.getPropertyValue("--ef-signal").trim() || "#fffa00",
+    onSignal: style.getPropertyValue("--ef-on-signal").trim() || "#161616",
+  };
+  const spec = _chartSeriesSpec(app.chartMode, styles);
+
+  $("chartLegendKeys").innerHTML = spec.series
+    .map((s) => `<span class="legend-item"><i class="legend-line ${s.legendCls}"></i>${s.label}</span>`)
+    .join("");
+
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = Math.max(240, canvas.clientWidth || 420);
+  const cssH = 168;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const data = app.metricsHistory.slice(-60);
+  const padL = 46, padR = 14, padT = 14, padB = 22;
+  const pw = cssW - padL - padR;
+  const ph = cssH - padT - padB;
+  app._chartGeom = { padL, padR, padT, padB, pw, ph, count: data.length };
+
+  const allVals = [];
+  for (const row of data) {
+    for (const s of spec.series) {
+      const v = row[s.key];
+      if (typeof v === "number" && Number.isFinite(v)) allVals.push(v);
+    }
+  }
+  if (data.length === 0 || allVals.length === 0) {
+    ctx.fillStyle = styles.ink2;
+    ctx.font = "12px sans-serif";
+    ctx.fillText("等待推理采样数据...", padL + 8, padT + ph / 2);
+    $("chartHoverReadout").textContent = "等待采样";
+    $("chartFootLeft").textContent = "等待推理采样数据";
+    $("chartFootRight").textContent = "范围 --";
+    return;
+  }
+
+  let rawMin = Math.min(...allVals);
+  let rawMax = Math.max(...allVals);
+  let minVal = spec.zeroBase ? 0 : Math.max(0, rawMin - Math.max(10, (rawMax - rawMin) * 0.18));
+  let maxVal = rawMax + Math.max(10, (rawMax - minVal) * 0.14);
+  if (spec.threshold && maxVal < spec.threshold * 1.05) {
+    maxVal = Math.max(maxVal, rawMax * 1.15);
+  }
+  if (maxVal <= minVal) maxVal = minVal + 10;
+
+  const yFor = (v) => padT + ph - ((v - minVal) / (maxVal - minVal)) * ph;
+  const xFor = (idx) => data.length <= 1 ? padL + pw : padL + (pw * idx) / (data.length - 1);
+
+  // Horizontal hairline grid + Y-axis labels
+  ctx.strokeStyle = styles.rule;
+  ctx.lineWidth = 1;
+  ctx.fillStyle = styles.ink2;
+  ctx.font = "10px Saira, Consolas, monospace";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= 3; i++) {
+    const frac = i / 3;
+    const y = Math.round(padT + ph * frac) + 0.5;
+    const val = maxVal - (maxVal - minVal) * frac;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + pw, y);
+    ctx.stroke();
+    ctx.fillText(spec.digits === 0 ? String(Math.round(val)) : val.toFixed(0), padL - 6, y);
+  }
+
+  // Optional 200ms reference line or average line for tok/s
+  if (spec.threshold && spec.threshold >= minVal && spec.threshold <= maxVal) {
+    const ty = Math.round(yFor(spec.threshold)) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = styles.ink2;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(padL, ty);
+    ctx.lineTo(padL + pw, ty);
+    ctx.stroke();
+    ctx.restore();
+  } else if (!spec.zeroBase && allVals.length >= 2) {
+    const avg = allVals.reduce((a, b) => a + b, 0) / allVals.length;
+    const ay = Math.round(yFor(avg)) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = styles.ink2;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(padL, ay);
+    ctx.lineTo(padL + pw, ay);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Draw series (secondary first, primary on top)
+  for (let si = spec.series.length - 1; si >= 0; si--) {
+    const s = spec.series[si];
+    ctx.save();
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.width;
+    ctx.setLineDash(s.dash);
+    ctx.beginPath();
+    let started = false;
+    let lastPt = null;
+    for (let i = 0; i < data.length; i++) {
+      const v = data[i][s.key];
+      if (typeof v !== "number" || !Number.isFinite(v)) {
+        started = false;
+        continue;
+      }
+      const x = xFor(i);
+      const y = yFor(v);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+      lastPt = { x, y, v, idx: i };
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // Mark >200ms spikes with yellow square cap on primary latency curve
+    if (si === 0 && spec.threshold) {
+      for (let i = 0; i < data.length; i++) {
+        const v = data[i][s.key];
+        if (typeof v === "number" && v > spec.threshold) {
+          const x = xFor(i), y = yFor(v);
+          ctx.fillStyle = styles.signal;
+          ctx.strokeStyle = styles.onSignal;
+          ctx.lineWidth = 1;
+          ctx.fillRect(x - 2.5, y - 2.5, 5, 5);
+          ctx.strokeRect(x - 2.5, y - 2.5, 5, 5);
+        }
+      }
+    }
+
+    // Latest point square reticle on primary curve
+    if (si === 0 && lastPt) {
+      ctx.fillStyle = styles.signal;
+      ctx.strokeStyle = styles.ink;
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(lastPt.x - 3.5, lastPt.y - 3.5, 7, 7);
+      ctx.strokeRect(lastPt.x - 3.5, lastPt.y - 3.5, 7, 7);
+    }
+  }
+
+  // X-axis step labels (first & last)
+  ctx.fillStyle = styles.ink2;
+  ctx.font = "10px Saira, Consolas, monospace";
+  ctx.textBaseline = "top";
+  const firstStep = (data[0].step ?? 0) + 1;
+  const lastStep = (data[data.length - 1].step ?? data.length - 1) + 1;
+  ctx.textAlign = "left";
+  ctx.fillText(`#${firstStep}`, padL, padT + ph + 6);
+  ctx.textAlign = "right";
+  ctx.fillText(`#${lastStep}`, padL + pw, padT + ph + 6);
+
+  // Hover crosshair + readout
+  const focusIdx = (app.chartHoverIndex != null && app.chartHoverIndex >= 0 && app.chartHoverIndex < data.length)
+    ? app.chartHoverIndex
+    : data.length - 1;
+  const focusRow = data[focusIdx];
+  if (app.chartHoverIndex != null && focusRow) {
+    const hx = Math.round(xFor(focusIdx)) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = styles.ink2;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 2]);
+    ctx.beginPath();
+    ctx.moveTo(hx, padT);
+    ctx.lineTo(hx, padT + ph);
+    ctx.stroke();
+    ctx.restore();
+
+    for (const s of spec.series) {
+      const v = focusRow[s.key];
+      if (typeof v === "number" && Number.isFinite(v)) {
+        const y = yFor(v);
+        ctx.fillStyle = styles.signal;
+        ctx.strokeStyle = styles.ink;
+        ctx.lineWidth = 1.2;
+        ctx.fillRect(hx - 3.5, y - 3.5, 7, 7);
+        ctx.strokeRect(hx - 3.5, y - 3.5, 7, 7);
+      }
+    }
+  }
+
+  const focusStep = (focusRow.step ?? focusIdx) + 1;
+  const parts = spec.series.map((s) => {
+    const v = focusRow[s.key];
+    return `${s.label} ${typeof v === "number" ? v.toFixed(spec.digits) : "--"}`;
+  });
+  $("chartHoverReadout").textContent = `Step #${focusStep} / ${parts.join(" / ")} ${spec.unit}`;
+
+  const primaryVals = data.map((r) => r[spec.series[0].key]).filter((v) => typeof v === "number" && Number.isFinite(v));
+  const avgPrimary = primaryVals.length ? primaryVals.reduce((a, b) => a + b, 0) / primaryVals.length : null;
+  $("chartFootLeft").textContent = `最近 ${data.length} 步 / 均值 ${avgPrimary != null ? avgPrimary.toFixed(spec.digits) : "--"} ${spec.unit}`;
+  $("chartFootRight").textContent = `范围 ${rawMin.toFixed(spec.digits)} ~ ${rawMax.toFixed(spec.digits)} ${spec.unit}`;
+}
+
+function renderSystem() {
+  const sys = app.system || {};
+  if (sys.client_elevated !== undefined) updatePrivilegeBadge(sys.client_elevated);
+  $("sysSampledAt").textContent = sys.sampled_at ? new Date(sys.sampled_at * 1000).toLocaleTimeString() : "--:--:--";
+
+  const cpu = sys.cpu_percent ?? 0;
+  $("cpuText").textContent = `${pad3(Math.round(cpu))}% / ${sys.cpu_count || 0} 线程`;
+  setProgress("cpuProgress", cpu);
+
+  const ramPct = sys.memory_percent ?? 0;
+  const usedGb = (sys.memory_used_mb || 0) / 1024;
+  const totalGb = (sys.memory_total_mb || 0) / 1024;
+  $("ramText").textContent = `${usedGb.toFixed(1)} / ${totalGb.toFixed(1)} GB (${fmtNum(ramPct, "%", 1)})`;
+  setProgress("ramProgress", ramPct);
+
+  const gpuContainer = $("gpuContainer");
+  const gpus = sys.gpus || [];
+  if (gpus.length === 0) {
+    gpuContainer.innerHTML = '<div class="ef-field" style="margin-bottom:0.6rem;">GPU：当前环境未检测到 nvidia-smi 读数。</div>';
+  } else {
+    gpuContainer.innerHTML = gpus.map((g) => {
+      const util = Math.max(0, Math.min(100, Number(g.util_gpu) || 0));
+      const vramPct = Math.max(0, Math.min(100, Number(g.memory_percent) || 0));
+      const vramText = g.memory_used_mb != null && g.memory_total_mb != null
+        ? `${(g.memory_used_mb / 1024).toFixed(1)} / ${(g.memory_total_mb / 1024).toFixed(1)} GB (${fmtNum(vramPct, "%", 1)})`
+        : "--";
+      const extras = [
+        g.temperature_c != null ? `${Math.round(g.temperature_c)}°C` : null,
+        g.power_draw_w != null ? `${g.power_draw_w}W${g.power_limit_w ? `/${Math.round(g.power_limit_w)}W` : ""}` : null,
+      ].filter(Boolean).join(" / ");
+      return `
+        <div class="ef-progress ${util >= 85 ? "is-high" : ""}" style="--p:${(util / 100).toFixed(4)}">
+          <span class="ef-eyebrow">GPU ${g.index} / ${escapeHtml(g.name || "NVIDIA")}</span>
+          <span class="p-val">${pad3(Math.round(util))}%${extras ? ` / ${extras}` : ""}</span>
+          <i></i>
+        </div>
+        <div class="ef-progress ${vramPct >= 85 ? "is-high" : ""}" style="--p:${(vramPct / 100).toFixed(4)}">
+          <span class="ef-eyebrow">VRAM ${g.index} / 显存</span>
+          <span class="p-val">${vramText}</span>
+          <i></i>
+        </div>
+      `;
+    }).join("");
+  }
+
+  const proc = sys.game_process || {};
+  const privBanner = $("privBanner");
+  const stateEl = $("procStateVal");
+
+  if (!proc.name) {
+    $("procNameVal").textContent = "未指定（使用前台窗口）";
+    stateEl.textContent = "未指定";
+    stateEl.className = "v";
+    $("procDetailVal").textContent = "--";
+    privBanner.classList.remove("show");
+  } else if (proc.running) {
+    const elevLabel = proc.elevated === true ? "管理员权限" : (proc.elevated === false ? "普通权限" : "权限未知");
+    $("procNameVal").textContent = proc.name;
+    $("procDetailVal").textContent = `PID ${proc.pid} / ${(proc.memory_mb || 0).toFixed(0)} MB / ${elevLabel}`;
+    if (proc.privilege_mismatch) {
+      stateEl.textContent = "权限不足";
+      stateEl.className = "v warn";
+      $("privBannerText").textContent =
+        `游戏进程 ${proc.name} (PID ${proc.pid}) 正在以管理员权限运行，当前客户端为普通权限。` +
+        `Windows UIPI 会拦截全部键鼠输入，请以管理员身份重启客户端后再启动。`;
+      privBanner.classList.add("show");
+    } else {
+      stateEl.textContent = "运行中";
+      stateEl.className = "v";
+      privBanner.classList.remove("show");
+    }
+  } else {
+    $("procNameVal").textContent = proc.name;
+    stateEl.textContent = "未运行";
+    stateEl.className = "v warn";
+    $("procDetailVal").textContent = "请先启动目标游戏进程";
+    privBanner.classList.remove("show");
+  }
+}
+
+function applySnapshot(snap) {
+  app.state = snap.state || {};
+  app.serverHealth = snap.server_health || {};
+  app.system = snap.system || {};
+  app.metricsHistory = snap.metrics_history || [];
+  app.metricsSummary = snap.metrics_summary || {};
+  app.thoughts = snap.recent_thoughts || [];
+  app.advisorEvents = snap.recent_advisor_events || [];
+  renderState();
+  renderAction(snap.latest_action);
+  renderThoughtFeed();
+  renderServerHealth();
+  renderInferenceMetrics();
+  renderSystem();
+}
+
+function connectSSE() {
+  if (app.es) app.es.close();
+  const es = new EventSource("/api/events");
+  app.es = es;
+  es.onopen = () => { $("sseStatus").textContent = "在线"; };
+  es.onerror = () => { $("sseStatus").textContent = "重连中"; };
+
+  es.addEventListener("snapshot", (e) => applySnapshot(JSON.parse(e.data)));
+  es.addEventListener("reset", (e) => {
+    hideErrorBanner();
+    app.streamConnected = false;
+    applySnapshot(JSON.parse(e.data));
+  });
+  es.addEventListener("state", (e) => {
+    app.state = JSON.parse(e.data);
+    renderState();
+  });
+  es.addEventListener("keys", (e) => {
+    const d = JSON.parse(e.data);
+    app.state.active_keys = d.active_keys || [];
+    renderActiveKeys(app.state.active_keys);
+  });
+  es.addEventListener("step", (e) => {
+    const d = JSON.parse(e.data);
+    app.state.step_count = d.step_count;
+    app.state.frame_fps = d.frame_fps;
+    app.state.frame_width = d.frame_width;
+    app.state.frame_height = d.frame_height;
+    app.state.has_frame = true;
+    app.state.active_keys = d.active_keys || [];
+    if (d.metric) {
+      app.metricsHistory.push(d.metric);
+      if (app.metricsHistory.length > 90) app.metricsHistory.shift();
+    }
+    if (d.metrics_summary) app.metricsSummary = d.metrics_summary;
+    if (d.thought_entry) {
+      app.thoughts.push(d.thought_entry);
+      if (app.thoughts.length > 50) app.thoughts.shift();
+    }
+    $("stepCount").textContent = pad3(app.state.step_count ?? 0);
+    renderFrameState();
+    renderActiveKeys(app.state.active_keys);
+    renderAction(d.action);
+    renderInferenceMetrics();
+    if (d.thought_entry) renderThoughtFeed();
+  });
+  es.addEventListener("advisor", (e) => {
+    const ev = JSON.parse(e.data);
+    app.advisorEvents.push(ev);
+    if (app.advisorEvents.length > 30) app.advisorEvents.shift();
+    renderThoughtFeed();
+  });
+  es.addEventListener("server_health", (e) => {
+    app.serverHealth = JSON.parse(e.data);
+    renderServerHealth();
+  });
+  es.addEventListener("system", (e) => {
+    app.system = JSON.parse(e.data);
+    renderSystem();
+  });
+}
+
+async function handleStart() {
+  hideErrorBanner();
+  const payload = {
+    game: $("gameSelect").value,
+    instruction: $("instructionInput").value.trim(),
+    process_name: $("processInput").value.trim(),
+    input_method: $("inputMethodSelect").value,
+    capture_method: $("captureMethodSelect").value,
+    frame_size: $("frameSizeSelect").value,
+    start_delay: Number($("startDelayInput").value || 0),
+    model_api_url: $("modelUrlInput").value.trim(),
+    advisor_enabled: $("advisorEnabledCheck").checked,
+  };
+  try {
+    await apiPost("/api/session/start", payload);
+    showToast("已启动游戏控制流程");
+  } catch (err) {
+    showErrorBanner(err.message);
+  }
+}
+
+async function handlePauseToggle() {
+  try {
+    if (app.state.status === "paused") {
+      await apiPost("/api/session/resume");
+      showToast("已恢复采集与控制");
+    } else {
+      await apiPost("/api/session/pause");
+      showToast("已暂停并释放全部按键");
+    }
+  } catch (err) {
+    showErrorBanner(err.message);
+  }
+}
+
+async function handleStop() {
+  try {
+    await apiPost("/api/session/stop");
+    showToast("正在停止会话并释放按键");
+  } catch (err) {
+    showErrorBanner(err.message);
+  }
+}
+
+async function handleHotUpdate() {
+  const instruction = $("instructionInput").value.trim();
+  if (!instruction) {
+    showErrorBanner("任务目标提示词不能为空");
+    return;
+  }
+  try {
+    await apiPost("/api/session/instruction", { instruction });
+    showToast("任务目标已实时更新");
+  } catch (err) {
+    showErrorBanner(err.message);
+  }
+}
+
+async function handleAdvisorTrigger() {
+  try {
+    await apiPost("/api/advisor/trigger");
+    showToast("已触发云端 Advisor 诊断");
+  } catch (err) {
+    showErrorBanner(err.message);
+  }
+}
+
+setInterval(() => {
+  const s = app.state || {};
+  if (s.started_at && (s.status === "running" || s.status === "paused")) {
+    const sec = Math.max(0, Math.floor(Date.now() / 1000 - s.started_at));
+    const m = String(Math.floor(sec / 60)).padStart(2, "0");
+    const r = String(sec % 60).padStart(2, "0");
+    $("uptimeVal").textContent = `${m}:${r}`;
+  } else if (s.status === "idle") {
+    $("uptimeVal").textContent = "00:00";
+  }
+}, 1000);
+
+async function bootstrap() {
+  const res = await fetch("/api/bootstrap");
+  const data = await res.json();
+  app.games = data.games || [];
+  app.defaults = data.defaults || {};
+  updatePrivilegeBadge(data.client_elevated);
+
+  populateSelect(
+    $("gameSelect"),
+    app.games.map((g) => ({ value: g.name, label: `${g.name}${g.process_name ? ` (${g.process_name})` : ""}` })),
+    data.state?.game || app.defaults.game
+  );
+  populateSelect($("inputMethodSelect"), data.input_methods || ["sendinput", "postmessage"], app.defaults.input_method);
+  populateSelect($("captureMethodSelect"), data.capture_methods || ["window", "monitor"], app.defaults.capture_method);
+  populateSelect($("frameSizeSelect"), data.frame_size_presets || ["1280x720"], app.defaults.frame_size);
+
+  $("startDelayInput").value = app.defaults.start_delay ?? 3;
+  $("modelUrlInput").value = app.defaults.model_api_url || "";
+  onGameSelected(false);
+
+  if (data.state?.base_instruction) $("instructionInput").value = data.state.base_instruction;
+  if (data.state?.process_name) $("processInput").value = data.state.process_name;
+
+  applySnapshot(data);
+  setChartMode("latency");
+  connectSSE();
+}
+
+$("gameSelect").addEventListener("change", () => onGameSelected(true));
+$("processInput").addEventListener("change", syncMonitorTarget);
+$("modelUrlInput").addEventListener("change", syncMonitorTarget);
+$("startBtn").addEventListener("click", handleStart);
+$("pauseBtn").addEventListener("click", handlePauseToggle);
+$("topPauseBtn").addEventListener("click", handlePauseToggle);
+$("stopBtn").addEventListener("click", handleStop);
+$("topStopBtn").addEventListener("click", handleStop);
+$("hotUpdateBtn").addEventListener("click", handleHotUpdate);
+$("advisorBtn").addEventListener("click", handleAdvisorTrigger);
+$("topAdvisorBtn").addEventListener("click", handleAdvisorTrigger);
+$("themeToggleBtn").addEventListener("click", toggleTheme);
+window.addEventListener("resize", renderMetricsChart);
+
+$("metricsCanvas").addEventListener("mousemove", (e) => {
+  const g = app._chartGeom;
+  if (!g || g.count <= 0) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const t = g.pw > 0 ? Math.max(0, Math.min(1, (x - g.padL) / g.pw)) : 1;
+  const idx = g.count <= 1 ? 0 : Math.round(t * (g.count - 1));
+  if (idx !== app.chartHoverIndex) {
+    app.chartHoverIndex = idx;
+    renderMetricsChart();
+  }
+});
+$("metricsCanvas").addEventListener("mouseleave", () => {
+  if (app.chartHoverIndex !== null) {
+    app.chartHoverIndex = null;
+    renderMetricsChart();
+  }
+});
+
+bootstrap().catch((err) => showErrorBanner(`控制台初始化失败：${err.message}`));
+</script>
+</body>
+</html>

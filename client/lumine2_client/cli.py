@@ -71,6 +71,14 @@ def parse_args(argv=None):
                         help="Minimum seconds between automatic advisor consultations")
     parser.add_argument("--advisor-pause-while-waiting", action="store_true",
                         help="Pause local actions while waiting for the cloud advisor response")
+    parser.add_argument("--web", action="store_true",
+                        help="Start the Web control console instead of the interactive CLI loop")
+    parser.add_argument("--web-host", default="0.0.0.0",
+                        help="Host address for --web mode (default: %(default)s)")
+    parser.add_argument("--web-port", type=int, default=8004,
+                        help="Port for --web mode (default: %(default)s)")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="Do not automatically open the browser in --web mode")
     args = parser.parse_args(argv)
     if args.model_api_url is not None:
         from lumine2_client.model.client import normalize_endpoint
@@ -110,6 +118,9 @@ def parse_args(argv=None):
         parser.error("--user-mouse-pause-ms must be finite and >= 0")
     if args.monitor_index < 1 or args.max_steps < 0:
         parser.error("--monitor-index must be >= 1 and --max-steps must be >= 0")
+    if not 1 <= args.web_port <= 65535:
+        parser.error("--web-port must be between 1 and 65535")
+    args.web_host = (args.web_host or "").strip() or "0.0.0.0"
     args.frame_size = args.frame_size or os.environ.get("LUMINE_FRAME_SIZE") or DEFAULT_FRAME_SIZE
     try:
         parse_frame_size(args.frame_size)
@@ -194,14 +205,21 @@ def build_system_prompt(template, instruction, history_rounds=None):
 
 def run_evaluation(run_loop, argv=None):
     args = parse_args(argv)
+    if args.web:
+        from lumine2_client.web.server import run_web_server
+
+        run_web_server(args, run_loop)
+        return
     games = list_games()
     select_game(args, games)
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
+    from lumine2_client.env.elevation import assert_privilege_for_process_name
     from lumine2_client.env.game_env import GeneralGameEnv
     from lumine2_client.model.client import make_model_client
     from lumine2_client.model.inference import set_target_frame_size
+    assert_privilege_for_process_name(args.process_name)
     resolved_size = set_target_frame_size(args.frame_size)
     size_label = f"{resolved_size[0]}x{resolved_size[1]}" if resolved_size else "auto (capped at 1920x1080)"
     if args.input_method == "postmessage":

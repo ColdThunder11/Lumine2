@@ -1,0 +1,446 @@
+"""Tests for Web control console mode, hot instruction updates, and Windows elevation checks."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+import requests
+
+from lumine2_client.cli import parse_args
+from lumine2_client.env.elevation import PrivilegeMismatchError, assert_privilege_for_pid
+from lumine2_client.env.stop_hotkey import StopController
+from lumine2_client.model.advisor import AdvisorAdvice, AdvisorCoordinator, AdvisorSettings
+from lumine2_client.run import RuntimeHooks, run_loop
+from lumine2_client.web.controller import WebSessionController, WebSessionError
+from lumine2_client.web.monitors import SystemMonitor, parse_server_health
+from lumine2_client.web.server import LumineWebHTTPServer
+from lumine2_client.web.telemetry import TelemetryHub
+
+
+class FakeGameEnv:
+    def __init__(self, stop_event, pause_event):
+        self.stop_event = stop_event
+        self.pause_event = pause_event
+        self.action_duration = 0.005
+        self.active_keys = set()
+        self.closed = False
+        self._frame_idx = 0
+
+    def _check_stop(self):
+        if self.stop_event.is_set():
+            raise KeyboardInterrupt
+
+    def _wait(self, seconds):
+        if self.stop_event.wait(max(0.0, seconds)):
+            raise KeyboardInterrupt
+
+    def _check_realtime_input(self):
+        self._check_stop()
+
+    def _release_keys(self, keys):
+        self.active_keys.difference_update(keys)
+
+    def _execute_no_op_action(self):
+        self.active_keys.clear()
+
+    def reset(self):
+        return np.zeros((64, 96, 3), dtype=np.uint8)
+
+    def observe(self):
+        self._check_stop()
+        self._frame_idx += 1
+        frame = np.full((64, 96, 3), min(255, self._frame_idx * 10), dtype=np.uint8)
+        return frame, {"frame_id": self._frame_idx, "captured_at_unix": time.time()}
+
+    def step(self, action, *, keep_inputs=None, on_slice=None, on_batch_complete=None):
+        for sl in action:
+            self._check_stop()
+            _, keys = sl
+            self.active_keys = set(keys)
+            if on_slice is not None:
+                on_slice(sl)
+        if on_batch_complete is not None:
+            on_batch_complete()
+        if keep_inputs is None or not keep_inputs():
+            self.active_keys.clear()
+
+    def close(self):
+        self.closed = True
+
+    def continuity_focus(self):
+        return 1
+
+    def continuity_observation(self, visual_feedback):
+        from lumine2_client.env.action_continuity import Observation
+
+        return Observation(self._frame_idx, time.monotonic(), (self._frame_idx,) if visual_feedback else (), (64, 96))
+
+
+class FakeModelClient:
+    def __init__(self):
+        self.mode = "reasoning"
+        self.seen_system_prompts = []
+        self.last_reasoning_context = None
+        self.last_request_timing = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def check_server_config(self, *, log_path):
+        return {
+            "reasoning": True,
+            "force_thinking_steps": 15,
+            "action_window_frames": 4,
+            "max_len": 8192,
+            "reasoning_history_rounds": 4,
+        }
+
+    def reset(self):
+        pass
+
+    def complete(self, messages, model=None, *, observation_index=None):
+        self.seen_system_prompts.append(messages[0]["content"])
+        self.last_request_timing = {
+            "request_bytes": 12345,
+            "response_bytes": 456,
+            "server_timing": {
+                "server_total_ms": 118.5,
+                "preprocess_ms": 4.2,
+                "prefill_ms": 88.1,
+                "decode_ms": 24.3,
+                "close_ms": 0.4,
+                "gpu_wall_ms": 112.4,
+                "prompt_tokens": 920,
+                "completion_tokens": 18,
+                "emitted_tokens": 18,
+                "decode_steps": 6,
+                "accept_rate": 3.0,
+                "prefill_tok_s": 10442.7,
+                "decode_tok_s": 740.7,
+            },
+        }
+        return (
+            "<|thought_start|>观察前方路径并前进<|thought_end|>"
+            "<|action_start|>15 -5 0<|action_sep|>W<|action_sep|>W<|action_sep|>W"
+            "<|action_sep|>W<|action_sep|>W<|action_sep|>W<|action_end|>"
+        )
+
+
+def _wait_until(predicate, timeout=5.0, interval=0.02):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
+class TestWebCliAndElevation(unittest.TestCase):
+    def test_web_cli_defaults(self):
+        args = parse_args(["--web"])
+        self.assertTrue(args.web)
+        self.assertEqual(args.web_host, "0.0.0.0")
+        self.assertEqual(args.web_port, 8004)
+        self.assertFalse(args.no_browser)
+
+    def test_web_cli_invalid_port(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["--web", "--web-port", "70000"])
+
+    def test_elevation_mismatch_raises(self):
+        with self.assertRaises(PrivilegeMismatchError) as ctx:
+            assert_privilege_for_pid(
+                1234,
+                process_name="Endfield.exe",
+                current_elevated_fn=lambda: False,
+                pid_elevated_fn=lambda pid: True,
+            )
+        self.assertIn("管理员权限", str(ctx.exception))
+        self.assertIn("Endfield.exe", str(ctx.exception))
+
+    def test_elevation_passes_when_client_admin_or_game_standard(self):
+        assert_privilege_for_pid(
+            1234,
+            process_name="Endfield.exe",
+            current_elevated_fn=lambda: True,
+            pid_elevated_fn=lambda pid: True,
+        )
+        assert_privilege_for_pid(
+            1234,
+            process_name="Endfield.exe",
+            current_elevated_fn=lambda: False,
+            pid_elevated_fn=lambda pid: False,
+        )
+
+
+class TestTelemetryAndMonitors(unittest.TestCase):
+    def test_telemetry_step_metrics_and_frame_cache(self):
+        hub = TelemetryHub()
+        sub = hub.subscribe()
+        frame = np.zeros((120, 160, 3), dtype=np.uint8)
+        hub.update_frame(frame, {"frame_id": 1})
+        seq1, jpg1 = hub.get_jpeg_frame()
+        seq2, jpg2 = hub.get_jpeg_frame()
+        self.assertEqual(seq1, seq2)
+        self.assertIsNotNone(jpg1)
+        self.assertEqual(jpg1, jpg2)
+        self.assertTrue(jpg1.startswith(b"\xff\xd8"))
+
+        action = [((10, -5, 0), ["w", "shift"]), ((5, 0, 1), ["w"])]
+        record = {
+            "observation_index": 0,
+            "thought": "绕开障碍继续前进",
+            "reasoning_emitted": True,
+            "inference_latency_ms": 125.0,
+            "transport_timing": {
+                "request_bytes": 1000,
+                "response_bytes": 200,
+                "server_timing": {
+                    "server_total_ms": 110.0,
+                    "prefill_ms": 80.0,
+                    "decode_ms": 25.0,
+                    "gpu_wall_ms": 105.0,
+                    "prompt_tokens": 900,
+                    "completion_tokens": 20,
+                    "accept_rate": 2.5,
+                    "prefill_tok_s": 11250.0,
+                    "decode_tok_s": 800.0,
+                },
+            },
+        }
+        hub.record_step(record, action, ["w"])
+        ev_type, ev_data = sub.get(timeout=1.0)
+        self.assertEqual(ev_type, "step")
+        self.assertEqual(ev_data["action"]["total_dx"], 15)
+        self.assertEqual(ev_data["action"]["total_dy"], -5)
+        self.assertEqual(ev_data["action"]["total_wheel"], 1)
+        self.assertEqual(ev_data["metric"]["prefill_ms"], 80.0)
+        self.assertEqual(ev_data["metric"]["decode_tok_s"], 800.0)
+        self.assertEqual(ev_data["metrics_summary"]["avg_prefill_ms"], 80.0)
+        hub.unsubscribe(sub)
+
+    def test_parse_server_health_and_system_monitor(self):
+        parsed = parse_server_health(
+            "http://127.0.0.1:8003/health",
+            {
+                "status": "ok",
+                "engine": "sash",
+                "busy": False,
+                "reasoning": True,
+                "gpu_name": "RTX 5090",
+                "kv_seq": 2048,
+                "max_len": 8192,
+                "cached_turns": 5,
+            },
+            3.2,
+        )
+        self.assertTrue(parsed["reachable"])
+        self.assertEqual(parsed["mode"], "reasoning")
+        self.assertEqual(parsed["kv_util_pct"], 25.0)
+        self.assertEqual(parsed["gpu_name"], "RTX 5090")
+
+        hub = TelemetryHub()
+        mon = SystemMonitor(hub, interval_seconds=1.0, process_name="NonExistentGame12345.exe")
+        sample = mon.sample_once()
+        self.assertIn("cpu_percent", sample)
+        self.assertIn("client_elevated", sample)
+        self.assertFalse(sample["game_process"]["running"])
+        self.assertFalse(sample["game_process"]["privilege_mismatch"])
+
+
+class TestHotInstructionAndAdvisor(unittest.TestCase):
+    def test_advisor_update_base_instruction_clears_subgoal(self):
+        settings = AdvisorSettings(enabled=True, model="gpt-5-mini")
+        coord = AdvisorCoordinator(settings, base_instruction="初始目标", game_name="arknights_endfield_cn", client=mock.MagicMock())
+        coord.apply_advice(AdvisorAdvice(stuck=True, diagnosis="卡墙", subgoal="向右绕行", resume_main_goal=False))
+        self.assertIn("向右绕行", coord.current_instruction)
+        updated = coord.update_base_instruction("前往下一个任务点")
+        self.assertEqual(updated, "前往下一个任务点")
+        self.assertIsNone(coord.active_subgoal)
+
+    def test_run_loop_hot_updates_instruction(self):
+        stop = StopController(get_key_state=lambda _: 0)
+        game = FakeGameEnv(stop.event, stop.pause_event)
+        model = FakeModelClient()
+        args = parse_args(["--game", "arknights_endfield_cn", "--instruction", "初始任务", "--max-steps", "3"])
+        args.handoff_release_keys = frozenset({"w"})
+        args.action_profile = {}
+
+        pending_update = {"value": None}
+        step_seen = []
+
+        def on_step(record, action, active_keys):
+            step_seen.append(record["observation_index"])
+            if len(step_seen) == 1:
+                pending_update["value"] = "热更新后的新目标"
+
+        def poll_instruction():
+            val = pending_update["value"]
+            pending_update["value"] = None
+            return val
+
+        hooks = RuntimeHooks(on_step=on_step, poll_instruction=poll_instruction)
+        fout = io.StringIO()
+        run_loop(
+            game,
+            model,
+            args,
+            fout,
+            system_prompt="任务：初始任务",
+            prompt_template="任务：<instruction>",
+            reasoning_history_rounds=4,
+            runtime_hooks=hooks,
+        )
+        self.assertGreaterEqual(len(model.seen_system_prompts), 2)
+        self.assertIn("初始任务", model.seen_system_prompts[0])
+        self.assertTrue(any("热更新后的新目标" in p for p in model.seen_system_prompts[1:]))
+
+
+class TestWebServerEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.log_path = Path(self._tmpdir.name) / "web_test.jsonl"
+        self.fake_model = FakeModelClient()
+        self.base_args = parse_args([
+            "--web", "--no-browser", "--start-delay", "0", "--user-mouse-pause-ms", "0",
+            "--execution-data-path", str(self.log_path),
+        ])
+        self.privilege_should_fail = False
+
+        def priv_check(process_name):
+            if self.privilege_should_fail:
+                raise PrivilegeMismatchError(f"权限不匹配: {process_name} 需要管理员权限")
+
+        self.controller = WebSessionController(
+            self.base_args,
+            run_loop,
+            start_monitors=False,
+            env_factory=lambda sargs, stop: FakeGameEnv(stop.event, stop.pause_event),
+            model_client_factory=lambda url: self.fake_model,
+            stop_factory=lambda: StopController(get_key_state=lambda _: 0),
+            privilege_check_fn=priv_check,
+        )
+        self.server = LumineWebHTTPServer(("127.0.0.1", 0), self.controller)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.controller.shutdown()
+        self.thread.join(timeout=2.0)
+        self._tmpdir.cleanup()
+
+    def test_bootstrap_and_html_ui(self):
+        r_html = requests.get(f"{self.base_url}/", timeout=3)
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn("Lumine 2 控制台", r_html.text)
+
+        r_boot = requests.get(f"{self.base_url}/api/bootstrap", timeout=3)
+        self.assertEqual(r_boot.status_code, 200)
+        data = r_boot.json()
+        game_names = [g["name"] for g in data["games"]]
+        self.assertIn("arknights_endfield_cn", game_names)
+        self.assertEqual(data["state"]["status"], "idle")
+
+    def test_privilege_mismatch_returns_403(self):
+        self.privilege_should_fail = True
+        r = requests.post(
+            f"{self.base_url}/api/session/start",
+            json={
+                "game": "arknights_endfield_cn",
+                "instruction": "推进主线",
+                "process_name": "Endfield.exe",
+                "start_delay": 0,
+            },
+            timeout=3,
+        )
+        self.assertEqual(r.status_code, 403)
+        self.assertIn("管理员权限", r.json()["error"])
+
+    def test_session_lifecycle_hot_instruction_frame_and_sse(self):
+        r_start = requests.post(
+            f"{self.base_url}/api/session/start",
+            json={
+                "game": "arknights_endfield_cn",
+                "instruction": "初始探索任务",
+                "process_name": "Endfield.exe",
+                "input_method": "sendinput",
+                "capture_method": "monitor",
+                "start_delay": 0,
+                "advisor_enabled": False,
+            },
+            timeout=3,
+        )
+        self.assertEqual(r_start.status_code, 200)
+
+        self.assertTrue(_wait_until(lambda: self.controller.hub.snapshot()["state"]["step_count"] >= 2, timeout=5.0))
+
+        # Verify JPEG frame endpoint works while running.
+        r_jpg = requests.get(f"{self.base_url}/api/frame.jpg", timeout=3)
+        self.assertEqual(r_jpg.status_code, 200)
+        self.assertTrue(r_jpg.content.startswith(b"\xff\xd8"))
+
+        # Verify hot instruction update works without stopping.
+        r_inst = requests.post(
+            f"{self.base_url}/api/session/instruction",
+            json={"instruction": "改为寻找附近宝箱"},
+            timeout=3,
+        )
+        self.assertEqual(r_inst.status_code, 200)
+        self.assertTrue(
+            _wait_until(lambda: any("改为寻找附近宝箱" in p for p in self.fake_model.seen_system_prompts), timeout=4.0)
+        )
+
+        # Verify advisor trigger returns 400 when advisor is disabled.
+        r_adv = requests.post(f"{self.base_url}/api/advisor/trigger", json={}, timeout=3)
+        self.assertEqual(r_adv.status_code, 400)
+
+        # Verify pause & resume.
+        r_pause = requests.post(f"{self.base_url}/api/session/pause", json={}, timeout=3)
+        self.assertEqual(r_pause.status_code, 200)
+        self.assertTrue(_wait_until(lambda: self.controller.hub.snapshot()["state"]["status"] == "paused", timeout=3.0))
+
+        r_resume = requests.post(f"{self.base_url}/api/session/resume", json={}, timeout=3)
+        self.assertEqual(r_resume.status_code, 200)
+        self.assertTrue(_wait_until(lambda: self.controller.hub.snapshot()["state"]["status"] == "running", timeout=3.0))
+
+        # Verify SSE delivers snapshot event.
+        with requests.get(f"{self.base_url}/api/events", stream=True, timeout=3) as sse_resp:
+            self.assertEqual(sse_resp.status_code, 200)
+            lines = []
+            for raw_line in sse_resp.iter_lines(decode_unicode=True):
+                if raw_line:
+                    lines.append(raw_line)
+                if len(lines) >= 2:
+                    break
+            self.assertEqual(lines[0], "event: snapshot")
+            snap_obj = json.loads(lines[1].removeprefix("data: "))
+            self.assertGreaterEqual(snap_obj["state"]["step_count"], 2)
+            self.assertEqual(snap_obj["latest_action"]["total_dx"], 15)
+            self.assertEqual(snap_obj["latest_action"]["total_dy"], -5)
+            self.assertIn("w", snap_obj["latest_action"]["all_keys"])
+            self.assertEqual(snap_obj["metrics_summary"]["avg_prefill_ms"], 88.1)
+            self.assertEqual(snap_obj["metrics_summary"]["avg_decode_tok_s"], 740.7)
+
+        # Verify stop returns cleanly to idle.
+        r_stop = requests.post(f"{self.base_url}/api/session/stop", json={}, timeout=3)
+        self.assertEqual(r_stop.status_code, 200)
+        self.assertTrue(_wait_until(lambda: self.controller.hub.snapshot()["state"]["status"] == "idle", timeout=5.0))
+
+
+if __name__ == "__main__":
+    unittest.main()
