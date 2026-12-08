@@ -306,10 +306,12 @@ def _use_tens_f32_fp8(M: int, K: int, N: int) -> bool:
         return True
     return M >= 64 and not (K == 4096 and N == 10304)
 
+_FP8_RAW_DTYPE = DTYPE if (_ARCH_PROFILE.is_sm120 and _ARCH_PROFILE.tp_size == 1) else torch.float32
+
 def _fp8_mm_raw(x2d, w_fp8):
     return torch._scaled_mm(
         x2d, w_fp8.t(), scale_a=_UNIT_SCALE, scale_b=_UNIT_SCALE,
-        out_dtype=torch.float32, use_fast_accum=_USE_FAST_ACCUM,
+        out_dtype=_FP8_RAW_DTYPE, use_fast_accum=_USE_FAST_ACCUM,
     )
 
 def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
@@ -1196,18 +1198,44 @@ def dn_prefill(h_in, sa, lw, ex, i, return_scaled: bool = False):
                                                z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
     return _fp8_linear_or_raw(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s, raw_ok=return_scaled)
 
-def _nvfp4_mlp(x, lw, mode):
+def _nvfp4_mlp(x, lw, mode, *, pre_rotated_amax=None, return_scaled_down: bool = False):
     """Mixed NVFP4 / Per-Row FP8 MLP layer execution; packed weights stay compressed."""
-    from sash.kernels.nvfp4 import nvfp4_gate_up_split, nvfp4_linear
+    from sash.kernels.nvfp4 import fwht16, nvfp4_gate_up_split, nvfp4_linear
     m = x.numel() // x.shape[-1]
-    if getattr(lw, "gate_nvfp4", None) is not None:
-        gate, up = nvfp4_gate_up_split(x, lw.gate_nvfp4, lw.up_nvfp4, mode=mode)
+    gate_nvfp4 = getattr(lw, "gate_nvfp4", None)
+    down_nvfp4 = getattr(lw, "down_nvfp4", None)
+    if (
+        gate_nvfp4 is not None
+        and mode == "decode_w4a16"
+        and x.is_cuda
+        and 2 <= m <= 16
+        and gate_nvfp4.shape[0] % 16 == 0
+        and gate_nvfp4.shape[1] % 64 == 0
+    ):
+        from sash.kernels import sm120_nvfp4
+        x_in = fwht16(x) if gate_nvfp4.hadamard_block == 16 else x
+        down_needs_fwht = bool(down_nvfp4 is not None and down_nvfp4.hadamard_block == 16)
+        act = sm120_nvfp4.decode_w4a16_gate_up_silu(
+            x_in.reshape(m, -1), gate_nvfp4, lw.up_nvfp4, apply_fwht16=down_needs_fwht,
+        )
+        if down_nvfp4 is not None:
+            return sm120_nvfp4.decode_w4a16_linear(act, down_nvfp4).reshape(*x.shape[:-1], down_nvfp4.shape[0])
+        return fp8w_bf16a_gemm(act.reshape(*x.shape[:-1], -1), lw.down_fp8, lw.down_s)
+    if gate_nvfp4 is not None:
+        if pre_rotated_amax is not None and x.is_cuda and (mode == "native" or (mode == "decode_w4a16" and m > 16)):
+            from sash.kernels import sm120_nvfp4
+            x_rot, amax = pre_rotated_amax
+            activation = sm120_nvfp4.quantize_activation(x_rot.reshape(m, -1), amax=amax)
+            out_shape = (*x.shape[:-1], gate_nvfp4.shape[0])
+            gate = sm120_nvfp4.linear_quantized(activation, gate_nvfp4).reshape(out_shape)
+            up = sm120_nvfp4.linear_quantized(activation, lw.up_nvfp4).reshape(out_shape)
+        else:
+            gate, up = nvfp4_gate_up_split(x, gate_nvfp4, lw.up_nvfp4, mode=mode)
     elif m <= 8:
         gate, up = fp8w_bf16a_gemm(x, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
     else:
         x_fp8, sa = fp8_quant_act(x)
         gate, up = _fp8_linear_or_raw(x_fp8, sa, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
-    down_nvfp4 = getattr(lw, "down_nvfp4", None)
     if down_nvfp4 is not None:
         if (
             x.is_cuda
@@ -1226,10 +1254,10 @@ def _nvfp4_mlp(x, lw, mode):
     if x.is_cuda:
         from sash.kernels.kernels import fused_silu_mul_fp8 as _fused_silu_mul_fp8
         a_fp8, sa = _fused_silu_mul_fp8(gate, up)
-        return _fp8_linear_or_raw(a_fp8, sa, lw.down_fp8, lw.down_s)
+        return _fp8_linear_or_raw(a_fp8, sa, lw.down_fp8, lw.down_s, raw_ok=return_scaled_down)
     act = fused_silu_mul_bf16(gate, up)
     a_fp8, sa = fp8_quant_act(act)
-    return _fp8_linear_or_raw(a_fp8, sa, lw.down_fp8, lw.down_s)
+    return _fp8_linear_or_raw(a_fp8, sa, lw.down_fp8, lw.down_s, raw_ok=return_scaled_down)
 
 
 def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down: bool):
@@ -1262,11 +1290,32 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
     if getattr(ex.w, "use_nvfp4", False) and (
         getattr(lw, "gate_nvfp4", None) is not None or getattr(lw, "down_nvfp4", None) is not None
     ):
-        if isinstance(h_res, tuple):
-            h2 = fused_add_gemma_rms_norm_scaled(x, *h_res, lw.norm2)
+        gate_nvfp4 = getattr(lw, "gate_nvfp4", None)
+        can_fuse_h16 = (
+            isinstance(h_res, tuple)
+            and x.is_cuda
+            and gate_nvfp4 is not None
+            and gate_nvfp4.hadamard_block == 16
+            and (ex.w.nvfp4_mode == "native" or (ex.w.nvfp4_mode == "decode_w4a16" and M > 16))
+            and (D & (D - 1)) == 0
+            and D % 16 == 0
+        )
+        if can_fuse_h16:
+            from sash.kernels import sm120_nvfp4
+            h2_rot, h2_amax = sm120_nvfp4.fused_add_gemma_rms_norm_scaled_fwht16_amax(x, *h_res, lw.norm2)
+            down = _nvfp4_mlp(
+                h2_rot, lw, ex.w.nvfp4_mode,
+                pre_rotated_amax=(h2_rot, h2_amax),
+                return_scaled_down=(defer_down and tp_ctx is None),
+            )
         else:
-            h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
-        down = _nvfp4_mlp(h2, lw, ex.w.nvfp4_mode)
+            if isinstance(h_res, tuple):
+                h2 = fused_add_gemma_rms_norm_scaled(x, *h_res, lw.norm2)
+            else:
+                h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
+            down = _nvfp4_mlp(h2, lw, ex.w.nvfp4_mode, return_scaled_down=(defer_down and tp_ctx is None))
+        if isinstance(down, tuple):
+            return down if defer_down else (x + fp8_epilogue_scale(*down, out_dtype=DTYPE).reshape(B, T, D))
         return (down, None, None) if defer_down else (x + down)
 
     if isinstance(h_res, tuple):

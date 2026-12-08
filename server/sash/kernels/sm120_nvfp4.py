@@ -141,12 +141,157 @@ if triton is not None:
 
 
     @triton.jit
+    def _unpack_e2m1_x8_f16(u, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+        """Hardware SM120 PTX unpack: [BN, BK//8] uint32 (8x E2M1) -> [BN, BK//16, 16] float16."""
+        h0, h1, h2, h3 = tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .b8 b0, b1, b2, b3;
+                mov.b32 {b0, b1, b2, b3}, $4;
+                cvt.rn.f16x2.e2m1x2 $0, b0;
+                cvt.rn.f16x2.e2m1x2 $1, b1;
+                cvt.rn.f16x2.e2m1x2 $2, b2;
+                cvt.rn.f16x2.e2m1x2 $3, b3;
+            }
+            """,
+            constraints="=r,=r,=r,=r,r",
+            args=[u],
+            dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+            is_pure=True,
+            pack=1,
+        )
+        p0123 = tl.reshape(tl.join(tl.join(h0, h2), tl.join(h1, h3)), (BLOCK_N, BLOCK_K // 2))
+        lo16 = (p0123 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True)
+        hi16 = (p0123 >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        return tl.reshape(tl.join(lo16, hi16), (BLOCK_N, BLOCK_K // 16, 16))
+
+
+    @triton.jit
+    def _unpack_e4m3_x4_f16(s_u32, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+        """Hardware SM120 PTX unpack: [BN, BK//64] uint32 (4x E4M3) -> [BN, BK//16, 1] float16."""
+        s01, s23 = tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .b16 b0, b1;
+                mov.b32 {b0, b1}, $2;
+                cvt.rn.f16x2.e4m3x2 $0, b0;
+                cvt.rn.f16x2.e4m3x2 $1, b1;
+            }
+            """,
+            constraints="=r,=r,r",
+            args=[s_u32],
+            dtype=(tl.uint32, tl.uint32),
+            is_pure=True,
+            pack=1,
+        )
+        s_pair = tl.reshape(tl.join(s01, s23), (BLOCK_N, BLOCK_K // 32))
+        sl = (s_pair & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True)
+        sh = (s_pair >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        return tl.reshape(tl.join(sl, sh), (BLOCK_N, BLOCK_K // 16, 1))
+
+
+    @triton.jit
+    def _unpack_w_f16_hmul2(u, s_u32, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+        """SM120 PTX E2M1x8 + E4M3x4 -> packed HMUL2 -> [BN, BK] float16 (exact, zero overflow)."""
+        sc0, sc1, sc2, sc3 = tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .b16 b0, b1;
+                .reg .b32 h01, h23;
+                mov.b32 {b0, b1}, $4;
+                cvt.rn.f16x2.e4m3x2 h01, b0;
+                cvt.rn.f16x2.e4m3x2 h23, b1;
+                prmt.b32 $0, h01, h01, 0x1010;
+                prmt.b32 $1, h01, h01, 0x3232;
+                prmt.b32 $2, h23, h23, 0x1010;
+                prmt.b32 $3, h23, h23, 0x3232;
+            }
+            """,
+            constraints="=r,=r,=r,=r,r",
+            args=[s_u32],
+            dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+            is_pure=True,
+            pack=1,
+        )
+        sc_grp = tl.reshape(tl.join(tl.join(sc0, sc2), tl.join(sc1, sc3)), (BLOCK_N, BLOCK_K // 16))
+        sc_u32 = tl.reshape(tl.join(sc_grp, sc_grp), (BLOCK_N, BLOCK_K // 8))
+        h0, h1, h2, h3 = tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .b8 b0, b1, b2, b3;
+                .reg .b32 t0, t1, t2, t3;
+                mov.b32 {b0, b1, b2, b3}, $4;
+                cvt.rn.f16x2.e2m1x2 t0, b0;
+                cvt.rn.f16x2.e2m1x2 t1, b1;
+                cvt.rn.f16x2.e2m1x2 t2, b2;
+                cvt.rn.f16x2.e2m1x2 t3, b3;
+                mul.rn.f16x2 $0, t0, $5;
+                mul.rn.f16x2 $1, t1, $5;
+                mul.rn.f16x2 $2, t2, $5;
+                mul.rn.f16x2 $3, t3, $5;
+            }
+            """,
+            constraints="=r,=r,=r,=r,r,r",
+            args=[u, sc_u32],
+            dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+            is_pure=True,
+            pack=1,
+        )
+        p0123 = tl.reshape(tl.join(tl.join(h0, h2), tl.join(h1, h3)), (BLOCK_N, BLOCK_K // 2))
+        lo16 = (p0123 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True)
+        hi16 = (p0123 >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        return tl.reshape(tl.join(lo16, hi16), (BLOCK_N, BLOCK_K))
+
+
+    @triton.jit
+    def _decode_w4a16_simt_m1_kernel(
+        X, W_PACKED_U32, W_SWZ_U32, W_GLOBAL, OUT,
+        N, K, SG,
+        BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        """Zero-shared-memory SM120 PTX W4A16 GEMV for M=1 (~660-710 GB/s on RTX 5070 Ti)."""
+        pid_n = tl.program_id(0)
+        rows_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = rows_n < N
+        rows_n64 = rows_n.to(tl.int64)
+        k_u32 = K // 8
+        sg_u32 = SG // 4
+
+        acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+        kk_u32 = tl.arange(0, BLOCK_K // 8)
+        kk_s4 = tl.arange(0, BLOCK_K // 64)
+        kk = tl.arange(0, BLOCK_K)
+        r_base_u32 = ((rows_n // 128) * sg_u32) * 128 + (rows_n % 32) * 4 + ((rows_n % 128) // 32)
+
+        for k0 in range(0, K, BLOCK_K):
+            u_col = (k0 // 8) + kk_u32
+            u = tl.load(
+                W_PACKED_U32 + rows_n64[:, None] * k_u32 + u_col[None, :],
+                mask=n_mask[:, None] & (u_col[None, :] < k_u32),
+                other=0, eviction_policy="evict_first",
+            )
+            s4_col = (k0 // 64) + kk_s4
+            s_u32 = tl.load(
+                W_SWZ_U32 + r_base_u32[:, None] + s4_col[None, :] * 128,
+                mask=n_mask[:, None] & (s4_col[None, :] < sg_u32),
+                other=0, eviction_policy="evict_first",
+            )
+            w = _unpack_w_f16_hmul2(u, s_u32, BLOCK_N, BLOCK_K).to(tl.float32)
+            k_offs = k0 + kk
+            x0 = tl.load(X + k_offs, mask=k_offs < K, other=0.0).to(tl.float32)
+            acc += w * x0[None, :]
+
+        out_val = (tl.sum(acc, axis=1) * tl.load(W_GLOBAL)).to(tl.bfloat16)
+        tl.store(OUT + rows_n64, out_val, mask=n_mask)
+
+
+    @triton.jit
     def _decode_w4a16_dot_swizzled_kernel(
-        X, W_PACKED, W_SWZ_SCALE, W_GLOBAL, OUT,
+        X, W_PACKED_U32, W_SWZ_U32, W_GLOBAL, OUT,
         M, N, K, SG,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, SPLIT_K: tl.constexpr,
     ):
-        """Split-K W4A16 decode GEMV reading cuBLAS-swizzled E4M3 scales directly (0 extra VRAM)."""
+        """SM120 PTX W4A16 decode GEMM (W on LHS, zero W transpose, uint32 swizzled scale load)."""
         pid_n = tl.program_id(0)
         pid_k = tl.program_id(1)
 
@@ -155,95 +300,171 @@ if triton is not None:
         rows_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         n_mask = rows_n < N
         rows_n64 = rows_n.to(tl.int64)
-        k_half = K // 2
-        sg_div4 = SG // 4
+        k_u32 = K // 8
+        sg_u32 = SG // 4
 
         n_k_tiles = tl.cdiv(K, BLOCK_K)
         tiles_per_split = tl.cdiv(n_k_tiles, SPLIT_K)
         tile_start = pid_k * tiles_per_split
         tile_end = tl.minimum(tile_start + tiles_per_split, n_k_tiles)
 
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        kk_byte = tl.arange(0, BLOCK_K // 2)
-        kk_grp = tl.arange(0, BLOCK_K // 16)
+        acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+        kk_u32 = tl.arange(0, BLOCK_K // 8)
+        kk_s4 = tl.arange(0, BLOCK_K // 64)
         kk = tl.arange(0, BLOCK_K)
-
-        r_base = ((rows_n // 128) * sg_div4) * 512 + (rows_n % 32) * 16 + ((rows_n % 128) // 32) * 4
+        r_base_u32 = ((rows_n // 128) * sg_u32) * 128 + (rows_n % 32) * 4 + ((rows_n % 128) // 32)
 
         for t in range(tile_start, tile_end):
             k0 = t * BLOCK_K
-            b_col = (k0 // 2) + kk_byte
-            b_mask = b_col < k_half
-            p = tl.load(
-                W_PACKED + rows_n64[:, None] * k_half + b_col[None, :],
-                mask=n_mask[:, None] & b_mask[None, :],
-                other=0,
-                eviction_policy="evict_first",
+            u_col = (k0 // 8) + kk_u32
+            u = tl.load(
+                W_PACKED_U32 + rows_n64[:, None] * k_u32 + u_col[None, :],
+                mask=n_mask[:, None] & (u_col[None, :] < k_u32),
+                other=0, eviction_policy="evict_first",
             )
-            lo = p & 0x0F
-            hi = (p >> 4) & 0x0F
-            codes = tl.reshape(tl.join(lo, hi), (BLOCK_N, BLOCK_K))
-            mag = codes & 7
-            val = tl.where(
-                mag < 4,
-                mag.to(tl.float32) * 0.5,
-                tl.where(mag < 6, mag.to(tl.float32) - 2.0, (mag.to(tl.float32) - 4.0) * 2.0),
+            s4_col = (k0 // 64) + kk_s4
+            s_u32 = tl.load(
+                W_SWZ_U32 + r_base_u32[:, None] + s4_col[None, :] * 128,
+                mask=n_mask[:, None] & (s4_col[None, :] < sg_u32),
+                other=0, eviction_policy="evict_first",
             )
-            val = tl.where((codes & 8) != 0, -val, val)
-
-            g_col = (k0 // 16) + kk_grp
-            g_mask = g_col < (K // 16)
-            s_off = r_base[:, None] + (g_col[None, :] // 4) * 512 + (g_col[None, :] % 4)
-            sb = tl.load(
-                W_SWZ_SCALE + s_off,
-                mask=n_mask[:, None] & g_mask[None, :],
-                other=0,
-                eviction_policy="evict_first",
-            )
-            sc = sb.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            w = tl.reshape(
-                tl.reshape(val, (BLOCK_N, BLOCK_K // 16, 16)) * sc[:, :, None],
-                (BLOCK_N, BLOCK_K),
-            ).to(tl.bfloat16)
+            w_f16 = _unpack_e2m1_x8_f16(u, BLOCK_N, BLOCK_K)
+            sc_f16 = _unpack_e4m3_x4_f16(s_u32, BLOCK_N, BLOCK_K)
+            w = tl.reshape(w_f16 * sc_f16, (BLOCK_N, BLOCK_K))
 
             k_offs = k0 + kk
             x = tl.load(
                 X + rows_m[:, None] * K + k_offs[None, :],
                 mask=m_mask[:, None] & (k_offs[None, :] < K),
                 other=0.0,
-            )
-            acc = tl.dot(x, tl.trans(w), acc=acc, out_dtype=tl.float32)
+            ).to(tl.float16)
+            acc = tl.dot(w, tl.trans(x), acc=acc, out_dtype=tl.float32)
 
         gscale = tl.load(W_GLOBAL)
-        acc = acc * gscale
+        acc_t = tl.trans(acc * gscale)
         if SPLIT_K == 1:
             tl.store(
                 OUT + rows_m[:, None] * N + rows_n64[None, :],
-                acc.to(tl.bfloat16),
+                acc_t.to(tl.bfloat16),
                 mask=m_mask[:, None] & n_mask[None, :],
             )
         else:
             tl.store(
                 OUT + pid_k * (M * N) + rows_m[:, None] * N + rows_n64[None, :],
-                acc,
+                acc_t,
                 mask=m_mask[:, None] & n_mask[None, :],
             )
 
 
     @triton.jit
-    def _e2m1_encode_and_deq(q):
-        a = tl.abs(q)
-        code = ((a > .25).to(tl.int32) + (a >= .75).to(tl.int32)
-                + (a > 1.25).to(tl.int32) + (a >= 1.75).to(tl.int32)
-                + (a > 2.5).to(tl.int32) + (a >= 3.5).to(tl.int32)
-                + (a > 5.0).to(tl.int32))
-        mag = tl.where(
-            code < 4,
-            code.to(tl.float32) * 0.5,
-            tl.where(code < 6, code.to(tl.float32) - 2.0, (code.to(tl.float32) - 4.0) * 2.0),
+    def _decode_w4a16_fused_gate_up_silu_kernel(
+        X,
+        WG_U32, SG_U32, GG_PTR,
+        WU_U32, SU_U32, GU_PTR,
+        OUT,
+        M, N, K, SG,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+        APPLY_FWHT16: tl.constexpr,
+    ):
+        """Single-pass SM120 PTX W4A16 gate + up + silu_mul (+ optional FWHT-16) decode kernel."""
+        pid_n = tl.program_id(0)
+        rows_m = tl.arange(0, BLOCK_M)
+        m_mask = rows_m < M
+        rows_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = rows_n < N
+        rows_n64 = rows_n.to(tl.int64)
+        k_u32 = K // 8
+        sg_u32 = SG // 4
+
+        acc_g = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+        kk_u32 = tl.arange(0, BLOCK_K // 8)
+        kk_s4 = tl.arange(0, BLOCK_K // 64)
+        kk = tl.arange(0, BLOCK_K)
+        r_base_u32 = ((rows_n // 128) * sg_u32) * 128 + (rows_n % 32) * 4 + ((rows_n % 128) // 32)
+
+        for k0 in range(0, K, BLOCK_K):
+            k_offs = k0 + kk
+            x_t = tl.trans(
+                tl.load(
+                    X + rows_m[:, None] * K + k_offs[None, :],
+                    mask=m_mask[:, None] & (k_offs[None, :] < K),
+                    other=0.0,
+                ).to(tl.float16)
+            )
+            u_col = (k0 // 8) + kk_u32
+            s4_col = (k0 // 64) + kk_s4
+            u_mask = n_mask[:, None] & (u_col[None, :] < k_u32)
+            s_mask = n_mask[:, None] & (s4_col[None, :] < sg_u32)
+            w_off = rows_n64[:, None] * k_u32 + u_col[None, :]
+            s_off = r_base_u32[:, None] + s4_col[None, :] * 128
+
+            ug = tl.load(WG_U32 + w_off, mask=u_mask, other=0, eviction_policy="evict_first")
+            sg_raw = tl.load(SG_U32 + s_off, mask=s_mask, other=0, eviction_policy="evict_first")
+            wg = _unpack_w_f16_hmul2(ug, sg_raw, BLOCK_N, BLOCK_K)
+            acc_g = tl.dot(wg, x_t, acc=acc_g, out_dtype=tl.float32)
+
+            uu = tl.load(WU_U32 + w_off, mask=u_mask, other=0, eviction_policy="evict_first")
+            su_raw = tl.load(SU_U32 + s_off, mask=s_mask, other=0, eviction_policy="evict_first")
+            wu = _unpack_w_f16_hmul2(uu, su_raw, BLOCK_N, BLOCK_K)
+            acc_u = tl.dot(wu, x_t, acc=acc_u, out_dtype=tl.float32)
+
+        g = (tl.trans(acc_g) * tl.load(GG_PTR)).to(tl.bfloat16).to(tl.float32)
+        u = (tl.trans(acc_u) * tl.load(GU_PTR)).to(tl.bfloat16).to(tl.float32)
+        act = ((g * (1.0 / (1.0 + tl.exp(-g)))) * u).to(tl.bfloat16)
+        if APPLY_FWHT16:
+            act_h = _fwht16_groups(tl.reshape(act.to(tl.float32), (BLOCK_M * (BLOCK_N // 16), 16)))
+            act = tl.reshape(act_h, (BLOCK_M, BLOCK_N)).to(tl.bfloat16)
+        tl.store(OUT + rows_m[:, None] * N + rows_n64[None, :], act, mask=m_mask[:, None] & n_mask[None, :])
+
+
+    @triton.jit
+    def _e2m1_ptx_pair_encode_deq(f_lo, f_hi):
+        """Hardware SM120 PTX: (f_lo, f_hi) -> packed uint8 (lo | hi<<4) + exact deq (f32, f32)."""
+        packed_u32, deq_h2 = tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .b8 b;
+                cvt.rn.satfinite.e2m1x2.f32 b, $3, $2;
+                cvt.u32.u8 $0, b;
+                cvt.rn.f16x2.e2m1x2 $1, b;
+            }
+            """,
+            constraints="=r,=r,f,f",
+            args=[f_lo, f_hi],
+            dtype=(tl.uint32, tl.uint32),
+            is_pure=True,
+            pack=1,
         )
-        deq = tl.where(q < 0, -mag, mag)
-        return code, deq
+        deq_lo = (deq_h2 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        deq_hi = (deq_h2 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        return packed_u32.to(tl.uint8), deq_lo, deq_hi
+
+
+    @triton.jit
+    def _fused_add_gemma_rms_norm_scaled_fwht16_amax_kernel(
+        X_ptr, RAW_ptr, SA_ptr, SB_ptr, W_ptr, O_ptr, AMAX_I32,
+        stride_x_row,
+        D: tl.constexpr, EPS: tl.constexpr,
+    ):
+        """Single-pass x += (raw*sa*sb).bf16 -> GemmaRMSNorm -> block-16 FWHT -> BF16 + global absmax."""
+        row = tl.program_id(0)
+        cols = tl.arange(0, D)
+        xp = X_ptr + row.to(tl.int64) * stride_x_row + cols
+        sa = tl.load(SA_ptr + row)
+        sb = tl.load(SB_ptr + cols)
+        x = tl.load(xp).to(tl.float32)
+        r = tl.load(RAW_ptr + row.to(tl.int64) * D + cols).to(tl.float32)
+        nx = (x + (r * sa * sb).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+        tl.store(xp, nx)
+        xf = nx.to(tl.float32)
+        rms_inv = tl.rsqrt(tl.sum(xf * xf) / D + EPS)
+        w = tl.load(W_ptr + cols).to(tl.float32)
+        normed = (xf * rms_inv).to(tl.bfloat16) * (1.0 + w).to(tl.bfloat16)
+        rot = tl.reshape(_fwht16_groups(tl.reshape(normed.to(tl.float32), (D // 16, 16))), (D,)).to(tl.bfloat16)
+        tl.store(O_ptr + row.to(tl.int64) * D + cols, rot)
+        blk_max = tl.max(tl.abs(rot.to(tl.float32)))
+        tl.atomic_max(AMAX_I32, blk_max.to(tl.int32, bitcast=True))
 
 
     @triton.jit(do_not_specialize=["M", "M_PAD"])
@@ -283,30 +504,34 @@ if triton is not None:
         # div.rn avoids reciprocal overflow for the smallest FP32 global.
         normalized = tl.div_rn(x, global_scale)
         grp_amax = tl.max(tl.abs(normalized), 1)
-        scale6 = tl.minimum(tl.maximum(grp_amax / 6.0, 0.001953125), 448.0).to(tl.float8e4nv)
+        n_lo, n_hi = tl.split(tl.reshape(normalized, (BLOCK_G, 8, 2)))
+
+        scale6 = tl.minimum(tl.maximum(grp_amax * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
         sf6 = scale6.to(tl.float32)
-        q6 = tl.div_rn(normalized, sf6[:, None])
-        code6, deq6 = _e2m1_encode_and_deq(q6)
+        inv_sf6 = tl.div_rn(1.0, sf6)[:, None]
+        p6, d6_lo, d6_hi = _e2m1_ptx_pair_encode_deq(n_lo * inv_sf6, n_hi * inv_sf6)
+
         if FOUR_OVER_SIX:
-            # Four-Over-Six adaptive block scaling: test amax/4.0 in registers (zero extra HBM).
-            scale4 = tl.minimum(tl.maximum(grp_amax / 4.0, 0.001953125), 448.0).to(tl.float8e4nv)
+            # Four-Over-Six adaptive block scaling: test amax/4.0 in registers via SM120 PTX.
+            scale4 = tl.minimum(tl.maximum(grp_amax * 0.25, 0.001953125), 448.0).to(tl.float8e4nv)
             sf4 = scale4.to(tl.float32)
-            q4 = tl.div_rn(normalized, sf4[:, None])
-            code4, deq4 = _e2m1_encode_and_deq(q4)
-            err6 = tl.sum((normalized - deq6 * sf6[:, None]) * (normalized - deq6 * sf6[:, None]), 1)
-            err4 = tl.sum((normalized - deq4 * sf4[:, None]) * (normalized - deq4 * sf4[:, None]), 1)
+            inv_sf4 = tl.div_rn(1.0, sf4)[:, None]
+            p4, d4_lo, d4_hi = _e2m1_ptx_pair_encode_deq(n_lo * inv_sf4, n_hi * inv_sf4)
+            e6_lo = n_lo - d6_lo * sf6[:, None]
+            e6_hi = n_hi - d6_hi * sf6[:, None]
+            err6 = tl.sum(e6_lo * e6_lo + e6_hi * e6_hi, 1)
+            e4_lo = n_lo - d4_lo * sf4[:, None]
+            e4_hi = n_hi - d4_hi * sf4[:, None]
+            err4 = tl.sum(e4_lo * e4_lo + e4_hi * e4_hi, 1)
             use4 = err4 < err6
             scale_fp8 = tl.where(use4, scale4, scale6)
-            code = tl.where(use4[:, None], code4, code6)
+            packed = tl.where(use4[:, None], p4, p6)
         else:
             scale_fp8 = scale6
-            code = code6
-        sign = (x.to(tl.int32, bitcast=True) >> 28) & 8
-        code = (code | sign).to(tl.uint8)
-        lo, hi = tl.split(tl.reshape(code, (BLOCK_G, 8, 2)))
+            packed = p6
+
         byte_col = col[:, None] * 8 + tl.arange(0, 8)[None, :]
-        tl.store(PACKED + row[:, None].to(tl.int64) * (KP // 2) + byte_col,
-                 lo | (hi << 4), mask=valid[:, None])
+        tl.store(PACKED + row[:, None].to(tl.int64) * (KP // 2) + byte_col, packed, mask=valid[:, None])
         scale_u8 = tl.where(valid, scale_fp8.to(tl.uint8, bitcast=True), 0)
         tl.store(SCALE + offset, scale_u8, mask=in_pad)
 
@@ -402,7 +627,7 @@ def _absmax_bf16(x: torch.Tensor) -> torch.Tensor:
 
 
 def decode_w4a16_linear(x: torch.Tensor, weight: NVFP4Weight) -> torch.Tensor:
-    """Fast Split-K W4A16 decode GEMV (1 <= M <= 16) reading swizzled SM120 scales directly."""
+    """Fast SM120 PTX W4A16 decode GEMV/GEMM (1 <= M <= 16) reading swizzled SM120 scales directly."""
     if triton is None:
         raise RuntimeError("CUDA NVFP4 decode W4A16 requires Triton")
     x = x.contiguous()
@@ -413,27 +638,59 @@ def decode_w4a16_linear(x: torch.Tensor, weight: NVFP4Weight) -> torch.Tensor:
     if weight.backend_scale is None:
         prepare(weight)
     sg = ((k // 16) + 3) // 4 * 4
-    swz_u8 = weight.backend_scale.view(torch.uint8)
-    # Tuned on RTX 5070 Ti (SM120) for Qwen3.5-9B MLP shapes (2.6x-3.2x faster than W4A4 at M=1..8).
-    if k >= 8192:
-        bn, bk, target_sk = (32, 256, 8) if m == 1 else (64, 128, 8)
-    else:
-        bn, bk, target_sk = (32, 256, 2) if m == 1 else (64, 128, 4)
-    split_k = min(target_sk, max(1, triton.cdiv(k, bk)))
-    grid = (triton.cdiv(n, bn), split_k)
-    if split_k == 1:
-        out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-        _decode_w4a16_dot_swizzled_kernel[grid](
-            x, weight.packed, swz_u8, weight.global_scale, out,
-            m, n, k, sg, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=1, num_warps=4,
+    w_u32 = weight.packed.view(torch.uint32)
+    swz_u32 = weight.backend_scale.view(torch.uint32)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    if m == 1 and k >= 256 and (k % 64 == 0):
+        # Zero-shared-memory SIMT PTX GEMV hits ~660-710 GB/s on RTX 5070 Ti at M=1.
+        bn, bk, warps = (4, 512, 4) if n >= 8192 else (8, 512, 8)
+        _decode_w4a16_simt_m1_kernel[(triton.cdiv(n, bn),)](
+            x, w_u32, swz_u32, weight.global_scale, out,
+            n, k, sg, BLOCK_N=bn, BLOCK_K=bk, num_stages=3, num_warps=warps,
         )
         return out
-    part = torch.empty((split_k, m, n), dtype=torch.float32, device=x.device)
-    _decode_w4a16_dot_swizzled_kernel[grid](
-        x, weight.packed, swz_u8, weight.global_scale, part,
-        m, n, k, sg, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=split_k, num_warps=4,
+    # W-on-LHS PTX FP16-dot kernel (SPLIT_K=1 eliminates partial buffer, sum, and bf16 copy).
+    if k >= 8192:
+        bn, bk, stages, warps = 32, 256, 3, 4
+    elif k >= 128:
+        bn, bk, stages, warps = 32, 128, 3, 4
+    else:
+        bn, bk, stages, warps = 32, 64, 2, 4
+    _decode_w4a16_dot_swizzled_kernel[(triton.cdiv(n, bn), 1)](
+        x, w_u32, swz_u32, weight.global_scale, out,
+        m, n, k, sg, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=1,
+        num_stages=stages, num_warps=warps,
     )
-    return part.sum(dim=0).to(torch.bfloat16)
+    return out
+
+
+def decode_w4a16_gate_up_silu(
+    x: torch.Tensor, gate: NVFP4Weight, up: NVFP4Weight, *, apply_fwht16: bool = False,
+) -> torch.Tensor:
+    """Single-pass SM120 PTX W4A16 gate + up + silu_mul (+ optional FWHT-16) for 2 <= M <= 16."""
+    if triton is None:
+        raise RuntimeError("CUDA NVFP4 decode W4A16 requires Triton")
+    x = x.contiguous()
+    m, k = x.shape
+    n = gate.shape[0]
+    if m == 0:
+        return torch.empty((0, n), dtype=torch.bfloat16, device=x.device)
+    if gate.backend_scale is None:
+        prepare(gate)
+    if up.backend_scale is None:
+        prepare(up)
+    sg = ((k // 16) + 3) // 4 * 4
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    bn, bk, stages, warps = (64, 128, 2, 4) if k >= 128 else (32, 64, 2, 4)
+    _decode_w4a16_fused_gate_up_silu_kernel[(triton.cdiv(n, bn),)](
+        x,
+        gate.packed.view(torch.uint32), gate.backend_scale.view(torch.uint32), gate.global_scale,
+        up.packed.view(torch.uint32), up.backend_scale.view(torch.uint32), up.global_scale,
+        out, m, n, k, sg,
+        BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, APPLY_FWHT16=apply_fwht16,
+        num_stages=stages, num_warps=warps,
+    )
+    return out
 
 
 def reference_linear(x: torch.Tensor, weight: NVFP4Weight) -> torch.Tensor:
@@ -464,6 +721,28 @@ class QuantizedActivation:
     k: int
 
 
+def fused_add_gemma_rms_norm_scaled_fwht16_amax(
+    x: torch.Tensor, raw: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor,
+    w: torch.Tensor, eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass x += (raw*sa*sb).bf16 -> GemmaRMSNorm -> block-16 FWHT -> BF16 + global absmax."""
+    if triton is None:
+        raise RuntimeError("CUDA fused norm+FWHT-16 requires Triton")
+    orig_shape = x.shape
+    d = orig_shape[-1]
+    x2d = x.reshape(-1, d)
+    rows = x2d.shape[0]
+    amax_i32 = torch.zeros((1,), dtype=torch.int32, device=x.device)
+    out = torch.empty((rows, d), dtype=x.dtype, device=x.device)
+    if rows:
+        assert (d & (d - 1)) == 0 and d % 16 == 0, f"Expected power-of-2 D%16==0, got {d}"
+        _fused_add_gemma_rms_norm_scaled_fwht16_amax_kernel[(rows,)](
+            x2d, raw.reshape(rows, d), sa, sb, w, out, amax_i32,
+            x2d.stride(0), D=d, EPS=eps, num_warps=max(4, min(16, d // 256)),
+        )
+    return out.reshape(orig_shape), amax_i32.view(torch.float32)
+
+
 def quantize_activation(
     x: torch.Tensor, *, four_over_six: bool = True, amax: torch.Tensor | None = None,
 ) -> QuantizedActivation:
@@ -478,8 +757,9 @@ def quantize_activation(
     global_scale = torch.empty((1,), dtype=torch.float32, device=x.device)
     packed = torch.empty((m, kp // 2), dtype=torch.uint8, device=x.device)
     scale = torch.empty((m_pad * sg,), dtype=torch.uint8, device=x.device)
-    _quantize_kernel[(triton.cdiv(m_pad * sg, 32),)](
-        x, amax_f32, global_scale, packed, scale, m, m_pad, k, kp, sg, 32, four_over_six,
+    block_g = 64 if k >= 8192 else 32
+    _quantize_kernel[(triton.cdiv(m_pad * sg, block_g),)](
+        x, amax_f32, global_scale, packed, scale, m, m_pad, k, kp, sg, block_g, four_over_six,
         num_warps=4, enable_fp_fusion=False,
     )
     return QuantizedActivation(packed, scale.view(torch.float8_e4m3fn), global_scale, k)

@@ -278,9 +278,9 @@ def _fp8_epilogue_scale_kernel(
 def fp8_epilogue_scale(
     raw: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16
 ) -> torch.Tensor:
-    """Apply rowwise scale_a [M, 1] * colwise scale_b [1, N] to tensorwise _scaled_mm FP32 output."""
+    """Apply rowwise scale_a [M, 1] * colwise scale_b [1, N] to tensorwise _scaled_mm output."""
     M, N = raw.shape
-    out  = torch.empty(M, N, dtype=out_dtype, device=raw.device)
+    out  = raw if (raw.dtype == out_dtype and raw.is_contiguous()) else torch.empty(M, N, dtype=out_dtype, device=raw.device)
     _fp8_epilogue_scale_kernel[(M, triton.cdiv(N, 1024))](
         raw, sa, sb, out, M, N, BLOCK=1024, num_warps=8,
     )
@@ -494,7 +494,7 @@ def _fused_silu_mul_fp8_scaled_kernel(
         sb_u  = tl.load(SB_ptr + H_DIM + cols, mask=mask, other=0.0)
         u     = (u_raw * sa * sb_u).to(tl.bfloat16).to(tl.float32)
         act   = (g * (1.0 / (1.0 + tl.exp(-g)))) * u
-        tl.store(RAW_ptr + row * (2 * H_DIM) + cols, act, mask=mask)
+        tl.store(RAW_ptr + row * (2 * H_DIM) + cols, act.to(RAW_ptr.dtype.element_ty), mask=mask)
         amax  = tl.maximum(amax, tl.max(tl.where(mask, tl.abs(act), 0.0)))
     amax_val  = tl.maximum(amax, 1e-12)
     inv_scale = FP8MAX / amax_val
