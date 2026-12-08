@@ -17,6 +17,39 @@ from sash.kernels.arch_profile import get_arch_profile
 from sash.kernels.decode_dequant import _dq_e4m3_bf16
 from sash.kernels.nvfp4 import GROUP_SIZE, _SCALE_MIN, pack_e2m1, unpack_e2m1
 
+_MSE_CLIP_FRACS = (1.0, 0.96, 0.92, 0.88, 0.84, 0.80, 0.76, 0.72, 1.04)
+
+
+def _e2m1_quant_dequant_f32(values: torch.Tensor) -> torch.Tensor:
+    """Round-to-nearest-even E2M1 dequantized values in FP32 for fast MSE scale search."""
+    a = values.abs()
+    mag = torch.where(
+        a > 5.0, 6.0,
+        torch.where(a >= 3.5, 4.0,
+        torch.where(a > 2.5, 3.0,
+        torch.where(a >= 1.75, 2.0,
+        torch.where(a > 1.25, 1.5,
+        torch.where(a >= 0.75, 1.0,
+        torch.where(a > 0.25, 0.5, 0.0)))))),
+    )
+    return torch.where(torch.signbit(values), -mag, mag)
+
+
+def _best_nvfp4_group_scales_mse(groups: torch.Tensor) -> torch.Tensor:
+    """Find per-16-element E4M3FN block scales minimizing squared quantization error."""
+    base = groups.abs().amax(dim=-1) / 6.0
+    best_sc = base.clamp(_SCALE_MIN, 448.0).to(torch.float8_e4m3fn)
+    best_sf = best_sc.float().unsqueeze(-1)
+    best_err = (groups - _e2m1_quant_dequant_f32(groups / best_sf) * best_sf).pow(2).sum(dim=-1)
+    for frac in _MSE_CLIP_FRACS[1:]:
+        cand_sc = (base * frac).clamp(_SCALE_MIN, 448.0).to(torch.float8_e4m3fn)
+        cand_sf = cand_sc.float().unsqueeze(-1)
+        err = (groups - _e2m1_quant_dequant_f32(groups / cand_sf) * cand_sf).pow(2).sum(dim=-1)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_sc = torch.where(better, cand_sc, best_sc)
+    return best_sc
+
 
 @triton.jit
 def _fp8_scatter_gemv_kernel(
@@ -283,7 +316,7 @@ class MixedPrecisionLMHead:
                 cids = cold_ids_gpu[start:end]
                 w_chunk = lm_fp8.index_select(0, cids).float() * lm_s_flat.index_select(0, cids).unsqueeze(1)
                 groups = (w_chunk / global_scale).reshape(end - start, hidden // GROUP_SIZE, GROUP_SIZE)
-                sc = (groups.abs().amax(-1) / 6.0).clamp(_SCALE_MIN, 448.0).to(torch.float8_e4m3fn)
+                sc = _best_nvfp4_group_scales_mse(groups)
                 packed = pack_e2m1((groups / sc.float().unsqueeze(-1)).reshape_as(w_chunk))
                 cold_packed[start:end].copy_(packed)
                 cold_block_scale[start:end].copy_(sc.view(torch.uint8))
