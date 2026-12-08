@@ -2018,6 +2018,8 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
     return torch.cat(outputs, dim=0)
 
 
+from collections import OrderedDict
+
 VIT_GRAPH_MAX_SHAPES = 2
 _SHARED_GRAPH_POOLS: dict = {}
 
@@ -2034,12 +2036,12 @@ def _shared_graph_pool(device):
 
 
 def vit_forward(pixel_values, grid_thw, vit_w):
-    """Single-image graph cache for the serialized inference executor.
+    """Single-image LRU CUDA Graph cache for the serialized inference executor.
 
     Each replay copies fresh pixels and recomputes all visual layers. Multi-image
-    inputs and shapes beyond the bounded cache use eager. The returned graph
-    output is borrowed until the next call (prefill immediately copies it into
-    its embedding tensor). Weights must remain immutable while graphs exist.
+    inputs use eager. When resolution changes beyond VIT_GRAPH_MAX_SHAPES, the
+    least-recently-used graph is evicted so switching resolutions in the Web
+    console or resizing windows never permanently degrades to eager.
     """
     if (torch.is_grad_enabled() or grid_thw.shape[0] != 1
             or getattr(vit_w, "streaming_offload", None) is not None):
@@ -2050,11 +2052,13 @@ def vit_forward(pixel_values, grid_thw, vit_w):
            id(flash_attn_func))
     cache = getattr(vit_w, "_cuda_graph_cache", None)
     if cache is None:
-        cache = vit_w._cuda_graph_cache = {}
+        cache = vit_w._cuda_graph_cache = OrderedDict()
     entry = cache.get(key)
     if entry is None:
-        if len(cache) >= VIT_GRAPH_MAX_SHAPES:
-            return _vit_forward_eager(pixel_values, grid_thw, vit_w)
+        while len(cache) >= VIT_GRAPH_MAX_SHAPES:
+            evicted_key, evicted_entry = cache.popitem(last=False)
+            del evicted_entry
+            print(f"[ViT graph] evicted LRU grid={evicted_key[0]}", flush=True)
         static_pixels = torch.empty_like(pixel_values)
         static_pixels.copy_(pixel_values)
         cpu_grid = torch.tensor(grid, dtype=torch.long)
@@ -2073,7 +2077,9 @@ def vit_forward(pixel_values, grid_thw, vit_w):
             static_output.copy_(output)
         entry = (graph, static_pixels, static_output)
         cache[key] = entry
-        print(f"[ViT graph] captured grid={grid}, cached_shapes={len(cache)}", flush=True)
+        print(f"[ViT graph] captured grid={grid}, cached_shapes={len(cache)}/{VIT_GRAPH_MAX_SHAPES}", flush=True)
+    else:
+        cache.move_to_end(key)
     graph, static_pixels, static_output = entry
     static_pixels.copy_(pixel_values)
     graph.replay()

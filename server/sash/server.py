@@ -30,16 +30,20 @@ import asyncio
 import base64
 import math
 import concurrent.futures
+from collections import OrderedDict
 import copy
 import ctypes
 import io
 import json
 import logging
+from multiprocessing import shared_memory
 import os
+import struct
 import sys
 import threading
 import time
 import traceback
+from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from sash.protocol.reasoning_history import ReasoningHistory, check_thought_format
@@ -544,12 +548,105 @@ def _do_reset(source: str = "api"):
         _state.pending_compact_fn = None
     else:
         _state.reset()
+    _clear_shm_caches()
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
+_LRGB_MAGIC = b"LRGB"
+_SHM_HANDLE_CACHE: OrderedDict[str, shared_memory.SharedMemory] = OrderedDict()
+_SHM_FRAME_STORE: OrderedDict[str, bytes] = OrderedDict()
+_SHM_CACHE_LOCK = threading.Lock()
+_SHM_MAX_HANDLES = 4
+_SHM_MAX_STORED_FRAMES = 32
+
+
+def _clear_shm_caches() -> None:
+    with _SHM_CACHE_LOCK:
+        _SHM_FRAME_STORE.clear()
+        for shm in _SHM_HANDLE_CACHE.values():
+            try:
+                shm.close()
+            except Exception:
+                pass
+        _SHM_HANDLE_CACHE.clear()
+
+
+def _read_shm_lrgb(shm_url: str) -> bytearray:
+    """Read raw RGB uint8 frame from a local SharedMemory slot into a writable LRGB bytearray."""
+    parsed = urlsplit(shm_url)
+    shm_name = parsed.netloc or parsed.path.lstrip("/")
+    qs = parse_qs(parsed.query)
+    try:
+        w = int(qs["w"][0])
+        h = int(qs["h"][0])
+        c = int(qs.get("c", ["3"])[0])
+        offset = int(qs.get("offset", ["0"])[0])
+        seq = qs.get("seq", [""])[0]
+    except (KeyError, ValueError, IndexError) as exc:
+        raise ValueError(f"Invalid shm image URL: {shm_url!r}") from exc
+    if not shm_name or c != 3 or w <= 0 or h <= 0 or w > 4096 or h > 4096 or offset < 0:
+        raise ValueError(f"Invalid shm image geometry: {shm_url!r}")
+
+    cache_key = f"{shm_name}:{offset}:{seq}" if seq else ""
+    nbytes = w * h * c
+    with _SHM_CACHE_LOCK:
+        if cache_key and cache_key in _SHM_FRAME_STORE:
+            _SHM_FRAME_STORE.move_to_end(cache_key)
+            return _SHM_FRAME_STORE[cache_key]
+        shm = _SHM_HANDLE_CACHE.get(shm_name)
+        if shm is None:
+            shm = shared_memory.SharedMemory(name=shm_name, create=False)
+            _SHM_HANDLE_CACHE[shm_name] = shm
+            while len(_SHM_HANDLE_CACHE) > _SHM_MAX_HANDLES:
+                _, old_shm = _SHM_HANDLE_CACHE.popitem(last=False)
+                try:
+                    old_shm.close()
+                except Exception:
+                    pass
+        else:
+            _SHM_HANDLE_CACHE.move_to_end(shm_name)
+        if offset + nbytes > shm.size:
+            raise ValueError(f"SHM frame slice ({offset}+{nbytes}) exceeds segment size ({shm.size})")
+        payload = bytearray(12 + nbytes)
+        payload[0:4] = _LRGB_MAGIC
+        struct.pack_into("<II", payload, 4, h, w)
+        payload[12:] = shm.buf[offset : offset + nbytes]
+        if cache_key:
+            _SHM_FRAME_STORE[cache_key] = payload
+            while len(_SHM_FRAME_STORE) > _SHM_MAX_STORED_FRAMES:
+                _SHM_FRAME_STORE.popitem(last=False)
+        return payload
+
+
+def _raw_image_to_chw_tensor(raw: bytes | bytearray, is_jpeg: bool) -> torch.Tensor:
+    """Decode raw LRGB / JPEG / PIL bytes into a [1, 3, H, W] uint8 CPU tensor."""
+    if raw[:4] == _LRGB_MAGIC and len(raw) >= 12:
+        h, w = struct.unpack("<II", raw[4:12])
+        expected = h * w * 3
+        if len(raw) == 12 + expected:
+            buf = raw if isinstance(raw, bytearray) else bytearray(raw)
+            return torch.frombuffer(buf, dtype=torch.uint8, count=expected, offset=12).view(h, w, 3).permute(2, 0, 1).unsqueeze(0)
+    if is_jpeg and _tv_decode_jpeg is not None:
+        t_raw = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+        if t_raw.shape[0] == 3:
+            return t_raw.unsqueeze(0)
+    pil = Image.open(io.BytesIO(raw)).convert("RGB")
+    return torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)
+
+
+def _raw_image_wh(raw: bytes) -> tuple[int, int]:
+    if raw[:4] == _LRGB_MAGIC and len(raw) >= 12:
+        h, w = struct.unpack("<II", raw[4:12])
+        return int(w), int(h)
+    pil_meta = Image.open(io.BytesIO(raw))
+    return pil_meta.size
+
+
 def _decode_image(data_url: str) -> tuple[bytes, bool]:
-    """Return (raw_bytes, is_jpeg). Caller passes raw bytes to _image_preprocess."""
+    """Return (raw_bytes, is_jpeg). Supports shm:// raw RGB frames and data:/base64 images."""
+    if data_url.startswith("shm://"):
+        return _read_shm_lrgb(data_url), False
     if data_url.startswith("data:"):
         mime, encoded = data_url.split(",", 1)
         is_jpeg = "jpeg" in mime or "jpg" in mime
@@ -603,14 +700,7 @@ def _predecode_user_image_cpu(user_msg: dict) -> dict | None:
         if cur_image is None:
             return None
         raw, is_jpeg = cur_image
-        if is_jpeg and _tv_decode_jpeg is not None:
-            t_raw = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
-            t = t_raw.unsqueeze(0) if t_raw.shape[0] == 3 else None
-        else:
-            t = None
-        if t is None:
-            pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            t = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)
+        t = _raw_image_to_chw_tensor(raw, is_jpeg)
         h, w = t.shape[-2:]
         rh, rw = _smart_resize(
             h, w, factor=_ps * _ms,
@@ -659,11 +749,7 @@ def _image_preprocess(raw: bytes, is_jpeg: bool) -> tuple[torch.Tensor, torch.Te
         _predecoded_tls.entry = None
         t, rh, rw = pre["t_cpu"], pre["rh"], pre["rw"]
     else:
-        if is_jpeg and _tv_decode_jpeg is not None:
-            t = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8)).unsqueeze(0)
-        else:
-            pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            t   = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)   # [1,C,H,W] u8
+        t = _raw_image_to_chw_tensor(raw, is_jpeg)
         h, w   = t.shape[-2:]
         rh, rw = _smart_resize(h, w, factor=_ps * _ms,
                                min_pixels=_ip.size["shortest_edge"],
@@ -1402,8 +1488,7 @@ def _prepare_chat(messages: list[dict], streaming: bool = False) -> tuple:
         _, cur_image = _parse_user_content(new_user_msg["content"])
         if cur_image is not None:
             raw_bytes, _ = cur_image
-            pil_meta = Image.open(io.BytesIO(raw_bytes))
-            image_wh = pil_meta.size
+            image_wh = _raw_image_wh(raw_bytes)
         else:
             image_wh = None
 
@@ -2297,6 +2382,13 @@ async def chat_completions(request: Request):
         response_body["decoder_policy"] = extras["decoder_policy"]
     if include_ctx and _reasoning:
         response_body["reasoning_context"] = extras["reasoning_context"]
+    n_prefill_tok = int(extras.get("n_prefill_tok", 0))
+    n_generated = int(extras.get("n_generated", 0))
+    emitted_tokens = int(extras.get("emitted_tokens", max(n_generated - 1, 0)))
+    prefill_ms = float(extras.get("prefill_ms", 0.0))
+    decode_ms = float(extras.get("decode_ms", 0.0))
+    prefill_tok_s = round(n_prefill_tok / (prefill_ms / 1000.0), 1) if prefill_ms > 0 else 0.0
+    decode_tok_s = round(emitted_tokens / (decode_ms / 1000.0), 1) if decode_ms > 0 else 0.0
     serialize_start = time.perf_counter()
     response = JSONResponse(response_body, background=bg_task)
     transport_timing.update(
@@ -2304,6 +2396,18 @@ async def chat_completions(request: Request):
         response_bytes=len(response.body),
         server_total_ms=round(total_ms, 3),
         handler_before_response_ms=round((time.perf_counter() - t_parse) * 1000, 3),
+        preprocess_ms=round(float(extras.get("preprocess_ms", 0.0)), 3),
+        prefill_ms=round(prefill_ms, 3),
+        decode_ms=round(decode_ms, 3),
+        close_ms=round(float(extras.get("close_ms", 0.0)), 3),
+        gpu_wall_ms=round(float(extras.get("gpu_wall_ms", 0.0)), 3),
+        prompt_tokens=n_prefill_tok,
+        completion_tokens=n_generated,
+        emitted_tokens=emitted_tokens,
+        decode_steps=int(extras.get("decode_steps", 0)),
+        accept_rate=extras.get("accept_rate"),
+        prefill_tok_s=prefill_tok_s,
+        decode_tok_s=decode_tok_s,
     )
     response.headers["X-Evaluation-Timing"] = json.dumps(transport_timing, separators=(",", ":"))
     response.headers["X-Evaluation-Request-Id"] = request_id
@@ -2429,6 +2533,7 @@ async def health():
             "sm90_fused_fp8_decode": bool(getattr(getattr(_executor, "arch", None), "fused_fp8_decode", False)),
             **_jit_health,
             "jpeg_decoder": "torchvision" if _tv_decode_jpeg is not None else "PIL",
+            "shm_transport": True,
             "mtp_local_prefill": mtp_local_prefill,
             "mtp_local_max_tokens": mtp_local_max_tokens,
             "phase_adaptive_draft": phase_adaptive_draft,

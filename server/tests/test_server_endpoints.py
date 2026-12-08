@@ -186,6 +186,16 @@ class EndpointTests(unittest.TestCase):
             }))
             body = json.loads(resp.body.decode())
             self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            timing = json.loads(resp.headers["X-Evaluation-Timing"])
+            self.assertEqual(timing["prefill_ms"], 1.0)
+            self.assertEqual(timing["decode_ms"], 1.0)
+            self.assertEqual(timing["preprocess_ms"], 0.1)
+            self.assertEqual(timing["prompt_tokens"], 10)
+            self.assertEqual(timing["completion_tokens"], 4)
+            self.assertEqual(timing["emitted_tokens"], 3)
+            self.assertEqual(timing["accept_rate"], 0.5)
+            self.assertEqual(timing["prefill_tok_s"], 10000.0)
+            self.assertEqual(timing["decode_tok_s"], 3000.0)
 
             sresp = await ns["chat_completions"](FakeRequest({
                 "messages": [{"role": "user", "content": "frame"}],
@@ -336,6 +346,43 @@ class ImageDecodeTests(unittest.TestCase):
         t_tv = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
         t_pil = torch.from_numpy(np.asarray(Image.open(io.BytesIO(raw)).convert("RGB")).copy()).permute(2, 0, 1)
         self.assertTrue(torch.equal(t_tv, t_pil))
+
+    def test_shm_raw_rgb_decode_and_history_snapshot(self):
+        from multiprocessing import shared_memory
+
+        ns = load_server()
+        w, h = 64, 48
+        shm = shared_memory.SharedMemory(create=True, size=w * h * 3 * 2)
+        try:
+            rgb1 = np.full((h, w, 3), [12, 34, 56], dtype=np.uint8)
+            rgb2 = np.full((h, w, 3), [200, 150, 100], dtype=np.uint8)
+            view0 = np.ndarray((h, w, 3), dtype=np.uint8, buffer=shm.buf, offset=0)
+            np.copyto(view0, rgb1)
+            url1 = f"shm://{shm.name}?w={w}&h={h}&c=3&offset=0&seq=1"
+
+            raw1, is_jpeg1 = ns["_decode_image"](url1)
+            self.assertFalse(is_jpeg1)
+            self.assertEqual(ns["_raw_image_wh"](raw1), (w, h))
+            t1 = ns["_raw_image_to_chw_tensor"](raw1, is_jpeg1)
+            expected1 = torch.from_numpy(rgb1).permute(2, 0, 1).unsqueeze(0)
+            self.assertTrue(torch.equal(t1, expected1))
+
+            # Overwrite slot 0 with rgb2; re-decoding url1 must still return cached rgb1 snapshot!
+            np.copyto(view0, rgb2)
+            raw1_again, _ = ns["_decode_image"](url1)
+            t1_again = ns["_raw_image_to_chw_tensor"](raw1_again, False)
+            self.assertTrue(torch.equal(t1_again, expected1))
+
+            # New seq=2 reads rgb2 from the same slot.
+            url2 = f"shm://{shm.name}?w={w}&h={h}&c=3&offset=0&seq=2"
+            raw2, _ = ns["_decode_image"](url2)
+            t2 = ns["_raw_image_to_chw_tensor"](raw2, False)
+            expected2 = torch.from_numpy(rgb2).permute(2, 0, 1).unsqueeze(0)
+            self.assertTrue(torch.equal(t2, expected2))
+        finally:
+            ns["_clear_shm_caches"]()
+            shm.close()
+            shm.unlink()
 
 
 if __name__ == "__main__":
