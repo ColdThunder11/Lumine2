@@ -20,6 +20,7 @@ set "PORT=8003"
 set "IDLE_RESET_SECS=3600"
 set "UNIFIED_DECODE_GRAPH=1"
 set "PREFILL_CHUNK=1024"
+set "VIT_FP8_OPT=1"
 rem -------------------------------------------------------------------
 
 rem ---- Extra low-VRAM overrides -------------------------------------
@@ -102,7 +103,7 @@ echo Starting Lumine 2 Server - NVFP4 extra low-VRAM preset
 echo   python      : %PYTHON%
 echo   model       : %MODEL_PATH%
 echo   launcher    : %LAUNCHER%
-echo   preset      : native NVFP4 + PINNED_VIT_OFFLOAD=1 + MIXED_LM_HEAD=1 + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK%; full context and history
+echo   preset      : native NVFP4 + PINNED_VIT_OFFLOAD=1 + MIXED_LM_HEAD=1 + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK% + VIT_FP8_OPT=%VIT_FP8_OPT%; full context and history
 echo   port        : %PORT%
 echo   idle reset  : %IDLE_RESET_SECS% s
 echo.

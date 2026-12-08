@@ -47,5 +47,5 @@
 ## 3. 根目录 Windows 启动配置
 
 - [model_path.txt](../../model_path.txt)：Windows 一键启动脚本 [start_server.bat](../../start_server.bat) 与 [start_server_lowvraw.bat](../../start_server_lowvraw.bat) 均会从该文件的首个非空、非注释行读取 `MODEL_PATH`（模型本地目录路径）。
-- [start_server.bat](../../start_server.bat) 与 [start_server_lowvraw.bat](../../start_server_lowvraw.bat)：默认启用 `UNIFIED_DECODE_GRAPH=1`、`PREFILL_CHUNK=1024`（720p 单帧一次完成预填充并合并解码 CUDA Graph，实测提速约 76 ms、仅多占 ~20 MiB 显存）。
+- [start_server.bat](../../start_server.bat) 与 [start_server_lowvraw.bat](../../start_server_lowvraw.bat)：默认启用 `UNIFIED_DECODE_GRAPH=1`、`PREFILL_CHUNK=1024`、`VIT_FP8_OPT=1`（720p 单帧一次完成预填充、合并解码 CUDA Graph，并开启 SM120 融合 FP8 ViT epilogue，其中 `VIT_FP8_OPT=1` 实测可再降 ViT 耗时约 3.4 ms）。
 - [start_server_lowvraw.bat](../../start_server_lowvraw.bat)：低显存启动脚本，在 `start_nvfp4.ps1` 基础上自动开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`，同时保留完整默认上下文长度（128K KV / 120 帧 / 15 轮思考历史）。

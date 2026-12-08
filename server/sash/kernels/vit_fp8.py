@@ -10,8 +10,9 @@ intermediate=4304 -> padded 4352`):
   * Inner bidirectional attention dispatched via `ArchProfile.vit_attn_mode`:
     - SM90 (`"sm90_split96_wgmma"`): Zero-waste Split96 (`64+32` Q/K, `64+16` V_T)
       TMA + FP8 WGMMA bidirectional attention (`4.17 ms` vs `6.04 ms` FA3 BF16).
-    - SM120 / generic (`"fa_varlen"`): `fused_vit_qkv_bias_rope` + `attention_backend.flash_attn_func`
-      so non-WGMMA GPUs never execute Hopper FP8 WGMMA kernels.
+    - SM120 / generic (`"fa_varlen"`): fused `_vit_qkv_scaled_bias_rope` +
+      `attention_backend.flash_attn_func` with zero-copy handoff to row-FP8 quant,
+      so non-WGMMA GPUs get full 1-pass epilogue fusion without FP32 QKV copies.
 """
 from __future__ import annotations
 
@@ -168,6 +169,78 @@ def _vit_row_fp8_quant(X, OUT_FP8, SCALE_OUT, N, D: tl.constexpr, BLOCK: tl.cons
     q = tl.clamp(x * (448.0 / amax), -448.0, 448.0).to(tl.float8e4nv)
     tl.store(OUT_FP8 + row.to(tl.int64) * D + cols, q, mask=mask)
     tl.store(SCALE_OUT + row, amax / 448.0)
+
+
+@triton.jit
+def _vit_qkv_scaled_bias_rope(
+    QKV_RAW, QKV_ROW_SC, QKV_W_SC, BIAS, COS, SIN,
+    Q_OUT, K_OUT, V_OUT,
+    N, stride_qkv, stride_cos,
+    H: tl.constexpr, HD: tl.constexpr, HALF: tl.constexpr,
+    BLOCK: tl.constexpr, ROW_BLK: tl.constexpr,
+):
+    """Fused QKV row/weight scale + bias + RoPE -> contiguous [N, H, HD] BF16."""
+    rb = tl.program_id(0)
+    h = tl.program_id(1)
+    rows = rb * ROW_BLK + tl.arange(0, ROW_BLK)
+    r_ok = rows < N
+    d1 = tl.arange(0, BLOCK)
+    m = d1 < HALF
+    d2 = HALF + d1
+    dim_off = h * HD
+    row_qkv = rows[:, None].to(tl.int64) * stride_qkv
+    row_out = rows[:, None].to(tl.int64) * (H * HD)
+    sc = (tl.load(QKV_ROW_SC + rows, mask=r_ok, other=0.0) * tl.load(QKV_W_SC))[:, None]
+
+    c = tl.load(
+        COS + rows[:, None].to(tl.int64) * stride_cos + d1[None, :],
+        mask=r_ok[:, None] & m[None, :], other=0.0,
+    ).to(tl.float32)
+    s = tl.load(
+        SIN + rows[:, None].to(tl.int64) * stride_cos + d1[None, :],
+        mask=r_ok[:, None] & m[None, :], other=0.0,
+    ).to(tl.float32)
+
+    q_b1 = tl.load(BIAS + dim_off + d1, mask=m, other=0.0).to(tl.float32)[None, :]
+    q_b2 = tl.load(BIAS + dim_off + d2, mask=m, other=0.0).to(tl.float32)[None, :]
+    q1 = tl.load(
+        QKV_RAW + row_qkv + dim_off + d1[None, :],
+        mask=r_ok[:, None] & m[None, :], other=0.0,
+    ).to(tl.float32) * sc + q_b1
+    q2 = tl.load(
+        QKV_RAW + row_qkv + dim_off + d2[None, :],
+        mask=r_ok[:, None] & m[None, :], other=0.0,
+    ).to(tl.float32) * sc + q_b2
+    tl.store(Q_OUT + row_out + dim_off + d1[None, :], (q1 * c - q2 * s).to(tl.bfloat16), mask=r_ok[:, None] & m[None, :])
+    tl.store(Q_OUT + row_out + dim_off + d2[None, :], (q2 * c + q1 * s).to(tl.bfloat16), mask=r_ok[:, None] & m[None, :])
+
+    k_off = H * HD + dim_off
+    k_b1 = tl.load(BIAS + k_off + d1, mask=m, other=0.0).to(tl.float32)[None, :]
+    k_b2 = tl.load(BIAS + k_off + d2, mask=m, other=0.0).to(tl.float32)[None, :]
+    k1 = tl.load(
+        QKV_RAW + row_qkv + k_off + d1[None, :],
+        mask=r_ok[:, None] & m[None, :], other=0.0,
+    ).to(tl.float32) * sc + k_b1
+    k2 = tl.load(
+        QKV_RAW + row_qkv + k_off + d2[None, :],
+        mask=r_ok[:, None] & m[None, :], other=0.0,
+    ).to(tl.float32) * sc + k_b2
+    tl.store(K_OUT + row_out + dim_off + d1[None, :], (k1 * c - k2 * s).to(tl.bfloat16), mask=r_ok[:, None] & m[None, :])
+    tl.store(K_OUT + row_out + dim_off + d2[None, :], (k2 * c + k1 * s).to(tl.bfloat16), mask=r_ok[:, None] & m[None, :])
+
+    v_off = 2 * H * HD + dim_off
+    v_b1 = tl.load(BIAS + v_off + d1, mask=m, other=0.0).to(tl.float32)[None, :]
+    v_b2 = tl.load(BIAS + v_off + d2, mask=m, other=0.0).to(tl.float32)[None, :]
+    v1 = tl.load(
+        QKV_RAW + row_qkv + v_off + d1[None, :],
+        mask=r_ok[:, None] & m[None, :], other=0.0,
+    ).to(tl.float32) * sc + v_b1
+    v2 = tl.load(
+        QKV_RAW + row_qkv + v_off + d2[None, :],
+        mask=r_ok[:, None] & m[None, :], other=0.0,
+    ).to(tl.float32) * sc + v_b2
+    tl.store(V_OUT + row_out + dim_off + d1[None, :], v1.to(tl.bfloat16), mask=r_ok[:, None] & m[None, :])
+    tl.store(V_OUT + row_out + dim_off + d2[None, :], v2.to(tl.bfloat16), mask=r_ok[:, None] & m[None, :])
 
 
 @triton.jit
@@ -354,7 +427,6 @@ def _get_vit_ws(
         n_pad = max(128, ((n + 127) // 128) * 128)
         unit = torch.ones(1, dtype=torch.float32, device=device)
         unit_row = torch.ones((n,), dtype=torch.float32, device=device)
-        attn_bf16 = torch.empty((n, d_attn), dtype=torch.bfloat16, device=device)
         h_fp8 = torch.empty((n, d), dtype=torch.float8_e4m3fn, device=device)
         attn_fp8 = h_fp8 if d_attn == d else torch.empty((n, d_attn), dtype=torch.float8_e4m3fn, device=device)
         h_sc = torch.empty((n,), dtype=torch.float32, device=device)
@@ -363,6 +435,8 @@ def _get_vit_ws(
         if use_split96:
             from triton.tools.tensor_descriptor import TensorDescriptor
             bm, bn = 64, 128
+            attn_bf16 = torch.empty((n, d_attn), dtype=torch.bfloat16, device=device)
+            q_bf16 = k_bf16 = v_bf16 = None
             q_f8 = torch.zeros((h, n_pad, _D_QK_PAD), dtype=torch.float8_e4m3fn, device=device)
             k_f8 = torch.zeros((h, n_pad, _D_QK_PAD), dtype=torch.float8_e4m3fn, device=device)
             vt_f8 = torch.zeros((h, _D_V_PAD, n_pad), dtype=torch.float8_e4m3fn, device=device)
@@ -374,9 +448,15 @@ def _get_vit_ws(
             vt0d = TensorDescriptor.from_tensor(vt_f8.view(h * _D_V_PAD, n_pad), block_shape=[64, bn])
             vt1d = TensorDescriptor.from_tensor(vt_f8.view(h * _D_V_PAD, n_pad), block_shape=[16, bn])
         else:
+            hd = d_attn // h
+            attn_bf16 = None
+            q_bf16 = torch.empty((n, h, hd), dtype=torch.bfloat16, device=device)
+            k_bf16 = torch.empty((n, h, hd), dtype=torch.bfloat16, device=device)
+            v_bf16 = torch.empty((n, h, hd), dtype=torch.bfloat16, device=device)
             q_f8 = k_f8 = vt_f8 = q_sc = q0d = q1d = k0d = k1d = vt0d = vt1d = None
         ws = (
             n_pad, unit, unit_row, q_f8, k_f8, vt_f8, q_sc, attn_bf16,
+            q_bf16, k_bf16, v_bf16,
             h_fp8, attn_fp8, h_sc, fc1_fp8, fc1_sc,
             q0d, q1d, k0d, k1d, vt0d, vt1d,
         )
@@ -415,6 +495,7 @@ def vit_blocks_forward_fp8(
 
     (
         n_pad, unit, unit_row, q_f8, k_f8, vt_f8, q_sc, attn_bf16,
+        q_bf16, k_bf16, v_bf16,
         h_fp8, attn_fp8, h_sc, fc1_fp8, fc1_sc,
         q0d, q1d, k0d, k1d, vt0d, vt1d,
     ) = _get_vit_ws(N, H, D, D_attn, d_pad_fc2, xi.device, use_split96)
@@ -424,11 +505,12 @@ def vit_blocks_forward_fp8(
     attn_scale = (HD ** -0.5) * _LOG2E / _K_GAIN
     inv_v_gain = 1.0 / _V_GAIN
     qkv_grid = (triton.cdiv(n_pad, 32), H)
+    qkv_bf16_grid = (triton.cdiv(N, 8), H)
     attn_grid = (triton.cdiv(N, 64), H)
+    half_block = triton.next_power_of_2(HD // 2)
 
     if not use_split96:
         from sash.kernels.attention_backend import flash_attn_func
-        from sash.kernels.kernels import fused_vit_qkv_bias_rope
 
     # Initial LayerNorm + RowFP8 for block 0 (no residual add).
     b0 = blocks[0]
@@ -460,13 +542,23 @@ def vit_blocks_forward_fp8(
                 H=H, HD=HD, D_V=_D_V_PAD, BLOCK_M=64, BLOCK_N=128, NUM_STAGES=3,
                 num_warps=4, num_stages=3,
             )
+            attn_in = attn_bf16
         else:
-            qkv_scaled = (qkv_raw.float() * (h_sc[:, None] * vb.qkv_s)).to(torch.bfloat16)
-            q, k, v = fused_vit_qkv_bias_rope(qkv_scaled, vb.qkv_b, cos, sin, H)
-            attn_out = flash_attn_func(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), causal=False)[0]
-            attn_bf16.copy_(attn_out.reshape(N, D_attn))
+            _vit_qkv_scaled_bias_rope[qkv_bf16_grid](
+                qkv_raw, h_sc, vb.qkv_s, vb.qkv_b, cos, sin,
+                q_bf16, k_bf16, v_bf16,
+                N, qkv_raw.stride(0), cos.stride(0),
+                H=H, HD=HD, HALF=HD // 2, BLOCK=half_block, ROW_BLK=8,
+                num_warps=4, num_stages=2,
+            )
+            attn_out = flash_attn_func(
+                q_bf16.unsqueeze(0), k_bf16.unsqueeze(0), v_bf16.unsqueeze(0), causal=False,
+            )[0]
+            attn_in = attn_out.reshape(N, D_attn)
+            if not attn_in.is_contiguous():
+                attn_in = attn_in.contiguous()
         _vit_row_fp8_quant[(N,)](
-            attn_bf16, attn_fp8, h_sc, N, D=D_attn, BLOCK=block_d_attn, num_warps=4,
+            attn_in, attn_fp8, h_sc, N, D=D_attn, BLOCK=block_d_attn, num_warps=4,
         )
         proj_raw = torch._scaled_mm(
             attn_fp8, vb.proj_fp8.t(), scale_a=unit, scale_b=unit,
