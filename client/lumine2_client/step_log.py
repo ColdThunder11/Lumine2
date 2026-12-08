@@ -13,7 +13,16 @@ def wall_time(timestamp):
 
 
 def format_record(record, step, action_observation_index):
-    row = {key: value for key, value in record.items() if not key.endswith("_monotonic")}
+    raw_frame = record.get("_raw_frame_for_log")
+    row = {
+        key: value
+        for key, value in record.items()
+        if not key.endswith("_monotonic") and key != "_raw_frame_for_log"
+    }
+    if raw_frame is not None and row.get("processed_frame") is None:
+        from lumine2_client.model.inference import encode_jpeg_b64
+
+        row["processed_frame"] = encode_jpeg_b64(raw_frame)
     row.update(step=step, executed_action_observation_index=action_observation_index,
                log_timezone=datetime.now().astimezone().isoformat()[-6:])
     for key, value in list(row.items()):

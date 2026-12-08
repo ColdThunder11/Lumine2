@@ -1,46 +1,107 @@
 {
   "default_instruction": "推进游戏主线剧情",
   "default_handoff_release_keys": ["W", "A", "S", "D"],
+  "action_continuity": {
+    "mode": "adaptive",
+    "max_extension_ms": 180,
+    "visual_feedback": true
+  },
   "games": {
     "genshin_impact_cn": {
       "instruction": "推进游戏主线剧情，逐步探索和解锁地图",
       "handoff_release_keys": ["W", "A", "S", "D"],
-      "process_name": "YuanShen.exe"
+      "process_name": "YuanShen.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     },
     "genshin_impact_en": {
       "instruction": "Progress through the main storyline, exploring and unlocking the map",
       "handoff_release_keys": ["W", "A", "S", "D"],
-      "process_name": "GenshinImpact.exe"
+      "process_name": "GenshinImpact.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     },
     "cyberpunk_2077_cn": {
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
-      "process_name": "Cyberpunk2077.exe"
+      "process_name": "Cyberpunk2077.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     },
     "cyberpunk_2077_en": {
       "instruction": "Progress through the main storyline",
       "handoff_release_keys": ["W", "A", "S", "D"],
-      "process_name": "Cyberpunk2077.exe"
+      "process_name": "Cyberpunk2077.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     },
     "spider_man_2_cn": {
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
-      "process_name": "Spider-Man2.exe"
+      "process_name": "Spider-Man2.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     },
     "spider_man_2_en": {
       "instruction": "Progress through the main storyline",
       "handoff_release_keys": ["W", "A", "S", "D"],
-      "process_name": "Spider-Man2.exe"
+      "process_name": "Spider-Man2.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     },
     "arknights_endfield_cn": {
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
-      "process_name": "Endfield.exe"
+      "process_name": "Endfield.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     },
     "neverness_to_everness_cn": {
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
-      "process_name": "HTGame.exe"
+      "process_name": "HTGame.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     }
   }
 }

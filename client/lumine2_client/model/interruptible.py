@@ -28,5 +28,13 @@ class InterruptibleModel:
     def last_request_timing(self):
         return getattr(self.client, "last_request_timing", None)
 
+    @property
+    def uses_shm_transport(self):
+        return bool(getattr(self.client, "uses_shm_transport", False))
+
+    def encode_frame_url(self, resized_bgr):
+        encoder = getattr(self.client, "encode_frame_url", None)
+        return encoder(resized_bgr) if callable(encoder) else None
+
     def complete(self, messages, **kwargs):
         return self.stop.call(self.client.complete, messages, **kwargs)

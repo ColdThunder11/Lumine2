@@ -43,13 +43,29 @@ _COMPLETION_PATH = "/chat/completions"
 MODES = {True: "reasoning", False: "instant"}
 
 
-def make_model_client(*, endpoint=None):
-    """Return a context manager that yields a ready ModelClient."""
+def resolve_model_api_url(endpoint=None):
+    """Return normalized model completion URL from explicit arg, env/.env, or default."""
     _load_dotenv()
     if endpoint is None:
         endpoint = _getenv("MODEL_API_URL", "MODEL_BASE_URL", default=DEFAULT_BASE_URL)
+    return normalize_endpoint(endpoint)
+
+
+def service_route_for_url(api_url, suffix):
+    """Map a normalized /v1/chat/completions URL to a sibling service route such as /health."""
+    normalized = normalize_endpoint(api_url)
+    parts = urlsplit(normalized)
+    if not parts.path.endswith(_COMPLETION_PATH):
+        raise ValueError("Model API URL must end with /chat/completions")
+    mount = parts.path.removesuffix(_COMPLETION_PATH).removesuffix("/v1")
+    return parts._replace(path=mount + suffix).geturl()
+
+
+def make_model_client(*, endpoint=None):
+    """Return a context manager that yields a ready ModelClient."""
+    resolved_endpoint = resolve_model_api_url(endpoint)
     return ModelClient(
-        api_url=endpoint,
+        api_url=resolved_endpoint,
         model=_getenv("MODEL_NAME", default=DEFAULT_MODEL),
         api_key=_getenv("MODEL_API_KEY"),
         max_tokens=int(_getenv("MODEL_MAX_TOKENS", default="512")),
@@ -77,6 +93,9 @@ class ModelClient:
         self._active_requests = 0
         self._closing = False
         self.server_reasoning = None
+        self.server_shm_transport = False
+        self._shm_transport = None
+        self._is_loopback_endpoint = _is_loopback(endpoint.hostname)
         self.last_reasoning_context = None
         self.last_request_timing = None
 
@@ -88,12 +107,17 @@ class ModelClient:
 
     def close(self):
         """Close now, or let the last in-flight request close its own session."""
+        shm = None
         with self._session_lock:
             if self._closing:
                 return
             self._closing = True
+            shm = self._shm_transport
+            self._shm_transport = None
             if self._active_requests == 0:
                 self._session.close()
+        if shm is not None:
+            shm.close()
 
     def _request(self, method, url, **kwargs):
         # StopController may abandon its wait while requests is still blocked.
@@ -125,12 +149,18 @@ class ModelClient:
     def reasoning_history(self):
         return self.server_reasoning is True
 
+    @property
+    def uses_shm_transport(self) -> bool:
+        return bool(self.server_shm_transport and self._shm_transport is not None)
+
+    def encode_frame_url(self, resized_bgr) -> str | None:
+        shm = self._shm_transport
+        if not self.server_shm_transport or shm is None:
+            return None
+        return shm.write_bgr_frame(resized_bgr)
+
     def _service_route(self, suffix):
-        parts = urlsplit(self.api_url)
-        if not parts.path.endswith(_COMPLETION_PATH):
-            raise ValueError("Model API URL must end with /chat/completions")
-        mount = parts.path.removesuffix(_COMPLETION_PATH).removesuffix("/v1")
-        return parts._replace(path=mount + suffix).geturl()
+        return service_route_for_url(self.api_url, suffix)
 
     def _authorization(self):
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
@@ -186,6 +216,22 @@ class ModelClient:
         with config_path.open("a", encoding="utf-8") as fout:
             fout.write(json.dumps(record, ensure_ascii=False) + "\n")
         self.server_reasoning = reasoning
+        shm_env = os.environ.get("LUMINE_SHM_TRANSPORT", "1").strip().lower()
+        shm_allowed = shm_env not in {"0", "false", "no", "off"}
+        if shm_allowed and self._is_loopback_endpoint and health.get("shm_transport") is True:
+            if self._shm_transport is None:
+                try:
+                    from lumine2_client.model.shm_transport import LocalShmFrameTransport
+
+                    self._shm_transport = LocalShmFrameTransport()
+                    self.server_shm_transport = True
+                    print("Image transport: local SharedMemory raw RGB (zero JPEG encode/decode)", flush=True)
+                except Exception as exc:
+                    self._shm_transport = None
+                    self.server_shm_transport = False
+                    print(f"Image transport: falling back to JPEG Q90 (SharedMemory unavailable: {exc})", flush=True)
+        else:
+            self.server_shm_transport = False
         return config
 
     def reset(self) -> None:

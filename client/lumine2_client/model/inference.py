@@ -49,8 +49,11 @@ def error_details(exc, phase):
     return dict(error_type=type(cause).__name__, retryable=retryable)
 
 
+DEFAULT_JPEG_QUALITY = 90
+
+
 def infer_action(model_client, frame, instruction, system_message,
-                 observation_index, process_frame, parse_output):
+                 observation_index, process_frame, parse_output, *, user_note=None):
     """Return an action and its log record; only the caller writes the log."""
     started = time.perf_counter()
     record = {"observation_index": observation_index, "instruction": instruction,
@@ -58,12 +61,28 @@ def infer_action(model_client, frame, instruction, system_message,
               "request_started_at_unix": None, "response_received_at_unix": None,
               "inference_started_monotonic": started,
               "inference_started_at_unix": time.time()}
+    if user_note:
+        record["user_note"] = user_note
     phase = "preprocess"
     try:
-        processed = process_frame(frame)
-        record["processed_frame"] = processed
-        content = ([{"type": "image_url", "image_url": f"data:image/jpeg;base64,{processed}"}]
-                   if processed else [])
+        image_url = None
+        if process_frame is _DEFAULT_PROCESS_FRAME and getattr(model_client, "uses_shm_transport", False):
+            resized = resize_frame(frame)
+            if resized is not None:
+                image_url = model_client.encode_frame_url(resized)
+                if image_url is not None:
+                    # Defer JPEG Q90 encoding to the StepLogger background thread (0 ms on hot path).
+                    record["_raw_frame_for_log"] = resized
+                    record["image_transport"] = "shm"
+        if image_url is None:
+            processed = process_frame(frame)
+            record["processed_frame"] = processed
+            if processed:
+                image_url = f"data:image/jpeg;base64,{processed}"
+                record["image_transport"] = "jpeg_q90"
+        content = ([{"type": "image_url", "image_url": image_url}] if image_url else [])
+        if user_note:
+            content.append({"type": "text", "text": user_note})
         phase = "request"
         record.update(request_started_at_unix=time.time(),
                       request_started_monotonic=time.perf_counter())
@@ -127,7 +146,7 @@ if os.environ.get("LUMINE_FRAME_SIZE"):
     _TARGET_FRAME_SIZE = parse_frame_size(os.environ["LUMINE_FRAME_SIZE"])
 
 
-def process_frame(frame):
+def resize_frame(frame):
     if frame is None:
         return None
     if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8:
@@ -140,13 +159,25 @@ def process_frame(frame):
     if scale < 1.0:
         tw = max(32, int(round(w * scale)))
         th = max(32, int(round(h * scale)))
-        resized = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_LINEAR)
-    else:
-        resized = frame
-    ok, encoded = cv2.imencode(".jpg", resized)
+        return cv2.resize(frame, (tw, th), interpolation=cv2.INTER_LINEAR)
+    return frame
+
+
+def encode_jpeg_b64(resized_bgr, *, quality: int = DEFAULT_JPEG_QUALITY):
+    if resized_bgr is None:
+        return None
+    ok, encoded = cv2.imencode(".jpg", resized_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     if not ok:
         raise RuntimeError("Failed to JPEG-encode captured frame")
     return base64.b64encode(encoded).decode("utf-8")
+
+
+def process_frame(frame):
+    resized = resize_frame(frame)
+    return encode_jpeg_b64(resized, quality=DEFAULT_JPEG_QUALITY)
+
+
+_DEFAULT_PROCESS_FRAME = process_frame
 
 
 def cancelled_record(model_client, observation_index, metadata, *, cancelled):

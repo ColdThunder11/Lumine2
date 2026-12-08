@@ -145,6 +145,11 @@ class ActionContinuity:
                 if game.stop_event.is_set():
                     reason = "operator_stop"
                     return False
+                pause_ev = getattr(game, "pause_event", None)
+                input_guard = getattr(game, "input_guard", None)
+                if (pause_ev is not None and pause_ev.is_set()) or (input_guard is not None and input_guard.is_paused()):
+                    reason = "operator_pause"
+                    return False
                 if not focus or game.continuity_focus() != focus:
                     reason = "focus_changed"
                     return False
