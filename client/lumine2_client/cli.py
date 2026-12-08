@@ -61,8 +61,8 @@ def parse_args(argv=None):
     parser.add_argument("--advisor-model", metavar="MODEL",
                         help="Enable cloud multimodal advisor with this Responses API model name "
                              "(overrides advisor.model and ADVISOR_MODEL)")
-    parser.add_argument("--advisor-stuck-seconds", type=float, default=None,
-                        help="Seconds of visual stagnation before auto-consulting the advisor")
+    parser.add_argument("--advisor-thought-repeat", type=int, default=None,
+                        help="Consecutive similar local thoughts before auto-consulting the advisor (min: 2)")
     parser.add_argument("--advisor-cooldown-seconds", type=float, default=None,
                         help="Minimum seconds between automatic advisor consultations")
     parser.add_argument("--advisor-pause-while-waiting", action="store_true",
@@ -86,8 +86,8 @@ def parse_args(argv=None):
         args.advisor_model = args.advisor_model.strip()
         if not args.advisor_model:
             parser.error("--advisor-model must not be empty")
-    if args.advisor_stuck_seconds is not None and not 0 < args.advisor_stuck_seconds < float("inf"):
-        parser.error("--advisor-stuck-seconds must be finite and > 0")
+    if args.advisor_thought_repeat is not None and args.advisor_thought_repeat < 2:
+        parser.error("--advisor-thought-repeat must be >= 2")
     if args.advisor_cooldown_seconds is not None and not 0 <= args.advisor_cooldown_seconds < float("inf"):
         parser.error("--advisor-cooldown-seconds must be finite and >= 0")
     if args.process_name is not None:
@@ -213,7 +213,7 @@ def run_evaluation(run_loop, argv=None):
     if args.advisor.enabled:
         print(
             f"Advisor (OpenAI Responses): model={args.advisor.model} url={args.advisor.api_url} "
-            f"(stuck={args.advisor.stuck_seconds:g}s, cooldown={args.advisor.cooldown_seconds:g}s, "
+            f"(repeat={args.advisor.thought_repeat_threshold}, cooldown={args.advisor.cooldown_seconds:g}s, "
             "hotkey=Ctrl+F11)",
             flush=True,
         )

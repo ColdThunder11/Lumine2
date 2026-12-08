@@ -6,7 +6,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
 
 from lumine2_client.step_log import StepLogger
-from lumine2_client.cli import run_evaluation
+from lumine2_client.cli import build_system_prompt, run_evaluation
 
 
 RETRY_BACKOFF_SECONDS = 0.25
@@ -116,13 +116,17 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
         timing.update(action_finished_at_unix=time.time(), action_finished_monotonic=time.perf_counter())
 
 
-def run_loop(game, model_client, args, fout, *, system_prompt):
+def run_loop(game, model_client, args, fout, *, system_prompt,
+             prompt_template=None, reasoning_history_rounds=None,
+             advisor=None, advisor_event=None):
     from lumine2_client.env.action_continuity import ActionContinuity, ContinuitySettings, LatencyEstimate
     from lumine2_client.env.mouse_guard import UserMouseGuard
     from lumine2_client.model.action_protocol import parse_output
     from lumine2_client.model.inference import infer_action, error_details, process_frame, cancelled_record
 
     instruction = args.instruction
+    current_system_prompt = system_prompt
+    advisor_enabled = bool(advisor is not None and advisor.enabled)
     user_mouse_pause_secs = max(0.0, float(getattr(args, "user_mouse_pause_ms", 0.0)) / 1000.0)
     settings = getattr(args, "action_continuity", ContinuitySettings())
     continuity = ActionContinuity(settings, args.action_profile) if settings.mode == "adaptive" else None
@@ -131,8 +135,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
 
     inference_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-inference")
     action_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-action")
+    advisor_executor = (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-advisor")
+        if advisor_enabled else None
+    )
     logger = StepLogger(fout)
     pending = executing = queued = None
+    advisor_future = None
+    advisor_trigger_reason = None
+    pending_advisor_log = None
     active_record = None
     active_timing = {}
     records = deque()
@@ -142,6 +153,18 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     recovery_record = None
     retry = RetryBackoff()
     started = time.perf_counter()
+
+    def apply_instruction(new_instruction):
+        nonlocal instruction, current_system_prompt
+        instruction = new_instruction
+        if prompt_template is not None:
+            current_system_prompt = build_system_prompt(
+                prompt_template, new_instruction, reasoning_history_rounds,
+            )
+        elif args.instruction and args.instruction in system_prompt:
+            current_system_prompt = system_prompt.replace(args.instruction, new_instruction, 1)
+        else:
+            current_system_prompt = system_prompt
 
     def flush_records():
         # Preserve observation order for history/video readers, including an
@@ -156,15 +179,23 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, requested_at
+        nonlocal requests, requested_at, pending_advisor_log
         game._check_stop()
         obs, metadata = game.observe()
+        if advisor_enabled:
+            if advisor.observe_frame(obs):
+                apply_instruction(advisor.current_instruction)
+                print("[Advisor] Staged guidance expired after progress; resuming main objective.", flush=True)
         if continuity is not None:
             requested_at = time.monotonic()
-        observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
+        obs_meta = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
+        if pending_advisor_log is not None:
+            obs_meta["advisor_event"] = pending_advisor_log
+            pending_advisor_log = None
+        observations[requests] = obs_meta
         future = inference_executor.submit(
             infer_action, model_client, obs,
-            instruction, {"role": "system", "content": system_prompt},
+            instruction, {"role": "system", "content": current_system_prompt},
             requests, process_frame, parse_output,
         )
         requests += 1
@@ -203,6 +234,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             response_elapsed_ms=(received_at - started) * 1000,
             action_status="inference_error" if "error" in record else "empty_action",
         )
+        if advisor_enabled and "error" not in record:
+            advisor.observe_step_result(thought, action)
         records.append(record)
         return thought, action, record
 
@@ -227,6 +260,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                 if manual_paused and not manual_now:
                     manual_paused = False
                     mouse_guard.clear()
+                    if advisor_enabled:
+                        advisor.reset_tracking()
                     print("[Resumed: Ctrl+F12] Resuming capture and control.", flush=True)
                 mouse_now = (not manual_now) and mouse_guard.is_paused()
                 if manual_now or mouse_now:
@@ -267,6 +302,81 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     collect_action()
                     executing = None
                     active_record = None
+
+                if advisor_future is not None and advisor_future.done():
+                    reason = advisor_trigger_reason or "unknown"
+                    try:
+                        advice = advisor_future.result()
+                    except Exception as exc:
+                        pending_advisor_log = {
+                            "trigger": reason,
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                        print(f"[Advisor ({reason})] Request failed: {exc}", flush=True)
+                    else:
+                        changed, new_inst = advisor.apply_advice(advice)
+                        if changed:
+                            apply_instruction(new_inst)
+                        pending_advisor_log = {
+                            "trigger": reason,
+                            "status": "applied",
+                            "latency_ms": advice.latency_ms,
+                            "stuck": advice.stuck,
+                            "diagnosis": advice.diagnosis,
+                            "subgoal": advice.subgoal,
+                            "resume_main_goal": advice.resume_main_goal,
+                            "instruction_changed": changed,
+                        }
+                        if advice.subgoal:
+                            print(
+                                f"[Advisor ({reason}, {advice.latency_ms:.0f}ms)] "
+                                f"{advice.diagnosis or 'Stuck detected'} -> 阶段指引: {advice.subgoal}",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"[Advisor ({reason}, {advice.latency_ms:.0f}ms)] "
+                                f"{advice.diagnosis or 'Progress OK'} -> 恢复主目标",
+                                flush=True,
+                            )
+                    finally:
+                        advisor_future = None
+                        advisor_trigger_reason = None
+
+                if advisor_executor is not None and advisor_future is None:
+                    manual_advisor = bool(advisor_event is not None and advisor_event.is_set())
+                    reason = advisor.should_trigger(manual_requested=manual_advisor)
+                    if reason is not None:
+                        if manual_advisor and advisor_event is not None:
+                            advisor_event.clear()
+                        advisor.mark_triggered()
+                        images_b64, context_text = advisor.prepare_request(reason)
+                        advisor_trigger_reason = reason
+                        advisor_future = advisor_executor.submit(
+                            advisor.request_advice, images_b64, context_text,
+                        )
+                        print(
+                            f"[Advisor] Triggered ({reason}); calling OpenAI Responses API "
+                            f"({advisor.settings.model}, {len(images_b64)} frame(s))...",
+                            flush=True,
+                        )
+
+                if advisor_future is not None and advisor.settings.pause_while_waiting:
+                    if executing is None:
+                        game._execute_no_op_action()
+                    if queued is not None:
+                        _, qrec = queued
+                        qrec["action_status"] = "discarded"
+                        queued = None
+                    if pending is not None and pending.done():
+                        _, _, prec = collect_response(pending)
+                        prec["action_status"] = "discarded"
+                        pending = None
+                    flush_records()
+                    wait([f for f in (advisor_future, executing) if f is not None],
+                         timeout=0.02, return_when=FIRST_COMPLETED)
+                    continue
 
                 if pending is not None and pending.done():
                     _, action, record = collect_response(pending)
@@ -327,7 +437,11 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                                 recovery_record["context_recovery_status"] = "completed"
                                 recovery_record = None
                                 invalid_actions = 0
-                                instruction = args.instruction
+                                if advisor_enabled:
+                                    advisor.reset_tracking()
+                                    apply_instruction(advisor.current_instruction)
+                                else:
+                                    apply_instruction(args.instruction)
                                 retry.reset()
                                 print("Model context reset; capturing a new frame and continuing.", flush=True)
                             finally:
@@ -348,7 +462,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     active_record["action_status"] = "executing"
 
                 flush_records()
-                futures = [future for future in (pending, executing) if future is not None]
+                futures = [future for future in (pending, executing, advisor_future) if future is not None]
                 if futures:
                     # Future completion wakes this immediately; the timeout only
                     # bounds stop checks while both workers are still busy.
@@ -365,6 +479,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
         # Both workers share this event. Never release keys on the coordinator
         # while the action worker can still press them.
         game.stop_event.set()
+        if advisor_future is not None:
+            advisor_future.cancel()
+        if advisor_executor is not None:
+            advisor_executor.shutdown(wait=False, cancel_futures=True)
         if pending is not None:
             pending.cancel()
         action_executor.shutdown(wait=True, cancel_futures=True)

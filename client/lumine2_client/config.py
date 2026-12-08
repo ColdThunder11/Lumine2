@@ -3,6 +3,7 @@
 import json
 
 from lumine2_client.model.action_protocol import canonical_key
+from lumine2_client.model.advisor import AdvisorSettings
 from lumine2_client.env.action_continuity import ContinuitySettings, action_profile
 from lumine2_client.env.mouse_mapping import parse_mouse_scale
 from lumine2_client.env.post_message import INPUT_METHODS
@@ -14,9 +15,13 @@ from lumine2_client.paths import CONFIG_PATH
 # for every game, and "games" overrides them per prompt name. process_name only
 # makes sense per game.
 REQUIRED_CONFIG_FIELDS = {"default_instruction", "default_handoff_release_keys"}
-CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity", "input_method", "capture_method", "mouse_scale"}
-GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys", "action_profile",
-                      "input_method", "capture_method", "mouse_scale"}
+CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {
+    "games", "action_continuity", "input_method", "capture_method", "mouse_scale", "advisor",
+}
+GAME_CONFIG_FIELDS = {
+    "instruction", "process_name", "handoff_release_keys", "action_profile",
+    "input_method", "capture_method", "mouse_scale", "advisor",
+}
 
 
 def read_config(config_path, known_games):
@@ -59,7 +64,9 @@ def _check_section(section, allowed, where):
             section["mouse_scale"] = parse_mouse_scale(section["mouse_scale"])
         except ValueError as exc:
             raise ValueError(f"{where}: invalid mouse_scale: {exc}") from exc
-    for field, parse in (("action_continuity", ContinuitySettings.read), ("action_profile", action_profile)):
+    for field, parse in (("action_continuity", ContinuitySettings.read),
+                         ("action_profile", action_profile),
+                         ("advisor", AdvisorSettings.read)):
         if field in section:
             try:
                 section[field] = parse(section[field])
@@ -109,3 +116,12 @@ def apply_config(args, known_games):
             args.mouse_scale = config["mouse_scale"]
         else:
             args.mouse_scale = None
+    base_advisor = game_config.get("advisor", config.get("advisor"))
+    args.advisor = AdvisorSettings.resolve(
+        base_advisor,
+        cli_api_url=getattr(args, "advisor_api_url", None),
+        cli_model=getattr(args, "advisor_model", None),
+        cli_thought_repeat=getattr(args, "advisor_thought_repeat", None),
+        cli_cooldown_seconds=getattr(args, "advisor_cooldown_seconds", None),
+        cli_pause_while_waiting=True if getattr(args, "advisor_pause_while_waiting", False) else None,
+    )
