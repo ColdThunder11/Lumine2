@@ -19,7 +19,7 @@
 本fork从[DeSinc的fork](https://github.com/DeSinc/Lumine2)和各个项目的启发，优化了截图和输入模块，并且提供了更小的量化版本模型的推理支持，目标是为16G显存的显卡提供单机运行模型和游戏的能力，默认启动脚本为5070Ti配置，将显存占用控制在10GB以内来留出一定显存给游戏运行。
 | 模型 | 下载地址 | 备注 |
 | :--- | :---: | ---: |
-| Lumine2-CN-FP8-NVFP4-GPTQ-EXP | [Google Drive](https://drive.google.com/drive/folders/1T9kuQAxEPGsFAv-6jUwTklVCA95N83sD?usp=drive_link) | 供50系显卡使用 |
+| Lumine2-CN-FP8-NVFP4-GPTQ-V4 | [Google Drive](https://drive.google.com/drive/folders/18mvKQFdHd_sqJvAwO5dRXpD3kQmbVVzG?usp=sharing) | 供50系显卡使用 |
 | Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=drive_link) | 供30-40系显卡使用 |
 
 <a id="overview"></a>

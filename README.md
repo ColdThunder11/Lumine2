@@ -20,7 +20,7 @@ Inspired by [DeSinc's fork](https://github.com/DeSinc/Lumine2) and related proje
 
 | Model | Download | Notes |
 | :--- | :---: | ---: |
-| Lumine2-CN-FP8-NVFP4-GPTQ-EXP | [Google Drive](https://drive.google.com/drive/folders/1T9kuQAxEPGsFAv-6jUwTklVCA95N83sD?usp=drive_link) | For RTX 50-series GPUs |
+| Lumine2-CN-FP8-NVFP4-GPTQ-V4 | [Google Drive](https://drive.google.com/drive/folders/18mvKQFdHd_sqJvAwO5dRXpD3kQmbVVzG?usp=sharing) | For RTX 50-series GPUs |
 | Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=drive_link) | For RTX 30/40-series GPUs |
 
 <a id="overview"></a>
