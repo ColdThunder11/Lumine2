@@ -124,6 +124,82 @@ class NVFP4EngineTests(unittest.TestCase):
         assert len(calls)==6 and torch.equal(out,torch.full_like(out,.5))
         print('CPU fused decode: FP8 attention preserved, BF16 NVFP4 MLP boundary, residual flow PASS')
 
+    def test_v3_hadamard_and_mixed_fp8_mlp_loader_and_execution(self):
+        import ast, gc, json, sys, tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import torch
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root))
+        from sash.kernels.nvfp4 import quantize_nvfp4
+        from sash.quant_checkpoint import NVFP4_FORMAT_V3
+        source = (root / 'sash/engine.py').read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        names = {'W', '_Checkpoint', 'load_weights', '_nvfp4_mlp'}
+        subset = ast.Module(body=[n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in names], type_ignores=[])
+        weights = {}
+        def bf(key, shape):
+            weights[key] = torch.arange(torch.tensor(shape).prod().item(), dtype=torch.float32).reshape(shape).to(torch.bfloat16) / 100
+        def fp(prefix, n=16, k=16, row=True):
+            weights[prefix+'.qweight'] = torch.linspace(-2, 2, n*k).reshape(n,k).to(torch.float8_e4m3fn).view(torch.uint8)
+            weights[prefix+'.scale'] = torch.linspace(.01,.03,n) if row else torch.tensor([0.125],dtype=torch.float32)
+        for key in ['model.language_model.norm.weight', 'mtp.pre_fc_norm_hidden.weight', 'mtp.pre_fc_norm_embedding.weight', 'mtp.layers.0.input_layernorm.weight', 'mtp.layers.0.post_attention_layernorm.weight', 'mtp.norm.weight']:
+            bf(key,(16,))
+        fp('model.language_model.embed_tokens',32,row=True)
+        fp('lm_head',32,row=True)
+        fp8_down = 'model.language_model.layers.0.mlp.down_proj'
+        for i in range(2):
+            lp=f'model.language_model.layers.{i}.'
+            bf(lp+'input_layernorm.weight',(16,)); bf(lp+'post_attention_layernorm.weight',(16,))
+            for proj in ['gate_proj','up_proj','down_proj']:
+                n,k=(16,32) if proj=='down_proj' else (32,16)
+                base=lp+'mlp.'+proj
+                if base == fp8_down:
+                    fp(base,n,k,row=True)
+                else:
+                    q=quantize_nvfp4(torch.linspace(-1,1,n*k).reshape(n,k))
+                    weights[base+'.qweight']=q.packed
+                    weights[base+'.weight_scale']=q.block_scale
+                    weights[base+'.weight_scale_2']=q.global_scale
+            if i==0:
+                for proj,n,k in [('q_proj',32,16),('k_proj',8,16),('v_proj',8,16),('o_proj',16,16)]: fp(lp+'self_attn.'+proj,n,k,row=True)
+                bf(lp+'self_attn.q_norm.weight',(8,)); bf(lp+'self_attn.k_norm.weight',(8,))
+            else:
+                dp=lp+'linear_attn.'
+                bf(dp+'conv1d.weight',(32,1,4)); bf(dp+'A_log',(2,)); bf(dp+'dt_bias',(2,)); bf(dp+'norm.weight',(8,))
+                for proj,n,k in [('in_proj_qkv',32,16),('in_proj_z',16,16),('in_proj_b',2,16),('in_proj_a',2,16),('out_proj',16,16)]: fp(dp+proj,n,k,row=True)
+        fp('mtp.fc',16,32,row=True)
+        for proj,n,k in [('q_proj',32,16),('k_proj',8,16),('v_proj',8,16),('o_proj',16,16)]: fp('mtp.layers.0.self_attn.'+proj,n,k,row=True)
+        bf('mtp.layers.0.self_attn.q_norm.weight',(8,)); bf('mtp.layers.0.self_attn.k_norm.weight',(8,))
+        for proj in ['gate_proj','up_proj','down_proj']: fp('mtp.layers.0.mlp.'+proj,32 if proj!='down_proj' else 16,16 if proj!='down_proj' else 32,row=True)
+        meta={'format':NVFP4_FORMAT_V3,'mlp_quant':{'data':'fp4_e2m1_packed_low_nibble_first','group_size':16,'block_scale':'fp8_e4m3fn_as_uint8_linear_N_by_K_over_16_not_cutlass_swizzled','global_scale':'float32','hadamard_block':16,'fp8_projections':[fp8_down],'layers':2,'projections':['gate_proj','up_proj','down_proj']},'sensitive_linear_quant':{'data':'fp8_e4m3fn_as_uint8','scale':'float32_per_row'},'embedding_quant':{'data':'fp8_e4m3fn_as_uint8','scale':'float32_per_row'}}
+        cfg={'text_config':{'hidden_size':16,'intermediate_size':32,'num_hidden_layers':2,'vocab_size':32,
+                            'num_attention_heads':2,'num_key_value_heads':1,'head_dim':8,
+                            'layer_types':['full_attention','linear_attention'],
+                            'linear_key_head_dim':8,'linear_value_head_dim':8,
+                            'linear_num_key_heads':1,'linear_num_value_heads':2,'linear_conv_kernel_dim':4}}
+        def fp8_gemm_cpu(x, w_fp8, sc):
+            return (x.float() @ (w_fp8.float() * sc.t()).t()).bfloat16()
+        ns={'torch':torch,'Path':Path,'gc':gc,'safe_open':safe_open,'F':torch.nn.functional,'TP_SIZE':1,'TP_RANK':0,'DEVICE':'cpu','DTYPE':torch.bfloat16,'USE_AMPERE_QUANT':False,'N_LAYERS':2,'ATTN_LAYERS':{0},'DN_KEY_HEADS':1,'DN_VAL_HEADS':2,'DN_DIM':8,'VOCAB':32,'config':SimpleNamespace(get_bool=lambda k:k=='NVFP4_DECODE_W4A16',get_str=lambda k:'reference'),'_ARCH_PROFILE':SimpleNamespace(supports_nvfp4=False),'PinnedFP8Embedding':object,'_load_draft_head':lambda *a,**kw:None,'shard_gdn_qkv':lambda x,*a:x,'fp8_quant_w_tensor':None,'fp8_quant_w':None,'fused_silu_mul_bf16':lambda g,u:(torch.nn.functional.silu(g.float())*u.float()).bfloat16(),'fp8w_bf16a_gemm':fp8_gemm_cpu,'fp8_quant_act':lambda x:(x,None),'_fp8_linear_or_raw':lambda x,sa,w,s:fp8_gemm_cpu(x,w,s)}
+        exec(compile(subset,'engine_subset_v3','exec'),ns)
+        with tempfile.TemporaryDirectory(prefix='lumine2-engine-v3-') as directory:
+            root_d=Path(directory)
+            (root_d/'config.json').write_text(json.dumps(cfg),encoding='utf-8')
+            (root_d/'lumine2_nvfp4_quant_config.json').write_text(json.dumps(meta),encoding='utf-8')
+            save_file(weights,str(root_d/'model.safetensors'))
+            w=ns['load_weights'](root_d)
+            assert w.nvfp4_hadamard == 16
+            assert w.layers[0].gate_nvfp4.hadamard_block == 16
+            assert w.layers[0].down_nvfp4 is None and w.layers[0].down_fp8.shape == (16, 32)
+            assert w.layers[1].down_nvfp4.hadamard_block == 16
+            x=torch.randn(1,4,16,dtype=torch.bfloat16)
+            y0=ns['_nvfp4_mlp'](x,w.layers[0],'decode_w4a16')
+            y1=ns['_nvfp4_mlp'](x,w.layers[1],'decode_w4a16')
+            assert y0.shape == (1,4,16) and y1.shape == (1,4,16)
+            assert torch.isfinite(y0).all() and torch.isfinite(y1).all()
+
 
 if __name__ == "__main__":
     unittest.main()

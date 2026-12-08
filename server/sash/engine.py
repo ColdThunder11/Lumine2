@@ -609,15 +609,23 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     pre_quant = checkpoint_kind == "ampere"
     use_ampere = not use_nvfp4 and (USE_AMPERE_QUANT or pre_quant)
     nvfp4_mode = None
+    nvfp4_decode_mode = None
+    nvfp4_hadamard = 0
     if use_nvfp4:
         if tp_size != 1:
             raise NotImplementedError("Mixed FP8/NVFP4 checkpoints currently require TP_SIZE=1")
-        validate_nvfp4_checkpoint(p_dir)
+        nvfp4_meta = validate_nvfp4_checkpoint(p_dir)
+        nvfp4_hadamard = int(nvfp4_meta["mlp_quant"].get("hadamard_block") or 0)
         nvfp4_mode = config.get_str("NVFP4_MODE").strip().lower()
         if nvfp4_mode not in ("native", "reference"):
             raise ValueError("NVFP4_MODE must be 'native' or 'reference'")
         if nvfp4_mode == "native" and not _ARCH_PROFILE.supports_nvfp4:
             raise RuntimeError("Native NVFP4 requires an SM120 CUDA GPU; use NVFP4_MODE=reference for debugging")
+        nvfp4_decode_mode = (
+            "decode_w4a16"
+            if (nvfp4_mode == "native" and config.get_bool("NVFP4_DECODE_W4A16"))
+            else nvfp4_mode
+        )
         from sash.kernels.nvfp4 import prepare_nvfp4_weight
     if use_ampere and tp_size != 1:
         raise NotImplementedError("Ampere INT8/W4A16 mode currently supports single-GPU TP_SIZE=1")
@@ -660,6 +668,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             sd.pop(prefix + ".weight_scale_2").to(DEVICE).contiguous(),
             native=(nvfp4_mode == "native"),
             release_block_scale=(nvfp4_mode == "native"),
+            hadamard_block=nvfp4_hadamard,
         )
     def slice0(x):
         if tp_size == 1:
@@ -706,8 +715,16 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.use_ampere_quant = use_ampere
     w.use_nvfp4 = use_nvfp4
     w.nvfp4_mode = nvfp4_mode
+    w.nvfp4_decode_mode = nvfp4_decode_mode
+    w.nvfp4_hadamard = nvfp4_hadamard
 
     if use_nvfp4:
+        fp8_mlp_cnt = len(nvfp4_meta["mlp_quant"].get("fp8_projections") or ())
+        print(
+            f"[nvfp4] format={nvfp4_meta.get('format')}, prefill={nvfp4_mode}, "
+            f"decode={nvfp4_decode_mode}, hadamard={nvfp4_hadamard}, fp8_mlp={fp8_mlp_cnt}",
+            flush=True,
+        )
         emb_prefix = "model.language_model.embed_tokens"
         emb_q_cpu = sd[emb_prefix + ".qweight"]
         emb_s_cpu = sd[emb_prefix + ".scale"]
@@ -888,9 +905,21 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 lw.out_q8, lw.out_s8 = load_int8_linear(dp + "out_proj")
         else:
             if use_nvfp4:
-                lw.gate_nvfp4 = load_nvfp4(lp + "mlp.gate_proj")
-                lw.up_nvfp4 = load_nvfp4(lp + "mlp.up_proj")
-                lw.down_nvfp4 = load_nvfp4(lp + "mlp.down_proj")
+                if (lp + "mlp.gate_proj.weight_scale") in sd:
+                    lw.gate_nvfp4 = load_nvfp4(lp + "mlp.gate_proj")
+                    lw.up_nvfp4 = load_nvfp4(lp + "mlp.up_proj")
+                else:
+                    gate_fp8, gate_s = load_fp8(lp + "mlp.gate_proj.weight")
+                    up_fp8, up_s = load_fp8(lp + "mlp.up_proj.weight")
+                    lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
+                    lw.gateup_s = torch.cat([gate_s, up_s], dim=1)
+                    lw.gate_nvfp4 = None
+                    lw.up_nvfp4 = None
+                if (lp + "mlp.down_proj.weight_scale") in sd:
+                    lw.down_nvfp4 = load_nvfp4(lp + "mlp.down_proj")
+                else:
+                    lw.down_fp8, lw.down_s = load_fp8(lp + "mlp.down_proj.weight")
+                    lw.down_nvfp4 = None
             else:
                 gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
                 up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
@@ -1167,10 +1196,23 @@ def dn_prefill(h_in, sa, lw, ex, i, return_scaled: bool = False):
     return _fp8_linear_or_raw(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s, raw_ok=return_scaled)
 
 def _nvfp4_mlp(x, lw, mode):
-    """Only activations become BF16; packed checkpoint weights stay compressed."""
+    """Mixed NVFP4 / Per-Row FP8 MLP layer execution; packed weights stay compressed."""
     from sash.kernels.nvfp4 import nvfp4_gate_up, nvfp4_linear
-    gate, up = nvfp4_gate_up(x, lw.gate_nvfp4, lw.up_nvfp4, mode=mode).chunk(2, dim=-1)
-    return nvfp4_linear(fused_silu_mul_bf16(gate, up), lw.down_nvfp4, mode=mode)
+    m = x.numel() // x.shape[-1]
+    if getattr(lw, "gate_nvfp4", None) is not None:
+        gate, up = nvfp4_gate_up(x, lw.gate_nvfp4, lw.up_nvfp4, mode=mode).chunk(2, dim=-1)
+    elif m <= 8:
+        gate, up = fp8w_bf16a_gemm(x, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
+    else:
+        x_fp8, sa = fp8_quant_act(x)
+        gate, up = _fp8_linear_or_raw(x_fp8, sa, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
+    act = fused_silu_mul_bf16(gate, up)
+    if getattr(lw, "down_nvfp4", None) is not None:
+        return nvfp4_linear(act, lw.down_nvfp4, mode=mode)
+    if m <= 8:
+        return fp8w_bf16a_gemm(act, lw.down_fp8, lw.down_s)
+    a_fp8, sa = fp8_quant_act(act)
+    return _fp8_linear_or_raw(a_fp8, sa, lw.down_fp8, lw.down_s)
 
 
 def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down: bool):
@@ -1467,7 +1509,7 @@ def layer_decode(x, prev_down, lw, ex, i, cos, sin):
         h = dn_decode_spec_t4(h, lw, ex, i)
     h2 = fused_add_gemma_rms_norm(x, h, lw.norm2)
     if getattr(ex.w, "use_nvfp4", False):
-        down = _nvfp4_mlp(h2, lw, ex.w.nvfp4_mode)
+        down = _nvfp4_mlp(h2, lw, getattr(ex.w, "nvfp4_decode_mode", ex.w.nvfp4_mode))
     elif getattr(ex.w, "use_ampere_quant", False):
         gate, up = int4w_bf16a_gemm(h2, lw.gateup_q4, lw.gateup_s4).chunk(2, dim=-1)
         act = fused_silu_mul_bf16(gate, up)
@@ -1538,7 +1580,7 @@ def decode_trunk_forward(x, w, ex, cos, sin):
             h2_result = norm2_epilogue(o_part, lw.out_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
 
         if use_nvfp4:
-            down = _nvfp4_mlp(h2_result, lw, w.nvfp4_mode)
+            down = _nvfp4_mlp(h2_result, lw, getattr(w, "nvfp4_decode_mode", w.nvfp4_mode))
             if i + 1 == N_LAYERS:
                 return fused_add_gemma_rms_norm(x, down, w.norm)
             h_fp8, h_sc = fused_add_rms_norm_fp8(x, down, w.layers[i + 1].norm1)

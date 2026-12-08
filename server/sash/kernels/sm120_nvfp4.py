@@ -80,10 +80,137 @@ def prepare(weight: NVFP4Weight) -> None:
 
 if triton is not None:
     @triton.jit
+    def _fwht16_groups(x):
+        """Normalized 16-point Sylvester Walsh-Hadamard transform on [G, 16] FP32."""
+        G: tl.constexpr = x.shape[0]
+        for _ in tl.static_range(4):
+            a, b = tl.split(tl.reshape(x, (G, 8, 2)))
+            y = tl.join(a + b, a - b)
+            x = tl.reshape(tl.permute(y, (0, 2, 1)), (G, 16))
+        return x * 0.25
+
+
+    @triton.jit
+    def _fwht16_bf16_kernel(X, Y, N_GROUPS, BLOCK_G: tl.constexpr):
+        g = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
+        mask = g < N_GROUPS
+        offs = g[:, None] * 16 + tl.arange(0, 16)[None, :]
+        x = tl.load(X + offs, mask=mask[:, None], other=0.0).to(tl.float32)
+        y = _fwht16_groups(x)
+        tl.store(Y + offs, y.to(tl.bfloat16), mask=mask[:, None])
+
+
+    @triton.jit
+    def _decode_w4a16_dot_swizzled_kernel(
+        X, W_PACKED, W_SWZ_SCALE, W_GLOBAL, OUT,
+        M, N, K, SG,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, SPLIT_K: tl.constexpr,
+    ):
+        """Split-K W4A16 decode GEMV reading cuBLAS-swizzled E4M3 scales directly (0 extra VRAM)."""
+        pid_n = tl.program_id(0)
+        pid_k = tl.program_id(1)
+
+        rows_m = tl.arange(0, BLOCK_M)
+        m_mask = rows_m < M
+        rows_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = rows_n < N
+        rows_n64 = rows_n.to(tl.int64)
+        k_half = K // 2
+        sg_div4 = SG // 4
+
+        n_k_tiles = tl.cdiv(K, BLOCK_K)
+        tiles_per_split = tl.cdiv(n_k_tiles, SPLIT_K)
+        tile_start = pid_k * tiles_per_split
+        tile_end = tl.minimum(tile_start + tiles_per_split, n_k_tiles)
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        kk_byte = tl.arange(0, BLOCK_K // 2)
+        kk_grp = tl.arange(0, BLOCK_K // 16)
+        kk = tl.arange(0, BLOCK_K)
+
+        r_base = ((rows_n // 128) * sg_div4) * 512 + (rows_n % 32) * 16 + ((rows_n % 128) // 32) * 4
+
+        for t in range(tile_start, tile_end):
+            k0 = t * BLOCK_K
+            b_col = (k0 // 2) + kk_byte
+            b_mask = b_col < k_half
+            p = tl.load(
+                W_PACKED + rows_n64[:, None] * k_half + b_col[None, :],
+                mask=n_mask[:, None] & b_mask[None, :],
+                other=0,
+                eviction_policy="evict_first",
+            )
+            lo = p & 0x0F
+            hi = (p >> 4) & 0x0F
+            codes = tl.reshape(tl.join(lo, hi), (BLOCK_N, BLOCK_K))
+            mag = codes & 7
+            val = tl.where(
+                mag < 4,
+                mag.to(tl.float32) * 0.5,
+                tl.where(mag < 6, mag.to(tl.float32) - 2.0, (mag.to(tl.float32) - 4.0) * 2.0),
+            )
+            val = tl.where((codes & 8) != 0, -val, val)
+
+            g_col = (k0 // 16) + kk_grp
+            g_mask = g_col < (K // 16)
+            s_off = r_base[:, None] + (g_col[None, :] // 4) * 512 + (g_col[None, :] % 4)
+            sb = tl.load(
+                W_SWZ_SCALE + s_off,
+                mask=n_mask[:, None] & g_mask[None, :],
+                other=0,
+                eviction_policy="evict_first",
+            )
+            sc = sb.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            w = tl.reshape(
+                tl.reshape(val, (BLOCK_N, BLOCK_K // 16, 16)) * sc[:, :, None],
+                (BLOCK_N, BLOCK_K),
+            ).to(tl.bfloat16)
+
+            k_offs = k0 + kk
+            x = tl.load(
+                X + rows_m[:, None] * K + k_offs[None, :],
+                mask=m_mask[:, None] & (k_offs[None, :] < K),
+                other=0.0,
+            )
+            acc = tl.dot(x, tl.trans(w), acc=acc, out_dtype=tl.float32)
+
+        gscale = tl.load(W_GLOBAL)
+        acc = acc * gscale
+        if SPLIT_K == 1:
+            tl.store(
+                OUT + rows_m[:, None] * N + rows_n64[None, :],
+                acc.to(tl.bfloat16),
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+        else:
+            tl.store(
+                OUT + pid_k * (M * N) + rows_m[:, None] * N + rows_n64[None, :],
+                acc,
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+
+
+    @triton.jit
+    def _e2m1_encode_and_deq(q):
+        a = tl.abs(q)
+        code = ((a > .25).to(tl.int32) + (a >= .75).to(tl.int32)
+                + (a > 1.25).to(tl.int32) + (a >= 1.75).to(tl.int32)
+                + (a > 2.5).to(tl.int32) + (a >= 3.5).to(tl.int32)
+                + (a > 5.0).to(tl.int32))
+        mag = tl.where(
+            code < 4,
+            code.to(tl.float32) * 0.5,
+            tl.where(code < 6, code.to(tl.float32) - 2.0, (code.to(tl.float32) - 4.0) * 2.0),
+        )
+        deq = tl.where(q < 0, -mag, mag)
+        return code, deq
+
+
+    @triton.jit
     def _quantize_kernel(
         X, GLOBAL, PACKED, SCALE,
         M: tl.constexpr, K: tl.constexpr, KP: tl.constexpr, SG: tl.constexpr,
-        BLOCK_G: tl.constexpr,
+        BLOCK_G: tl.constexpr, FOUR_OVER_SIX: tl.constexpr,
     ):
         # A program handles consecutive groups. Scale padding was zero-filled;
         # only valid rows/groups are written here, including padded K groups.
@@ -96,14 +223,25 @@ if triton is not None:
         global_scale = tl.load(GLOBAL)
         # div.rn avoids reciprocal overflow for the smallest FP32 global.
         normalized = tl.div_rn(x, global_scale)
-        scale = tl.minimum(tl.maximum(tl.max(tl.abs(normalized), 1) / 6.0, 0.001953125), 448.0)
-        scale_fp8 = scale.to(tl.float8e4nv)
-        q = tl.div_rn(normalized, scale_fp8.to(tl.float32)[:, None])
-        a = tl.abs(q)
-        code = ((a > .25).to(tl.int32) + (a >= .75).to(tl.int32)
-                + (a > 1.25).to(tl.int32) + (a >= 1.75).to(tl.int32)
-                + (a > 2.5).to(tl.int32) + (a >= 3.5).to(tl.int32)
-                + (a > 5.0).to(tl.int32))
+        grp_amax = tl.max(tl.abs(normalized), 1)
+        scale6 = tl.minimum(tl.maximum(grp_amax / 6.0, 0.001953125), 448.0).to(tl.float8e4nv)
+        sf6 = scale6.to(tl.float32)
+        q6 = tl.div_rn(normalized, sf6[:, None])
+        code6, deq6 = _e2m1_encode_and_deq(q6)
+        if FOUR_OVER_SIX:
+            # Four-Over-Six adaptive block scaling: test amax/4.0 in registers (zero extra HBM).
+            scale4 = tl.minimum(tl.maximum(grp_amax / 4.0, 0.001953125), 448.0).to(tl.float8e4nv)
+            sf4 = scale4.to(tl.float32)
+            q4 = tl.div_rn(normalized, sf4[:, None])
+            code4, deq4 = _e2m1_encode_and_deq(q4)
+            err6 = tl.sum((normalized - deq6 * sf6[:, None]) * (normalized - deq6 * sf6[:, None]), 1)
+            err4 = tl.sum((normalized - deq4 * sf4[:, None]) * (normalized - deq4 * sf4[:, None]), 1)
+            use4 = err4 < err6
+            scale_fp8 = tl.where(use4, scale4, scale6)
+            code = tl.where(use4[:, None], code4, code6)
+        else:
+            scale_fp8 = scale6
+            code = code6
         sign = (x.to(tl.int32, bitcast=True) >> 28) & 8
         code = (code | sign).to(tl.uint8)
         lo, hi = tl.split(tl.reshape(code, (BLOCK_G, 8, 2)))
@@ -148,6 +286,54 @@ if triton is not None:
                  mask=(rows[:, None] < M) & (cols[None, :] < N))
 
 
+def fwht16_bf16(x: torch.Tensor) -> torch.Tensor:
+    """Apply block-16 normalized Sylvester Walsh-Hadamard transform to BF16 tensor on CUDA."""
+    if triton is None:
+        raise RuntimeError("CUDA FWHT-16 requires Triton")
+    x_c = x.contiguous()
+    if x_c.numel() == 0:
+        return x_c.clone()
+    out = torch.empty_like(x_c)
+    n_groups = x_c.numel() // 16
+    _fwht16_bf16_kernel[(triton.cdiv(n_groups, 64),)](x_c, out, n_groups, BLOCK_G=64, num_warps=4)
+    return out
+
+
+def decode_w4a16_linear(x: torch.Tensor, weight: NVFP4Weight) -> torch.Tensor:
+    """Fast Split-K W4A16 decode GEMV (1 <= M <= 16) reading swizzled SM120 scales directly."""
+    if triton is None:
+        raise RuntimeError("CUDA NVFP4 decode W4A16 requires Triton")
+    x = x.contiguous()
+    m, k = x.shape
+    n = weight.shape[0]
+    if m == 0:
+        return torch.empty((0, n), dtype=torch.bfloat16, device=x.device)
+    if weight.backend_scale is None:
+        prepare(weight)
+    sg = ((k // 16) + 3) // 4 * 4
+    swz_u8 = weight.backend_scale.view(torch.uint8)
+    # Tuned on RTX 5070 Ti (SM120) for Qwen3.5-9B MLP shapes (2.6x-3.2x faster than W4A4 at M=1..8).
+    if k >= 8192:
+        bn, bk, target_sk = (32, 256, 8) if m == 1 else (64, 128, 8)
+    else:
+        bn, bk, target_sk = (32, 256, 2) if m == 1 else (64, 128, 4)
+    split_k = min(target_sk, max(1, triton.cdiv(k, bk)))
+    grid = (triton.cdiv(n, bn), split_k)
+    if split_k == 1:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+        _decode_w4a16_dot_swizzled_kernel[grid](
+            x, weight.packed, swz_u8, weight.global_scale, out,
+            m, n, k, sg, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=1, num_warps=4,
+        )
+        return out
+    part = torch.empty((split_k, m, n), dtype=torch.float32, device=x.device)
+    _decode_w4a16_dot_swizzled_kernel[grid](
+        x, weight.packed, swz_u8, weight.global_scale, part,
+        m, n, k, sg, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=split_k, num_warps=4,
+    )
+    return part.sum(dim=0).to(torch.bfloat16)
+
+
 def reference_linear(x: torch.Tensor, weight: NVFP4Weight) -> torch.Tensor:
     """CUDA W4A16: decode BF16 tiles in registers, BF16 dot, FP32 accumulator."""
     if triton is None:
@@ -176,7 +362,7 @@ class QuantizedActivation:
     k: int
 
 
-def quantize_activation(x: torch.Tensor) -> QuantizedActivation:
+def quantize_activation(x: torch.Tensor, *, four_over_six: bool = True) -> QuantizedActivation:
     """Finite, contiguous BF16 [M,K] -> native operands, no host synchronization."""
     require_native(x.device)
     x = x.contiguous()
@@ -189,7 +375,7 @@ def quantize_activation(x: torch.Tensor) -> QuantizedActivation:
     packed = torch.empty((m, kp // 2), dtype=torch.uint8, device=x.device)
     scale = torch.zeros(((m + 127) // 128 * 128 * sg,), dtype=torch.uint8, device=x.device)
     _quantize_kernel[(triton.cdiv(m * (kp // 16), 32),)](
-        x, global_scale, packed, scale, m, k, kp, sg, 32, num_warps=4,
+        x, global_scale, packed, scale, m, k, kp, sg, 32, four_over_six, num_warps=4,
         enable_fp_fusion=False,
     )
     return QuantizedActivation(packed, scale.view(torch.float8_e4m3fn), global_scale, k)

@@ -10,8 +10,8 @@ from safetensors.torch import save_file
 
 from sash.nvfp4_memory import estimate_nvfp4_memory
 from sash.quant_checkpoint import (
-    NVFP4_CONFIG, NVFP4_FORMAT, inspect_quant_checkpoint,
-    validate_nvfp4_checkpoint, validate_nvfp4_metadata,
+    NVFP4_CONFIG, NVFP4_FORMAT, NVFP4_FORMAT_V2, NVFP4_FORMAT_V3,
+    inspect_quant_checkpoint, validate_nvfp4_checkpoint, validate_nvfp4_metadata,
 )
 
 
@@ -229,6 +229,52 @@ class NVFP4CheckpointTests(unittest.TestCase):
                 del config["tie_word_embeddings"]
         self.write()
         with self.assertRaisesRegex(ValueError, "Missing checkpoint tensor: lm_head.qweight"):
+            validate_nvfp4_checkpoint(self.root)
+
+    def test_v2_per_row_sensitive_linears_checkpoint(self):
+        self.meta["format"] = NVFP4_FORMAT_V2
+        self.meta["sensitive_linear_quant"] = {"data": "fp8_e4m3fn_as_uint8", "scale": "float32_per_row"}
+        for key, tensor in list(self.tensors.items()):
+            if key.endswith(".qweight") and not key.startswith("model.visual."):
+                base = key[:-len(".qweight")]
+                if (base + ".scale") in self.tensors:
+                    self.tensors[base + ".scale"] = torch.ones(tensor.shape[0], dtype=torch.float32)
+        self.write()
+        self.assertEqual(validate_nvfp4_checkpoint(self.root), self.meta)
+        # ViT linear scales must still be per-tensor (1,)
+        self.tensors["model.visual.blocks.0.attn.qkv.scale"] = torch.ones(48, dtype=torch.float32)
+        self.write()
+        with self.assertRaisesRegex(ValueError, "Invalid model.visual.blocks.0.attn.qkv.scale"):
+            validate_nvfp4_checkpoint(self.root)
+
+    def test_v3_hadamard_and_mixed_fp8_mlp_checkpoint(self):
+        self.meta["format"] = NVFP4_FORMAT_V3
+        self.meta["sensitive_linear_quant"] = {"data": "fp8_e4m3fn_as_uint8", "scale": "float32_per_row"}
+        self.meta["mlp_quant"]["hadamard_block"] = 16
+        fp8_down = "model.language_model.layers.0.mlp.down_proj"
+        self.meta["mlp_quant"]["fp8_projections"] = [fp8_down]
+        for key, tensor in list(self.tensors.items()):
+            if key.endswith(".qweight") and not key.startswith("model.visual."):
+                base = key[:-len(".qweight")]
+                if (base + ".scale") in self.tensors:
+                    self.tensors[base + ".scale"] = torch.ones(tensor.shape[0], dtype=torch.float32)
+        del self.tensors[fp8_down + ".qweight"], self.tensors[fp8_down + ".weight_scale"], self.tensors[fp8_down + ".weight_scale_2"]
+        self.tensors[fp8_down + ".qweight"] = torch.zeros((16, 32), dtype=torch.uint8)
+        self.tensors[fp8_down + ".scale"] = torch.ones(16, dtype=torch.float32)
+        self.write()
+        self.assertEqual(validate_nvfp4_checkpoint(self.root), self.meta)
+
+        # Reject hadamard_block=16 on v2 format marker
+        self.meta["format"] = NVFP4_FORMAT_V2
+        self.write()
+        with self.assertRaisesRegex(ValueError, "requires v3 format"):
+            validate_nvfp4_checkpoint(self.root)
+
+        # Reject mismatched gate_proj / up_proj precision in same layer
+        self.meta["format"] = NVFP4_FORMAT_V3
+        self.meta["mlp_quant"]["fp8_projections"] = ["model.language_model.layers.0.mlp.gate_proj"]
+        self.write()
+        with self.assertRaisesRegex(ValueError, "gate_proj and up_proj must use the same precision"):
             validate_nvfp4_checkpoint(self.root)
 
     def test_memory_estimate_accounts_for_offload_and_kv(self):

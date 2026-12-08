@@ -8,6 +8,9 @@ from pathlib import Path
 
 NVFP4_CONFIG = "lumine2_nvfp4_quant_config.json"
 NVFP4_FORMAT = "lumine2-blackwell-mixed-fp8-nvfp4-gptq-v1-experimental"
+NVFP4_FORMAT_V2 = "lumine2-blackwell-mixed-fp8-nvfp4-gptq-v2"
+NVFP4_FORMAT_V3 = "lumine2-blackwell-mixed-fp8-nvfp4-gptq-v3"
+NVFP4_SUPPORTED_FORMATS = (NVFP4_FORMAT, NVFP4_FORMAT_V2, NVFP4_FORMAT_V3)
 
 
 def inspect_quant_checkpoint(path) -> str:
@@ -24,7 +27,7 @@ def validate_nvfp4_metadata(path) -> dict:
     if inspect_quant_checkpoint(root) != "nvfp4":
         raise ValueError(f"Missing {NVFP4_CONFIG} in {root}")
     meta = json.loads((root / NVFP4_CONFIG).read_text(encoding="utf-8"))
-    if meta.get("format") != NVFP4_FORMAT:
+    if meta.get("format") not in NVFP4_SUPPORTED_FORMATS:
         raise ValueError(f"Unsupported NVFP4 checkpoint format: {meta.get('format')!r}")
     mlp = meta.get("mlp_quant", {})
     expected = {
@@ -38,8 +41,23 @@ def validate_nvfp4_metadata(path) -> dict:
             raise ValueError(f"Unsupported NVFP4 mlp_quant.{key}: expected {value!r}, got {mlp.get(key)!r}")
     if mlp.get("projections") != ["gate_proj", "up_proj", "down_proj"]:
         raise ValueError("NVFP4 checkpoint must specify gate_proj, up_proj and down_proj")
+    hadamard_block = mlp.get("hadamard_block", 0)
+    if hadamard_block is None:
+        hadamard_block = 0
+    if not isinstance(hadamard_block, int) or isinstance(hadamard_block, bool) or hadamard_block not in (0, 16):
+        raise ValueError(f"Unsupported NVFP4 mlp_quant.hadamard_block: {hadamard_block!r} (expected 0 or 16)")
+    if hadamard_block == 16 and meta.get("format") != NVFP4_FORMAT_V3:
+        raise ValueError("NVFP4 hadamard_block=16 requires v3 format marker")
+    fp8_projs = mlp.get("fp8_projections", [])
+    if fp8_projs is None:
+        fp8_projs = []
+    if not isinstance(fp8_projs, list) or any(not isinstance(p, str) for p in fp8_projs):
+        raise ValueError("NVFP4 mlp_quant.fp8_projections must be a list of projection names")
+    if fp8_projs and meta.get("format") != NVFP4_FORMAT_V3:
+        raise ValueError("NVFP4 mlp_quant.fp8_projections requires v3 format marker")
     sensitive = meta.get("sensitive_linear_quant", {})
-    if sensitive != {"data": "fp8_e4m3fn_as_uint8", "scale": "float32_per_tensor"}:
+    if (sensitive.get("data") != "fp8_e4m3fn_as_uint8"
+            or sensitive.get("scale") not in ("float32_per_tensor", "float32_per_row")):
         raise ValueError("Unsupported sensitive FP8 linear format")
     embedding = meta.get("embedding_quant", {})
     if embedding != {"data": "fp8_e4m3fn_as_uint8", "scale": "float32_per_row"}:
@@ -119,9 +137,12 @@ def validate_nvfp4_checkpoint(path) -> dict:
         def floating(key, shape):
             require(key, shape, ("BF16", "F32"))
 
-        def fp8(base, n, k, *, row_scale=False):
+        lm_row_scale = (meta["sensitive_linear_quant"].get("scale") == "float32_per_row")
+
+        def fp8(base, n, k, *, row_scale=False, non_vit_linear=False):
+            use_row = row_scale or (non_vit_linear and lm_row_scale)
             require(base + ".qweight", (n, k), "U8")
-            require(base + ".scale", (n,) if row_scale else (1,), "F32")
+            require(base + ".scale", (n,) if use_row else (1,), "F32")
             positive_scale(base + ".scale")
 
         qheads = int(text["num_attention_heads"])
@@ -136,7 +157,7 @@ def validate_nvfp4_checkpoint(path) -> dict:
                                ("k_proj", kvheads * head_dim, hidden),
                                ("v_proj", kvheads * head_dim, hidden),
                                ("o_proj", hidden, qheads * head_dim)):
-                fp8(prefix + proj, n, k)
+                fp8(prefix + proj, n, k, non_vit_linear=True)
             for norm in ("q_norm", "k_norm"):
                 floating(prefix + norm + ".weight", (head_dim,))
 
@@ -144,7 +165,7 @@ def validate_nvfp4_checkpoint(path) -> dict:
         fp8("model.language_model.embed_tokens", vocab, hidden, row_scale=True)
         tied = bool(text.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False)))
         if "lm_head.qweight" in owners or not tied:
-            fp8("lm_head", vocab, hidden)
+            fp8("lm_head", vocab, hidden, non_vit_linear=True)
         floating("model.language_model.norm.weight", (hidden,))
         for layer, layer_type in enumerate(layer_types):
             prefix = f"model.language_model.layers.{layer}."
@@ -166,7 +187,7 @@ def validate_nvfp4_checkpoint(path) -> dict:
                                    ("in_proj_b", value_heads, hidden),
                                    ("in_proj_a", value_heads, hidden),
                                    ("out_proj", hidden, value_width)):
-                    fp8(dp + proj, n, k)
+                    fp8(dp + proj, n, k, non_vit_linear=True)
                 floating(dp + "conv1d.weight", (qkv_width, 1, int(text.get("linear_conv_kernel_dim", 4))))
                 floating(dp + "norm.weight", (dim,))
                 for name in ("A_log", "dt_bias"):
@@ -176,11 +197,11 @@ def validate_nvfp4_checkpoint(path) -> dict:
         for norm in ("pre_fc_norm_hidden", "pre_fc_norm_embedding", "norm",
                      "layers.0.input_layernorm", "layers.0.post_attention_layernorm"):
             floating("mtp." + norm + ".weight", (hidden,))
-        fp8("mtp.fc", hidden, 2 * hidden)
+        fp8("mtp.fc", hidden, 2 * hidden, non_vit_linear=True)
         attention("mtp.layers.0.self_attn.")
         for proj in ("gate_proj", "up_proj", "down_proj"):
             n, k = (hidden, inter) if proj == "down_proj" else (inter, hidden)
-            fp8("mtp.layers.0.mlp." + proj, n, k)
+            fp8("mtp.layers.0.mlp." + proj, n, k, non_vit_linear=True)
 
         vision = cfg.get("vision_config")
         if vision is not None:
@@ -210,18 +231,34 @@ def validate_nvfp4_checkpoint(path) -> dict:
                 fp8(mp + proj, n, k)
                 floating(mp + proj + ".bias", (n,))
 
+        all_valid_mlp = {
+            f"model.language_model.layers.{layer}.mlp.{proj}"
+            for layer in range(layers)
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        }
+        fp8_mlp_bases = set(meta["mlp_quant"].get("fp8_projections") or ())
+        unknown_fp8_mlp = fp8_mlp_bases - all_valid_mlp
+        if unknown_fp8_mlp:
+            raise ValueError(f"Unknown mlp_quant.fp8_projections entries: {sorted(unknown_fp8_mlp)[:5]}")
         mlp_bases = set()
         for layer in range(layers):
             prefix = f"model.language_model.layers.{layer}.mlp"
+            gate_is_fp8 = f"{prefix}.gate_proj" in fp8_mlp_bases
+            up_is_fp8 = f"{prefix}.up_proj" in fp8_mlp_bases
+            if gate_is_fp8 != up_is_fp8:
+                raise ValueError(f"Layer {layer} gate_proj and up_proj must use the same precision (both FP8 or both NVFP4)")
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 base = f"{prefix}.{proj}"
                 n, k = (hidden, inter) if proj == "down_proj" else (inter, hidden)
-                require(base + ".qweight", (n, k // 2), "U8")
-                require(base + ".weight_scale", (n, k // 16), "U8")
-                require(base + ".weight_scale_2", (1,), "F32")
-                positive_scale(base + ".weight_scale_2")
-                positive_scale(base + ".weight_scale", strictly_positive=False)
-                mlp_bases.add(base)
+                if base in fp8_mlp_bases:
+                    fp8(base, n, k, non_vit_linear=True)
+                else:
+                    require(base + ".qweight", (n, k // 2), "U8")
+                    require(base + ".weight_scale", (n, k // 16), "U8")
+                    require(base + ".weight_scale_2", (1,), "F32")
+                    positive_scale(base + ".weight_scale_2")
+                    positive_scale(base + ".weight_scale", strictly_positive=False)
+                    mlp_bases.add(base)
         for key in owners:
             if key.endswith((".weight_scale", ".weight_scale_2")):
                 suffix = ".weight_scale_2" if key.endswith(".weight_scale_2") else ".weight_scale"
@@ -236,7 +273,11 @@ def validate_nvfp4_checkpoint(path) -> dict:
             if len(shape) != 2:
                 raise ValueError(f"FP8 weight must have rank 2: {key}")
             require(key, shape, "U8")
-            scale_shape = (shape[0],) if base == "model.language_model.embed_tokens" else (1,)
+            is_row_scaled = (
+                base == "model.language_model.embed_tokens"
+                or (lm_row_scale and not base.startswith("model.visual."))
+            )
+            scale_shape = (shape[0],) if is_row_scaled else (1,)
             require(base + ".scale", scale_shape, "F32")
             positive_scale(base + ".scale")
     return meta

@@ -171,6 +171,11 @@ SETTINGS: tuple[Setting, ...] = (
        "reference explicitly selects the slower dequantization reference path.",
        "NVFP4 检查点执行模式：native 要求 SM120 和可用的原生内核；reference 显式选择较慢的反量化参考路径。",
        choices=("native", "reference"), custom=True),
+    _s("NVFP4_DECODE_W4A16", "bool", "1", HARDWARE,
+       "Use fast Split-K swizzled-scale W4A16 GEMV during decode (M <= 16) when NVFP4_MODE=native, "
+       "keeping Prefill on SM120 native W4A4. Eliminates 4-bit activation error during decode and is ~2.6-3.2x faster on SM120 with zero extra VRAM.",
+       "在 NVFP4_MODE=native 下，Decode 阶段（M <= 16）启用高速 Split-K W4A16 GEMV，Prefill 仍保持 SM120 原生 W4A4。消除解码期 4-bit 激活量化误差，SM120 上解码更准且提速约 2.6-3.2×、零额外显存。",
+       custom=True),
     _s("NVFP4_VRAM_BUDGET_GIB", "float", "0", HARDWARE,
        "Opt-in NVFP4 server VRAM budget in GiB; 0 disables the budget check. "
        "The launcher leaves this disabled and reports memory after warmup; this does not reserve memory for the game.",
