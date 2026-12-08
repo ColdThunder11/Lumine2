@@ -94,10 +94,50 @@ if triton is not None:
     def _fwht16_bf16_kernel(X, Y, N_GROUPS, BLOCK_G: tl.constexpr):
         g = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
         mask = g < N_GROUPS
-        offs = g[:, None] * 16 + tl.arange(0, 16)[None, :]
+        offs = g[:, None].to(tl.int64) * 16 + tl.arange(0, 16)[None, :]
         x = tl.load(X + offs, mask=mask[:, None], other=0.0).to(tl.float32)
         y = _fwht16_groups(x)
         tl.store(Y + offs, y.to(tl.bfloat16), mask=mask[:, None])
+
+
+    @triton.jit(do_not_specialize=["N_GROUPS"])
+    def _fwht16_bf16_amax_kernel(X, Y, AMAX_I32, N_GROUPS, BLOCK_G: tl.constexpr):
+        g = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
+        mask = g < N_GROUPS
+        offs = g[:, None].to(tl.int64) * 16 + tl.arange(0, 16)[None, :]
+        x = tl.load(X + offs, mask=mask[:, None], other=0.0).to(tl.float32)
+        y_bf16 = _fwht16_groups(x).to(tl.bfloat16)
+        tl.store(Y + offs, y_bf16, mask=mask[:, None])
+        # Compute absmax on BF16-rounded output to match fwht16(x).abs().amax() bit-for-bit.
+        val = tl.where(mask[:, None], tl.abs(y_bf16.to(tl.float32)), 0.0)
+        blk_max = tl.max(val)
+        tl.atomic_max(AMAX_I32, blk_max.to(tl.int32, bitcast=True))
+
+
+    @triton.jit(do_not_specialize=["N_ELEMS"])
+    def _absmax_bf16_kernel(X, AMAX_I32, N_ELEMS, BLOCK: tl.constexpr):
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < N_ELEMS
+        x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
+        blk_max = tl.max(tl.where(mask, tl.abs(x), 0.0))
+        tl.atomic_max(AMAX_I32, blk_max.to(tl.int32, bitcast=True))
+
+
+    @triton.jit(do_not_specialize=["N_GROUPS"])
+    def _silu_mul_fwht16_amax_kernel(
+        GATE, UP, OUT, AMAX_I32, N_GROUPS, BLOCK_G: tl.constexpr,
+    ):
+        g = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
+        mask = g < N_GROUPS
+        offs = g[:, None].to(tl.int64) * 16 + tl.arange(0, 16)[None, :]
+        gv = tl.load(GATE + offs, mask=mask[:, None], other=0.0).to(tl.float32)
+        uv = tl.load(UP + offs, mask=mask[:, None], other=0.0).to(tl.float32)
+        act_bf16 = ((gv * (1.0 / (1.0 + tl.exp(-gv)))) * uv).to(tl.bfloat16)
+        y_bf16 = _fwht16_groups(act_bf16.to(tl.float32)).to(tl.bfloat16)
+        tl.store(OUT + offs, y_bf16, mask=mask[:, None])
+        val = tl.where(mask[:, None], tl.abs(y_bf16.to(tl.float32)), 0.0)
+        blk_max = tl.max(val)
+        tl.atomic_max(AMAX_I32, blk_max.to(tl.int32, bitcast=True))
 
 
     @triton.jit
@@ -206,21 +246,40 @@ if triton is not None:
         return code, deq
 
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["M", "M_PAD"])
     def _quantize_kernel(
-        X, GLOBAL, PACKED, SCALE,
-        M: tl.constexpr, K: tl.constexpr, KP: tl.constexpr, SG: tl.constexpr,
+        X, AMAX_IN, GLOBAL_OUT, PACKED, SCALE,
+        M, M_PAD,
+        K: tl.constexpr, KP: tl.constexpr, SG: tl.constexpr,
         BLOCK_G: tl.constexpr, FOUR_OVER_SIX: tl.constexpr,
     ):
-        # A program handles consecutive groups. Scale padding was zero-filled;
-        # only valid rows/groups are written here, including padded K groups.
-        group = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
-        row, col = group // (KP // 16), group % (KP // 16)
+        # Covers M_PAD * SG groups so scale padding is zeroed in-kernel (no torch.zeros).
+        pid = tl.program_id(0)
+        amax = tl.load(AMAX_IN)
+        global_scale = tl.maximum(
+            amax * tl.full([], 1.0 / (448.0 * 6.0), tl.float32),
+            tl.full([], 1.1754943508222875e-38, tl.float32),
+        )
+        if pid == 0:
+            tl.store(GLOBAL_OUT, global_scale)
+
+        group = pid * BLOCK_G + tl.arange(0, BLOCK_G)
+        in_pad = group < (M_PAD * SG)
+        row = group // SG
+        col = group % SG
+        # cuBLAS documentation: 512-byte tiles, outer=row, inner=group.
+        offset = ((row // 128) * (SG // 4) + col // 4) * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + col % 4
+
+        first_row = (pid * BLOCK_G) // SG
+        if first_row >= M:
+            tl.store(SCALE + offset, tl.zeros([BLOCK_G], dtype=tl.uint8), mask=in_pad)
+            return
+
+        valid_col = col < (KP // 16)
+        valid = (row < M) & valid_col
         kk = col[:, None] * 16 + tl.arange(0, 16)[None, :]
-        valid = row < M
-        x = tl.load(X + row[:, None] * K + kk,
+        x = tl.load(X + row[:, None].to(tl.int64) * K + kk,
                     mask=valid[:, None] & (kk < K), other=0).to(tl.float32)
-        global_scale = tl.load(GLOBAL)
         # div.rn avoids reciprocal overflow for the smallest FP32 global.
         normalized = tl.div_rn(x, global_scale)
         grp_amax = tl.max(tl.abs(normalized), 1)
@@ -246,11 +305,10 @@ if triton is not None:
         code = (code | sign).to(tl.uint8)
         lo, hi = tl.split(tl.reshape(code, (BLOCK_G, 8, 2)))
         byte_col = col[:, None] * 8 + tl.arange(0, 8)[None, :]
-        tl.store(PACKED + row[:, None] * (KP // 2) + byte_col,
+        tl.store(PACKED + row[:, None].to(tl.int64) * (KP // 2) + byte_col,
                  lo | (hi << 4), mask=valid[:, None])
-        # cuBLAS documentation: 512-byte tiles, outer=row, inner=group.
-        offset = ((row // 128) * (SG // 4) + col // 4) * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + col % 4
-        tl.store(SCALE + offset, scale_fp8.to(tl.uint8, bitcast=True), mask=valid)
+        scale_u8 = tl.where(valid, scale_fp8.to(tl.uint8, bitcast=True), 0)
+        tl.store(SCALE + offset, scale_u8, mask=in_pad)
 
 
     @triton.jit
@@ -297,6 +355,50 @@ def fwht16_bf16(x: torch.Tensor) -> torch.Tensor:
     n_groups = x_c.numel() // 16
     _fwht16_bf16_kernel[(triton.cdiv(n_groups, 64),)](x_c, out, n_groups, BLOCK_G=64, num_warps=4)
     return out
+
+
+def fwht16_bf16_with_amax(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused block-16 FWHT + global FP32 absmax (bit-exact with fwht16(x).abs().amax())."""
+    if triton is None:
+        raise RuntimeError("CUDA FWHT-16 requires Triton")
+    x_c = x.contiguous()
+    amax_i32 = torch.zeros((1,), dtype=torch.int32, device=x_c.device)
+    if x_c.numel() == 0:
+        return x_c.clone(), amax_i32.view(torch.float32)
+    out = torch.empty_like(x_c)
+    n_groups = x_c.numel() // 16
+    _fwht16_bf16_amax_kernel[(triton.cdiv(n_groups, 64),)](
+        x_c, out, amax_i32, n_groups, BLOCK_G=64, num_warps=4,
+    )
+    return out, amax_i32.view(torch.float32)
+
+
+def fused_silu_mul_fwht16_amax(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass silu(gate) * up -> BF16 -> block-16 FWHT -> BF16 + global FP32 absmax."""
+    if triton is None:
+        raise RuntimeError("CUDA fused silu_mul+FWHT-16 requires Triton")
+    g_c = gate.contiguous()
+    u_c = up.contiguous()
+    amax_i32 = torch.zeros((1,), dtype=torch.int32, device=g_c.device)
+    if g_c.numel() == 0:
+        return torch.empty_like(g_c), amax_i32.view(torch.float32)
+    out = torch.empty_like(g_c)
+    n_groups = g_c.numel() // 16
+    _silu_mul_fwht16_amax_kernel[(triton.cdiv(n_groups, 64),)](
+        g_c, u_c, out, amax_i32, n_groups, BLOCK_G=64, num_warps=4,
+    )
+    return out, amax_i32.view(torch.float32)
+
+
+def _absmax_bf16(x: torch.Tensor) -> torch.Tensor:
+    """Single-pass global FP32 absmax of contiguous BF16 tensor with zero temp allocation."""
+    amax_i32 = torch.zeros((1,), dtype=torch.int32, device=x.device)
+    n_elems = x.numel()
+    if n_elems:
+        _absmax_bf16_kernel[(triton.cdiv(n_elems, 4096),)](
+            x, amax_i32, n_elems, BLOCK=4096, num_warps=8,
+        )
+    return amax_i32.view(torch.float32)
 
 
 def decode_w4a16_linear(x: torch.Tensor, weight: NVFP4Weight) -> torch.Tensor:
@@ -362,21 +464,23 @@ class QuantizedActivation:
     k: int
 
 
-def quantize_activation(x: torch.Tensor, *, four_over_six: bool = True) -> QuantizedActivation:
+def quantize_activation(
+    x: torch.Tensor, *, four_over_six: bool = True, amax: torch.Tensor | None = None,
+) -> QuantizedActivation:
     """Finite, contiguous BF16 [M,K] -> native operands, no host synchronization."""
     require_native(x.device)
     x = x.contiguous()
     m, k = x.shape
     kp = (k + 31) // 32 * 32
     sg = (kp // 16 + 3) // 4 * 4
-    # BF16 abs/amax keeps the reduction small; maximum is exactly representable
-    # in FP32. The following scalar ops stay on-device during graph replay.
-    global_scale = (x.abs().amax().float().reshape(1) * (1.0 / (448.0 * 6.0))).clamp_min(torch.finfo(torch.float32).tiny)
+    m_pad = (m + 127) // 128 * 128
+    amax_f32 = _absmax_bf16(x) if amax is None else amax
+    global_scale = torch.empty((1,), dtype=torch.float32, device=x.device)
     packed = torch.empty((m, kp // 2), dtype=torch.uint8, device=x.device)
-    scale = torch.zeros(((m + 127) // 128 * 128 * sg,), dtype=torch.uint8, device=x.device)
-    _quantize_kernel[(triton.cdiv(m * (kp // 16), 32),)](
-        x, global_scale, packed, scale, m, k, kp, sg, 32, four_over_six, num_warps=4,
-        enable_fp_fusion=False,
+    scale = torch.empty((m_pad * sg,), dtype=torch.uint8, device=x.device)
+    _quantize_kernel[(triton.cdiv(m_pad * sg, 32),)](
+        x, amax_f32, global_scale, packed, scale, m, m_pad, k, kp, sg, 32, four_over_six,
+        num_warps=4, enable_fp_fusion=False,
     )
     return QuantizedActivation(packed, scale.view(torch.float8_e4m3fn), global_scale, k)
 

@@ -288,6 +288,48 @@ def fp8_epilogue_scale(
 
 
 @triton.jit
+def _fused_add_gemma_rms_norm_scaled_kernel(
+    X_ptr, RAW_ptr, SA_ptr, SB_ptr, W_ptr, O_ptr,
+    stride_x_row,
+    D: tl.constexpr, BLOCK: tl.constexpr, EPS: tl.constexpr,
+):
+    row  = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < D
+    xp   = X_ptr + row.to(tl.int64) * stride_x_row + cols
+    sa   = tl.load(SA_ptr + row)
+    sb   = tl.load(SB_ptr + cols, mask=mask, other=0.0)
+    x    = tl.load(xp, mask=mask, other=0.0).to(tl.float32)
+    r    = tl.load(RAW_ptr + row.to(tl.int64) * D + cols, mask=mask, other=0.0).to(tl.float32)
+    nx   = (x + (r * sa * sb).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+    tl.store(xp, nx, mask=mask)
+    xf   = nx.to(tl.float32)
+    rms_inv = tl.rsqrt(tl.sum(xf * xf) / D + EPS)
+    w    = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    normed = (xf * rms_inv).to(tl.bfloat16) * (1.0 + w).to(tl.bfloat16)
+    tl.store(O_ptr + row.to(tl.int64) * D + cols, normed, mask=mask)
+
+
+def fused_add_gemma_rms_norm_scaled(
+    x: torch.Tensor, raw: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor,
+    w: torch.Tensor, eps: float = 1e-6,
+) -> torch.Tensor:
+    """x += (raw * sa * sb).bf16 in-place, then GemmaRMSNorm(x, w) -> BF16."""
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    x2d = x.reshape(-1, D)
+    rows = x2d.shape[0]
+    out = torch.empty(rows, D, dtype=x.dtype, device=x.device)
+    BLOCK = triton.next_power_of_2(D)
+    _fused_add_gemma_rms_norm_scaled_kernel[(rows,)](
+        x2d, raw.reshape(rows, D), sa, sb, w, out,
+        x2d.stride(0), D=D, BLOCK=BLOCK, EPS=eps,
+        num_warps=max(1, min(16, BLOCK // 64)),
+    )
+    return out.reshape(orig_shape)
+
+
+@triton.jit
 def _fused_add_rms_norm_fp8_scaled_kernel(
     X_ptr, RAW_ptr, SA_ptr, SB_ptr, W_ptr, FP8_ptr, OUT_SA_ptr,
     stride_x_row,

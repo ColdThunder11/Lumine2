@@ -239,19 +239,18 @@ def _nvfp4_linear_impl(x_bf16: torch.Tensor, weight: NVFP4Weight, *, mode: str, 
         raise ValueError(f"Unknown NVFP4 mode {mode!r}; expected native, decode_w4a16, reference or w4a16")
     if m == 0:
         return torch.empty((*x_bf16.shape[:-1], weight.shape[0]), device=x_bf16.device, dtype=torch.bfloat16)
-    x_in = fwht16(x_bf16) if (apply_hadamard and weight.hadamard_block == 16) else x_bf16
-    if mode == "decode_w4a16":
-        if not x_in.is_cuda:
-            return _reference_linear(x_in, weight, apply_hadamard=False)
-        from . import sm120_nvfp4
-        sm120_nvfp4.require_native(x_in.device)
-        if m <= 16:
-            return sm120_nvfp4.decode_w4a16_linear(x_in.reshape(m, k), weight).reshape(*x_bf16.shape[:-1], weight.shape[0])
-        activation = sm120_nvfp4.quantize_activation(x_in.reshape(m, k))
-        return sm120_nvfp4.linear_quantized(activation, weight).reshape(*x_bf16.shape[:-1], weight.shape[0])
+    if mode == "decode_w4a16" and not x_bf16.is_cuda:
+        return _reference_linear(x_bf16, weight, apply_hadamard=apply_hadamard)
     from . import sm120_nvfp4
-    sm120_nvfp4.require_native(x_in.device)
-    activation = sm120_nvfp4.quantize_activation(x_in.reshape(m, k))
+    sm120_nvfp4.require_native(x_bf16.device)
+    if mode == "decode_w4a16" and m <= 16:
+        x_in = fwht16(x_bf16) if (apply_hadamard and weight.hadamard_block == 16) else x_bf16
+        return sm120_nvfp4.decode_w4a16_linear(x_in.reshape(m, k), weight).reshape(*x_bf16.shape[:-1], weight.shape[0])
+    if apply_hadamard and weight.hadamard_block == 16:
+        x_in, amax = sm120_nvfp4.fwht16_bf16_with_amax(x_bf16.reshape(m, k))
+    else:
+        x_in, amax = x_bf16.reshape(m, k), None
+    activation = sm120_nvfp4.quantize_activation(x_in, amax=amax)
     return sm120_nvfp4.linear_quantized(activation, weight).reshape(*x_bf16.shape[:-1], weight.shape[0])
 
 
@@ -260,14 +259,15 @@ def nvfp4_linear(x_bf16: torch.Tensor, weight: NVFP4Weight, *, mode: str = "nati
     return _nvfp4_linear_impl(x_bf16, weight, mode=mode, apply_hadamard=True)
 
 
-def nvfp4_gate_up(
+def nvfp4_gate_up_split(
     x: torch.Tensor, gate: NVFP4Weight, up: NVFP4Weight, *, mode: str = "native",
-) -> torch.Tensor:
-    """Concatenate [gate, up] in the last axis, preserving both global scales.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute separate (gate, up) projections without concatenating outputs.
 
     Native quantizes x once and launches two native GEMMs. Different projection
     globals are not merged or baked into FP8 block scales. When Hadamard-16 is
-    enabled, x is rotated once and shared across gate and up.
+    enabled, x is rotated once (fusing absmax on the native path) and shared
+    across gate and up.
     """
     m, k = _check_input(x, gate)
     _check_input(x, up)
@@ -275,16 +275,31 @@ def nvfp4_gate_up(
         raise ValueError("NVFP4 gate and up must have identical [N,K] shapes")
     if gate.hadamard_block != up.hadamard_block:
         raise ValueError("NVFP4 gate and up must use the same hadamard_block")
+    out_shape = (*x.shape[:-1], gate.shape[0])
     if m == 0:
-        return torch.empty((*x.shape[:-1], 2 * gate.shape[0]), device=x.device, dtype=torch.bfloat16)
-    x_in = fwht16(x) if gate.hadamard_block == 16 else x
-    if mode != "native":
+        empty = torch.empty(out_shape, device=x.device, dtype=torch.bfloat16)
+        return empty, torch.empty_like(empty)
+    use_native = (mode == "native") or (mode == "decode_w4a16" and m > 16 and x.is_cuda)
+    if not use_native:
+        x_in = fwht16(x) if gate.hadamard_block == 16 else x
         g = _nvfp4_linear_impl(x_in, gate, mode=mode, apply_hadamard=False)
         u = _nvfp4_linear_impl(x_in, up, mode=mode, apply_hadamard=False)
-        return torch.cat((g, u), dim=-1)
+        return g, u
     from . import sm120_nvfp4
-    sm120_nvfp4.require_native(x_in.device)
-    activation = sm120_nvfp4.quantize_activation(x_in.reshape(m, k))
-    g = sm120_nvfp4.linear_quantized(activation, gate)
-    u = sm120_nvfp4.linear_quantized(activation, up)
-    return torch.cat((g, u), dim=-1).reshape(*x.shape[:-1], 2 * gate.shape[0])
+    sm120_nvfp4.require_native(x.device)
+    if gate.hadamard_block == 16:
+        x_in, amax = sm120_nvfp4.fwht16_bf16_with_amax(x.reshape(m, k))
+    else:
+        x_in, amax = x.reshape(m, k), None
+    activation = sm120_nvfp4.quantize_activation(x_in, amax=amax)
+    g = sm120_nvfp4.linear_quantized(activation, gate).reshape(out_shape)
+    u = sm120_nvfp4.linear_quantized(activation, up).reshape(out_shape)
+    return g, u
+
+
+def nvfp4_gate_up(
+    x: torch.Tensor, gate: NVFP4Weight, up: NVFP4Weight, *, mode: str = "native",
+) -> torch.Tensor:
+    """Concatenate [gate, up] in the last axis, preserving both global scales."""
+    g, u = nvfp4_gate_up_split(x, gate, up, mode=mode)
+    return torch.cat((g, u), dim=-1)
