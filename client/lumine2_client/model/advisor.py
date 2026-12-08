@@ -99,11 +99,27 @@ _IMPASSE_SIGNAL_RE = re.compile(
     r"还是.{0,6}(?:不出来|打不开|进不去|上不去|过不去|找不到|没反应|没效果|失败)|"
     r"(?:并|都)?没(?:有|能)成功|(?:再次|还是|依然|依旧|仍然)失败|"
     r"没有(?:任何)?(?:反应|变化|效果|生效|起效|回应)|(?:并|仍)?没有生效|"
-    r"(?:多次|连续|反复|屡次)(?:尝试|按了|点击|靠近)|连续(?:几次|多次|好几次)|"
+    r"(?:多次|连续|反复|屡次)(?:尝试|按了|点击|靠近|跳跃)|连续(?:几次|多次|好几次)|"
     r"卡住了?|卡在|行不通|走不通|理解错了|猜错了|点错了|找错了|走错了|方向错了|无法使用该功能|"
+    r"没有(?:其他)?(?:通路|可走的路|出路|可用的交互)|"
     r"still\s+(?:can['’]t|cannot|unable|failed|no\s+|nothing|not\s+working)|"
     r"failed\s+again|didn['’]t\s+work|doesn['’]t\s+work|no\s+response|nothing\s+happened|"
     r"no\s+effect|stuck\s+(?:at|in|on|here)|can['’]t\s+(?:get|reach|open|enter|climb|interact|find)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Phrases indicating falling/respawning/looping back to the same spot (often interleaved with
+# normal movement thoughts in an A->B->C->A->B->C cycle, so tracked over a sliding window).
+_LOOP_REGRESS_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"(?:又|再次|再度|反复|还会再次|就会)(?:掉(?:了|入|落|下来|下去|一次)|坠(?:落|崖))|"
+    r"每次掉落|反复掉落|掉落的困局|"
+    r"(?:又|再次)回到(?:了)?(?:刚才|原地|同一个位置|起点|入口|这里)|回到同一个位置|"
+    r"来回(?:探索|走动|绕|打转|折返)|原路返回|重新走一遍|"
+    r"(?:掉|坠)(?:下|进)(?:悬崖|深渊|虚空|陷阱)|"
+    r"fell\s+(?:again|off|down)|falling\s+again|respawned|back\s+(?:at|to)\s+the\s+(?:same|start|previous)|"
+    r"going\s+in\s+circles|in\s+a\s+loop|no\s+way\s+(?:across|through|forward)"
     r")",
     re.IGNORECASE,
 )
@@ -129,6 +145,11 @@ def match_uncertainty_signals(text: str) -> list[str]:
 def match_impasse_signals(text: str) -> list[str]:
     """Return distinct repeated-failure/impasse phrases matched in a local thought."""
     return _unique_matches(_IMPASSE_SIGNAL_RE, text or "")
+
+
+def match_loop_regress_signals(text: str) -> list[str]:
+    """Return distinct fall/respawn/looping phrases matched in a local thought."""
+    return _unique_matches(_LOOP_REGRESS_SIGNAL_RE, text or "")
 
 
 def normalize_responses_endpoint(value: str) -> str:
@@ -609,6 +630,9 @@ class ResponsesAdvisorClient:
             use_json_schema=True,
         )
         resp = self._post(payload)
+        if resp.status_code in {429, 502, 503, 504}:
+            time.sleep(1.0)
+            resp = self._post(payload)
         if resp.status_code == 400:
             # Some OpenAI-compatible Responses gateways do not support strict json_schema.
             fallback_payload = self.build_payload(
@@ -618,6 +642,9 @@ class ResponsesAdvisorClient:
                 use_json_schema=False,
             )
             resp = self._post(fallback_payload)
+            if resp.status_code in {429, 502, 503, 504}:
+                time.sleep(1.0)
+                resp = self._post(fallback_payload)
         if resp.status_code >= 400:
             raise RuntimeError(f"Advisor Responses API HTTP {resp.status_code}: {resp.text[:500]}")
         content_type = (getattr(resp, "headers", None) or {}).get("Content-Type", "")
@@ -703,13 +730,19 @@ class AdvisorCoordinator:
         self._last_keyframe_at: float = 0.0
         self._keyframes: deque[tuple[float, str]] = deque(maxlen=max(1, settings.max_images - 1))
         self._latest_frame: np.ndarray | None = None
-        self._recent_thoughts: deque[str] = deque(maxlen=6)
+        self._recent_thoughts: deque[str] = deque(maxlen=8)
         self._recent_actions: deque[str] = deque(maxlen=12)
         self._repeated_thoughts: int = 0
+        self._periodic_window: deque[bool] = deque(maxlen=6)
         self._uncertainty_streak: int = 0
         self._difficulty_streak: int = 0
         self._uncertainty_signals: list[str] = []
         self._difficulty_signals: list[str] = []
+        self._regress_window: deque[list[str]] = deque(maxlen=6)
+        self._consecutive_failures: int = 0
+        self._retry_after: float | None = None
+        self._pending_retry_reason: str | None = None
+        self._pending_retry_signals: tuple[str, ...] = ()
         self.last_trigger_signals: tuple[str, ...] = ()
 
     @property
@@ -726,15 +759,35 @@ class AdvisorCoordinator:
 
     def _clear_streaks(self):
         self._repeated_thoughts = 0
+        self._periodic_window.clear()
         self._uncertainty_streak = 0
         self._difficulty_streak = 0
         self._uncertainty_signals.clear()
         self._difficulty_signals.clear()
+        self._regress_window.clear()
+
+    def _clear_retry_state(self):
+        self._consecutive_failures = 0
+        self._retry_after = None
+        self._pending_retry_reason = None
+        self._pending_retry_signals = ()
 
     def reset_tracking(self):
         """Reset trigger counters after a pause, context reset, or new sub-goal."""
         self._clear_streaks()
+        self._clear_retry_state()
         self.last_trigger_signals = ()
+
+    def update_base_instruction(self, new_instruction: str) -> str:
+        """Hot-update the main task objective and clear any stale staged sub-goal."""
+        cleaned = (new_instruction or "").strip()
+        if not cleaned:
+            raise ValueError("instruction must not be empty")
+        self.base_instruction = cleaned
+        self.active_subgoal = None
+        self.subgoal_applied_at = None
+        self.reset_tracking()
+        return self.current_instruction
 
     def observe_frame(self, frame: np.ndarray) -> bool:
         """Sample keyframes for multimodal context; return True if an expired sub-goal reverted."""
@@ -769,8 +822,16 @@ class AdvisorCoordinator:
             else:
                 self._repeated_thoughts = 1
 
+            # Detect longer A->B->C->A->B->C periodic loops over a 6-turn sliding window (>= 0.52).
+            periodic_window = list(self._recent_thoughts)[-6:]
+            is_periodic_hit = bool(
+                periodic_window and any(_text_similarity(cleaned, prev) >= 0.52 for prev in periodic_window)
+            )
+            self._periodic_window.append(is_periodic_hit)
+
             uncertainty_hits = match_uncertainty_signals(cleaned)
             impasse_hits = match_impasse_signals(cleaned)
+            regress_hits = match_loop_regress_signals(cleaned)
             if uncertainty_hits:
                 self._uncertainty_streak += 1
                 for hit in uncertainty_hits:
@@ -780,7 +841,9 @@ class AdvisorCoordinator:
                 self._uncertainty_streak = 0
                 self._uncertainty_signals.clear()
 
-            combined_hits = uncertainty_hits + [h for h in impasse_hits if h not in uncertainty_hits]
+            combined_hits = uncertainty_hits + [
+                h for h in (*impasse_hits, *regress_hits) if h not in uncertainty_hits
+            ]
             if combined_hits:
                 self._difficulty_streak += 1
                 for hit in combined_hits:
@@ -790,6 +853,7 @@ class AdvisorCoordinator:
                 self._difficulty_streak = 0
                 self._difficulty_signals.clear()
 
+            self._regress_window.append(regress_hits)
             self._recent_thoughts.append(cleaned)
         if action:
             keys = sorted({k for _, ks in action for k in ks})
@@ -805,6 +869,10 @@ class AdvisorCoordinator:
         now = self._clock()
         if manual_requested:
             return "manual_hotkey"
+        if self._pending_retry_reason is not None:
+            if self._retry_after is not None and now < self._retry_after:
+                return None
+            return self._pending_retry_reason
         if self._last_trigger_at is not None and (now - self._last_trigger_at) < self.settings.cooldown_seconds:
             return None
         if self._uncertainty_streak >= self.settings.uncertainty_threshold:
@@ -813,17 +881,51 @@ class AdvisorCoordinator:
             return "repeated_thought"
         if self._difficulty_streak >= self.settings.difficulty_threshold:
             return "thought_difficulty"
+        regress_turns = sum(1 for hits in self._regress_window if hits)
+        if regress_turns >= 3:
+            return "loop_regression"
+        periodic_turns = sum(1 for hit in self._periodic_window if hit)
+        if periodic_turns >= 3:
+            return "periodic_loop"
         return None
 
     def mark_triggered(self, reason: str | None = None):
         self._last_trigger_at = self._clock()
-        if reason == "thought_uncertainty":
+        retrying = self._pending_retry_reason is not None and reason == self._pending_retry_reason
+        prev_retry_signals = self._pending_retry_signals
+        self._retry_after = None
+        self._pending_retry_reason = None
+        self._pending_retry_signals = ()
+
+        if reason == "thought_uncertainty" and self._uncertainty_signals:
             self.last_trigger_signals = tuple(self._uncertainty_signals[:8])
-        elif reason == "thought_difficulty":
+        elif reason == "thought_difficulty" and self._difficulty_signals:
             self.last_trigger_signals = tuple(self._difficulty_signals[:8])
+        elif reason == "loop_regression" and any(self._regress_window):
+            uniq: list[str] = []
+            for hits in self._regress_window:
+                for h in hits:
+                    if h not in uniq:
+                        uniq.append(h)
+            self.last_trigger_signals = tuple(uniq[:8])
+        elif retrying and prev_retry_signals:
+            self.last_trigger_signals = prev_retry_signals
         else:
             self.last_trigger_signals = ()
         self._clear_streaks()
+
+    def mark_request_failed(self, reason: str | None = None) -> float:
+        """Use a shorter backoff and preserve stuck state when an API call fails (e.g. HTTP 429/502)."""
+        self._consecutive_failures += 1
+        backoff = min(self.settings.cooldown_seconds, 8.0 * (2 ** min(self._consecutive_failures - 1, 2)))
+        self._retry_after = self._clock() + backoff
+        if reason and reason != "manual_hotkey" and self._consecutive_failures <= 3:
+            self._pending_retry_reason = reason
+            self._pending_retry_signals = self.last_trigger_signals
+        else:
+            self._pending_retry_reason = None
+            self._pending_retry_signals = ()
+        return backoff
 
     def prepare_request(self, reason: str) -> tuple[list[str], str]:
         """Snapshot recent keyframes + context text on the coordinator thread before calling the API."""
@@ -891,5 +993,6 @@ class AdvisorCoordinator:
             self.active_subgoal = advice.subgoal
             self.subgoal_applied_at = now
         self._clear_streaks()
+        self._clear_retry_state()
         new_inst = self.current_instruction
         return new_inst != prev, new_inst

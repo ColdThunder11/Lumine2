@@ -324,6 +324,74 @@ class AdvisorCoordinatorTests(unittest.TestCase):
         self.assertIn("matched cues:", ctx)
         self.assertIn("not sure", ctx.lower())
 
+    def test_interleaved_cliff_fall_respawn_loop_triggers_loop_regression(self):
+        coord, _ = self._make_coordinator()
+        frame = np.full((360, 640, 3), 50, dtype=np.uint8)
+        coord.observe_frame(frame)
+
+        # Interleaved A->B->C->A->B cycle (normal walking thoughts in between must not erase loop memory).
+        coord.observe_step_result("从刚才的入口离开后，我再次掉入了一个类似陷阱的区域，画面黑屏。", None)
+        coord.observe_step_result("回头后，我发现金色指引位于下一层，准备沿楼梯下去。", None)
+        coord.observe_step_result("在尝试前往金色指引位置的过程中，我又掉了一次，画面进入黑屏。", None)
+        self.assertIsNone(coord.should_trigger())
+        coord.observe_step_result("画面已恢复，我发现自己又回到了刚才那片蓝色空间，金色指引在左后方。", None)
+        self.assertEqual(coord.should_trigger(), "loop_regression")
+        coord.mark_triggered("loop_regression")
+        self.assertTrue(any("又掉了" in s or "又回到了刚才" in s for s in coord.last_trigger_signals))
+        _, ctx = coord.prepare_request("loop_regression")
+        self.assertIn("loop_regression", ctx)
+
+    def test_request_failure_uses_short_backoff_and_preserves_stuck_retry(self):
+        coord, now = self._make_coordinator(cooldown_seconds=30.0, difficulty_threshold=3)
+        frame = np.full((360, 640, 3), 50, dtype=np.uint8)
+        coord.observe_frame(frame)
+
+        coord.observe_step_result("来到第一处缺口，发现依旧没有任何互动选项。", None)
+        coord.observe_step_result("来到第二处缺口，仍然没有触发任何剧情。", None)
+        coord.observe_step_result("来到第三处缺口，再次尝试后仍然失败。", None)
+        self.assertEqual(coord.should_trigger(), "thought_difficulty")
+
+        coord.mark_triggered("thought_difficulty")
+        saved_signals = coord.last_trigger_signals
+        self.assertTrue(saved_signals)
+
+        # Simulate upstream HTTP 429 failure -> short 8s backoff instead of full 30s + rebuilding streak.
+        backoff1 = coord.mark_request_failed("thought_difficulty")
+        self.assertEqual(backoff1, 8.0)
+        now[0] += 5.0
+        self.assertIsNone(coord.should_trigger())
+        now[0] += 3.5
+        self.assertEqual(coord.should_trigger(), "thought_difficulty")
+
+        # Retrying preserves the original matched signals, and a 2nd failure backs off to 16s.
+        coord.mark_triggered("thought_difficulty")
+        self.assertEqual(coord.last_trigger_signals, saved_signals)
+        backoff2 = coord.mark_request_failed("thought_difficulty")
+        self.assertEqual(backoff2, 16.0)
+        now[0] += 10.0
+        self.assertIsNone(coord.should_trigger())
+        now[0] += 6.5
+        self.assertEqual(coord.should_trigger(), "thought_difficulty")
+
+        # Once advice succeeds, retry state resets cleanly.
+        coord.mark_triggered("thought_difficulty")
+        coord.apply_advice(AdvisorAdvice(stuck=True, diagnosis="ok", subgoal="去课桌切换幻灯片", resume_main_goal=False))
+        now[0] += 10.0
+        self.assertIsNone(coord.should_trigger())
+
+    def test_periodic_loop_sliding_window_catches_interleaved_puzzle_cycle(self):
+        coord, _ = self._make_coordinator()
+        frame = np.full((360, 640, 3), 50, dtype=np.uint8)
+        coord.observe_frame(frame)
+
+        coord.observe_step_result("前往第一处缺口尝试收集时，我一直按着前进键，似乎自动跑过了太快，直接越过了缺口。我准备回头重新穿过缺口，再靠近墙边的拼图缺口，尝试收集拼图。", None)
+        coord.observe_step_result("来到第一处缺口后，我尝试冲刺穿过缺口，但未能触发任何剧情。看来这道题可能需要以特定顺序互动，或者存在时间窗口，我准备先去最后一处缺口尝试收集。", None)
+        coord.observe_step_result("刚刚前往第一处缺口时，我一直按着前进键，似乎自动跑过了太快，再次越过了缺口。看来不能直接快速跑过去，我准备慢走前往第一处缺口，再靠近墙边的拼图缺口，尝试收集拼图。", None)
+        coord.observe_step_result("刚刚按下冲刺键后，我好像又不小心自动跑过了头，直接越过了缺口。看来不能直接快速跑过去，我准备慢走前往第一处缺口，再靠近墙边的拼图缺口，尝试收集拼图。", None)
+        self.assertIsNone(coord.should_trigger())
+        coord.observe_step_result("我来到第一处缺口，再次尝试互动，但没有触发任何剧情或选项。看来这道题可能需要以特定顺序互动，或者存在时间窗口，我准备先去最后一处缺口尝试收集。", None)
+        self.assertEqual(coord.should_trigger(), "periodic_loop")
+
     def test_ctrl_f11_triggers_advisor_event(self):
         state = {VK_CONTROL: 0, VK_F11: 0}
         with StopController(get_key_state=lambda vk: state.get(vk, 0), poll_interval=0.002,
