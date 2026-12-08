@@ -12,7 +12,8 @@ _GIB = 2**30
 
 
 def estimate_nvfp4_memory(path, *, max_len: int, mtp_len: int, offload_embed: bool,
-                          kv_dtype: str = "fp8", native: bool = True) -> dict:
+                          kv_dtype: str = "fp8", native: bool = True,
+                          kv_init_tokens: int | None = None) -> dict:
     root = Path(path)
     cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
     text = cfg.get("text_config", cfg)
@@ -38,7 +39,8 @@ def estimate_nvfp4_memory(path, *, max_len: int, mtp_len: int, offload_embed: bo
     head_dim = int(text.get("head_dim", hidden // int(text["num_attention_heads"])))
     kv_dtype = kv_dtype.strip().lower()
     # FP8 pools are page-128 padded; the BF16 backend uses the exact capacity.
-    capacity = math.ceil(max_len / 128) * 128 if kv_dtype == "fp8" else max_len
+    kv_tokens = min(max_len, kv_init_tokens) if (kv_init_tokens is not None and kv_dtype == "fp8") else max_len
+    capacity = math.ceil(kv_tokens / 128) * 128 if kv_dtype == "fp8" else max_len
     if kv_dtype not in ("fp8", "bf16"):
         raise ValueError(f"Unsupported NVFP4 KV_CACHE_DTYPE: {kv_dtype!r}")
     kv_element_bytes = 1 if kv_dtype == "fp8" else 2
@@ -81,10 +83,17 @@ class NVFP4MemoryMonitor:
         budget = config.get_float("NVFP4_VRAM_BUDGET_GIB")
         if not math.isfinite(budget) or budget < 0:
             raise ValueError("NVFP4_VRAM_BUDGET_GIB must be finite and >= 0")
+        kv_init = (
+            config.get_int("DYNAMIC_KV_INIT_TOKENS")
+            if (config.get_bool("DYNAMIC_KV_CACHE") and config.get_int("TP_SIZE") == 1)
+            else None
+        )
         estimate = estimate_nvfp4_memory(
             path, max_len=config.get_int("MAX_LEN"), mtp_len=config.get_int("MTP_KV_LEN"),
             offload_embed=config.get_bool("PINNED_EMBED_OFFLOAD"),
-            kv_dtype=config.get_str("KV_CACHE_DTYPE"), native=config.get_str("NVFP4_MODE") == "native")
+            kv_dtype=config.get_str("KV_CACHE_DTYPE"), native=config.get_str("NVFP4_MODE") == "native",
+            kv_init_tokens=kv_init,
+        )
         minimum = estimate["minimum_bytes"]
         if budget and minimum > budget * _GIB:
             raise RuntimeError(f"NVFP4 weights and KV alone need approximately {minimum / _GIB:.2f} GiB, "

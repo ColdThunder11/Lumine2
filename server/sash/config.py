@@ -187,6 +187,20 @@ SETTINGS: tuple[Setting, ...] = (
        "on any GPU: higher precision, twice the KV memory, FlashAttention decode.",
        "注意力层 KV 缓存的数据类型。fp8 使用对应架构的 FP8 布局（SM120 等 GPU 使用分页布局，SM90 使用连续布局）；bf16 在所有 GPU 上使用连续 BF16 键值缓存，精度更高、KV 显存占用加倍，并使用 FlashAttention 解码。",
        choices=("fp8", "bf16")),
+    _s("DYNAMIC_KV_CACHE", "bool", "1", HARDWARE,
+       "Allocate paged FP8 KV cache on demand instead of reserving full MAX_LEN at startup "
+       "(single-GPU paged FP8 only). Starts at DYNAMIC_KV_INIT_TOKENS (default 16K = ~256 MiB vs 2 GiB at 128K), "
+       "grows in DYNAMIC_KV_CHUNK_TOKENS increments without recapturing CUDA Graphs, and shrinks back on reset.",
+       "按需动态分配分页 FP8 KV 缓存，避免启动时一次性占满完整 MAX_LEN（仅单卡分页 FP8 生效）。默认从 16K（~256 MiB，相比 128K 静态预分配立省 ~1.75 GiB）按块自动扩容，无需重捕 CUDA Graph，并在重置会话时自动回收显存。",
+       custom=True),
+    _s("DYNAMIC_KV_INIT_TOKENS", "int", "16384", HARDWARE,
+       "Initial token capacity allocated when DYNAMIC_KV_CACHE=1 (rounded up to a multiple of 128).",
+       "开启 DYNAMIC_KV_CACHE=1 时的初始 KV 容量（单位 token，向上取整至 128 的倍数）。",
+       advanced=True, custom=True),
+    _s("DYNAMIC_KV_CHUNK_TOKENS", "int", "16384", HARDWARE,
+       "Growth/shrink granularity in tokens when DYNAMIC_KV_CACHE=1 (rounded up to a multiple of 128).",
+       "开启 DYNAMIC_KV_CACHE=1 时的动态扩缩容步长（单位 token，向上取整至 128 的倍数）。",
+       advanced=True, custom=True),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper), fa2, or portable (PyTorch SDPA / Triton). Default: portable on ROCm, fa3 on SM90, fa2 elsewhere (portable if flash-attn is absent).",
        "预填充注意力后端，可选 fa3（Hopper）、fa2 或 portable（PyTorch SDPA / Triton）。默认在 ROCm 上使用 portable，在 SM90 上使用 fa3，在其他 GPU 上使用 fa2（未安装 flash-attn 时回退为 portable）。",
@@ -337,6 +351,10 @@ def validate(environ=None) -> None:
         raise ValueError("NVFP4_VRAM_BUDGET_GIB must be nonnegative (0 disables the budget check)")
     if get_int("PREFILL_CHUNK", environ=environ) <= 0:
         raise ValueError("PREFILL_CHUNK must be positive")
+    if get_int("DYNAMIC_KV_INIT_TOKENS", environ=environ) <= 0:
+        raise ValueError("DYNAMIC_KV_INIT_TOKENS must be positive")
+    if get_int("DYNAMIC_KV_CHUNK_TOKENS", environ=environ) <= 0:
+        raise ValueError("DYNAMIC_KV_CHUNK_TOKENS must be positive")
 
 
 # ── defaults ─────────────────────────────────────────────────────────────────

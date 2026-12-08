@@ -13,6 +13,9 @@
 | `PREFILL_CHUNK` | `int` | `2048` | Model（高级） | 每个预填充分块的最大 token 数；减小此值可降低预填充峰值临时显存占用。 |
 | `NVFP4_MODE` | `native` \| `reference` | `native` | Kernels & Hardware | NVFP4 检查点执行模式：`native` 要求 SM120 架构及原生 cuBLASLt/CUTLASS NVFP4 内核；`reference` 显式选择较慢的 W4A16 反量化参考路径（用于调试或非 SM120 验证）。 |
 | `NVFP4_DECODE_W4A16` | `bool` | `1` | Kernels & Hardware | **默认开启**。在 `NVFP4_MODE=native` 下，Decode 阶段（`M <= 16`）自动走直接读取 swizzled scale 的高速 Split-K W4A16 GEMV（Prefill 仍保持 SM120 原生 W4A4）。零额外显存、兼容 CUDA Graph，消除解码期 4-bit 激活误差并在 RTX 5070 Ti 上比 W4A4 解码快 **2.6×–3.2×**（可设 `0` 退回纯 W4A4 解码）。 |
+| `DYNAMIC_KV_CACHE` | `bool` | `1` | Kernels & Hardware | **默认开启**（仅单卡分页 FP8 生效）。按需动态分配分页 FP8 KV 缓存：启动时仅分配 `DYNAMIC_KV_INIT_TOKENS`（默认 16K ≈ **256 MiB**，相比 128K 静态预分配立省 **~1.75 GiB**），运行中按 `DYNAMIC_KV_CHUNK_TOKENS`（默认 16K）无缝扩容且通过固定地址指针盒保持 **CUDA Graph 零重捕**，会话重置或大幅淘汰时自动缩容归还显存（可设 `0` 恢复全量预分配）。 |
+| `DYNAMIC_KV_INIT_TOKENS` | `int` | `16384` | Kernels & Hardware（高级） | 开启 `DYNAMIC_KV_CACHE=1` 时的初始 KV 缓存容量（向上对齐至 128 的倍数）。 |
+| `DYNAMIC_KV_CHUNK_TOKENS` | `int` | `16384` | Kernels & Hardware（高级） | 开启 `DYNAMIC_KV_CACHE=1` 时的单次扩容步长（向上对齐至 128 的倍数；缩容采用 2 倍步长迟滞避免抖动）。 |
 | `NVFP4_VRAM_BUDGET_GIB` | `float` | `0` | Kernels & Hardware | 可选的 NVFP4 服务端显存预算检查上限（单位 GiB）；`0` 表示关闭限制。仅在预热后校验服务端占用，不会为游戏预留显存。 |
 | `PINNED_VIT_OFFLOAD` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭**。开启（`1`）后，将 ViT 各层及 merger 大权重矩阵驻留在锁页主机内存中，在图像预填充期间通过独立 copy stream 与 2-slot GPU 双缓冲按层流式加载（Qwen3.5-9B 约省 **~400 MiB** 显存，输出比特等价，开启时自动跳过 ViT CUDA Graph）。 |
 | `MIXED_LM_HEAD` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭**。开启（`1`）后，将高频与动作词表（`draft_ids ∪ reason_draft_ids`，9B 默认 65,536 行）保留为精确 **FP8**，其余冷门词表行在加载时分块量化为 **group-16 NVFP4**（9B 默认约省 **~312 MiB**，配合 `REASONING_DRAFT_VOCAB=0` 约省 **~416 MiB**）。单卡 FP8 生效，完整兼容 CUDA Graph 与 `ACTION_GRAMMAR` 稀疏动作头。 |

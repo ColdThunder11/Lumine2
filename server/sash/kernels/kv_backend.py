@@ -56,6 +56,14 @@ class KVCacheBackend:
             kc.zero_()
             vc.zero_()
 
+    def ensure_capacity(self, ex, needed_tokens: int) -> None:
+        """Ensure backing KV storage covers at least `needed_tokens` (no-op for static pools)."""
+        return None
+
+    def on_reset(self, ex) -> None:
+        """Hook called by Executor.reset() to release excess dynamic KV pages if any."""
+        return None
+
     def prefill_attn(
         self, ex, layer_idx: int, q: torch.Tensor, k_new: torch.Tensor,
         v_new: torch.Tensor, kv_start: int,
@@ -214,6 +222,10 @@ class PagedFP8Backend(KVCacheBackend):
         kv_heads: int,
         head_dim: int,
         dtype: torch.dtype,
+        *,
+        dynamic: bool = False,
+        init_tokens: int = 16384,
+        chunk_tokens: int = 16384,
     ):
         super().__init__(arch, q_heads, kv_heads, head_dim, dtype)
         if arch.is_sm120:
@@ -225,6 +237,20 @@ class PagedFP8Backend(KVCacheBackend):
             and (head_dim & (head_dim - 1)) == 0
         )
         self.triton_prefill_use_fp8_dot = arch.supports_fp8_mm
+        self.dynamic = bool(dynamic)
+        self._req_init_tokens = max(128, int(init_tokens))
+        self._req_chunk_tokens = max(128, int(chunk_tokens))
+        self._init_cap_tokens = 0
+        self._chunk_tokens = 16384
+        self._cur_cap_tokens = 0
+
+    @staticmethod
+    def _align_cap(tokens: int, max_seq_len: int) -> int:
+        from sash.kernels import paged_kv as _pkv
+        page = _pkv.PAGE_SIZE
+        aligned = ((max(tokens, page) + page - 1) // page) * page
+        max_aligned = ((max_seq_len + page - 1) // page) * page
+        return min(aligned, max_aligned)
 
     def init_executor_state(self, ex, max_seq_len: int, device) -> None:
         from sash.kernels import paged_kv as _pkv
@@ -242,17 +268,119 @@ class PagedFP8Backend(KVCacheBackend):
         ex._pf_o_scratch = None
         ex._pf_lse_scratch = None
         ex._dec_fi = None
+        if self.dynamic:
+            ex._kv_ptr_boxes = {
+                layer_idx: torch.tensor([kc.data_ptr(), vc.data_ptr()], dtype=torch.int64, device=device)
+                for layer_idx, (kc, vc) in ex.kv.items()
+            }
+            cur_mb = sum(kc.numel() + vc.numel() for kc, vc in ex.kv.values()) / (1024 * 1024)
+            max_mb = (len(ex.kv) * 2 * max_seq_len * self.kv_heads * self.head_dim) / (1024 * 1024)
+            print(
+                f"[kv] dynamic on-demand paged FP8 enabled: init={self._cur_cap_tokens} / "
+                f"max={max_seq_len} tokens, chunk={self._chunk_tokens} "
+                f"({cur_mb:.0f} MiB / {max_mb:.0f} MiB max; ~{max_mb - cur_mb:.0f} MiB saved at startup)",
+                flush=True,
+            )
 
     def alloc(self, max_seq_len: int, device) -> list[torch.Tensor]:
         from sash.kernels import paged_kv as _pkv
 
         self.max_seq_len = max_seq_len
+        if self.dynamic:
+            self._chunk_tokens = self._align_cap(self._req_chunk_tokens, max_seq_len)
+            self._init_cap_tokens = self._align_cap(min(self._req_init_tokens, max_seq_len), max_seq_len)
+            self._cur_cap_tokens = self._init_cap_tokens
+            alloc_len = self._init_cap_tokens
+        else:
+            self._cur_cap_tokens = max_seq_len
+            alloc_len = max_seq_len
         return [
-            _pkv.alloc_paged_pool(max_seq_len, self.kv_heads, self.head_dim,
+            _pkv.alloc_paged_pool(alloc_len, self.kv_heads, self.head_dim,
                                   torch.float8_e4m3fn, device),
-            _pkv.alloc_paged_pool(max_seq_len, self.kv_heads, self.head_dim,
+            _pkv.alloc_paged_pool(alloc_len, self.kv_heads, self.head_dim,
                                   torch.float8_e4m3fn, device),
         ]
+
+    def _resize_pools(self, ex, target_tokens: int, *, copy_pages: int) -> None:
+        from sash.kernels import paged_kv as _pkv
+
+        if not ex.kv:
+            self._cur_cap_tokens = target_tokens
+            return
+        first_kc = next(iter(ex.kv.values()))[0]
+        dev = first_kc.device
+        if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"Dynamic KV pool resize to {target_tokens} tokens cannot run inside CUDA Graph capture; "
+                "call kv_backend.ensure_capacity() before graph replay"
+            )
+        old_cap = self._cur_cap_tokens
+        # Reallocate one tensor at a time (K then V per layer) so peak temporary VRAM is only 1 tensor.
+        for layer_idx in sorted(ex.kv):
+            pair = ex.kv[layer_idx]
+            for slot in (0, 1):
+                old_t = pair[slot]
+                new_t = _pkv.alloc_paged_pool(
+                    target_tokens, self.kv_heads, self.head_dim, torch.float8_e4m3fn, dev
+                )
+                if copy_pages > 0:
+                    n_copy = min(copy_pages, old_t.shape[0], new_t.shape[0])
+                    new_t[:n_copy].copy_(old_t[:n_copy])
+                pair[slot] = new_t
+                del old_t
+            if hasattr(ex, "_kv_ptr_boxes") and layer_idx in ex._kv_ptr_boxes:
+                ptrs = torch.tensor([pair[0].data_ptr(), pair[1].data_ptr()], dtype=torch.int64, device=dev)
+                ex._kv_ptr_boxes[layer_idx].copy_(ptrs)
+        if hasattr(ex, "_paged_slide_ptrs"):
+            del ex._paged_slide_ptrs
+        self._cur_cap_tokens = target_tokens
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        cur_mb = sum(kc.numel() + vc.numel() for kc, vc in ex.kv.values()) / (1024 * 1024)
+        max_mb = (len(ex.kv) * 2 * self.max_seq_len * self.kv_heads * self.head_dim) / (1024 * 1024)
+        verb = "grew" if target_tokens > old_cap else "shrank"
+        print(
+            f"[kv] dynamic paged FP8 pool {verb}: {old_cap} -> {target_tokens} tokens "
+            f"({cur_mb:.0f} MiB / {max_mb:.0f} MiB max)",
+            flush=True,
+        )
+
+    def ensure_capacity(self, ex, needed_tokens: int) -> None:
+        if (not self.dynamic) or needed_tokens <= self._cur_cap_tokens:
+            return
+        from sash.kernels import paged_kv as _pkv
+        if needed_tokens > self.max_seq_len:
+            needed_tokens = self.max_seq_len
+        chunk = self._chunk_tokens
+        chunks = (needed_tokens + chunk - 1) // chunk
+        target = self._align_cap(max(self._init_cap_tokens, chunks * chunk), self.max_seq_len)
+        if target <= self._cur_cap_tokens:
+            return
+        old_pages = self._cur_cap_tokens // _pkv.PAGE_SIZE
+        self._resize_pools(ex, target, copy_pages=old_pages)
+
+    def shrink_if_needed(self, ex, live_tokens: int, *, force_init: bool = False) -> None:
+        if not self.dynamic:
+            return
+        from sash.kernels import paged_kv as _pkv
+        if force_init:
+            target = self._init_cap_tokens
+            if target < self._cur_cap_tokens:
+                self._resize_pools(ex, target, copy_pages=0)
+            return
+        chunk = self._chunk_tokens
+        keep_floor = max(live_tokens, self._init_cap_tokens)
+        # 2-chunk hysteresis prevents oscillation around chunk boundaries during sliding-window eviction.
+        if self._cur_cap_tokens - keep_floor < 2 * chunk:
+            return
+        chunks = (keep_floor + chunk - 1) // chunk
+        target = self._align_cap(max(self._init_cap_tokens, chunks * chunk), self.max_seq_len)
+        if target < self._cur_cap_tokens:
+            keep_pages = (live_tokens + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE
+            self._resize_pools(ex, target, copy_pages=keep_pages)
+
+    def on_reset(self, ex) -> None:
+        self.shrink_if_needed(ex, 0, force_init=True)
 
     def prefill_attn(
         self, ex, layer_idx: int, q: torch.Tensor, k_new: torch.Tensor,
@@ -261,10 +389,10 @@ class PagedFP8Backend(KVCacheBackend):
         from sash.kernels import paged_kv as _pkv
         from sash.kernels.attention_backend import flash_attn_func
 
-        kc, vc = ex.kv[layer_idx]
         T = q.shape[1]
         end = kv_start + T
         if layer_idx == ex.kv_first_attn:
+            self.ensure_capacity(ex, end + 64)
             ex._pf_fi = _pkv._tok_flat(kv_start, T, self.kv_heads, _pkv.PAGE_SIZE, k_new.device)
             ex._pf_cu_q[1] = T
             ex.kv_seqlens.fill_(end)
@@ -279,6 +407,7 @@ class PagedFP8Backend(KVCacheBackend):
                     [[pts[c], pts[c + 1]] for c in range(len(pts) - 1)],
                     dtype=torch.int32, device=k_new.device,
                 )
+        kc, vc = ex.kv[layer_idx]
         _pkv.paged_append(kc, None, k_new[0].to(torch.float8_e4m3fn), fi=ex._pf_fi)
         _pkv.paged_append(vc, None, v_new[0].to(torch.float8_e4m3fn), fi=ex._pf_fi)
         if self.uses_sm120_prefill:
@@ -293,7 +422,7 @@ class PagedFP8Backend(KVCacheBackend):
             o = ex._pf_o_scratch[:need]
             lse = ex._pf_lse_scratch[:need]
             ex._sm120_paged_prefill(
-                qf, kc, vc, o, block_tables=ex.kv_block_tables,
+                qf, kc, vc, o, block_tables=ex.kv_block_tables[:, :kc.shape[0]],
                 seqlens_kv=ex.kv_seqlens, cu_seqlens_q=ex._pf_cu_q, is_causal=True,
                 sm_scale=self.sm_scale, max_seqlen_q=T, kv_tile_ranges=ex._pf_ranges, lse=lse,
             )
@@ -312,6 +441,12 @@ class PagedFP8Backend(KVCacheBackend):
     ) -> torch.Tensor:
         from sash.kernels import paged_kv as _pkv
 
+        if self.dynamic:
+            ptr_box = ex._kv_ptr_boxes[layer_idx]
+            _pkv.paged_append_kv_ptr(ptr_box, kv_len_dev, k_new[0], v_new[0], self.kv_heads)
+            return _pkv.fused_decode_attn_fp8_paged_ptr(
+                q, ptr_box, kv_len_dev, self.kv_heads, self.sm_scale, nsplit=self.nsplit,
+            )
         kc, vc = ex.kv[layer_idx]
         T = q.shape[1]
         if layer_idx == ex.kv_first_attn:
@@ -327,7 +462,10 @@ class PagedFP8Backend(KVCacheBackend):
     ) -> None:
         from sash.kernels import paged_kv as _pkv
 
+        self.ensure_capacity(ex, seq)
         _pkv.paged_slide_all(ex, offset, seq, drop_len, rope_count)
+        if drop_len > 0:
+            self.shrink_if_needed(ex, seq - drop_len)
 
     def snapshot_state(self, ex, seq_len: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
         from sash.kernels import paged_kv as _pkv
@@ -343,6 +481,8 @@ class PagedFP8Backend(KVCacheBackend):
     def restore_state(self, ex, snap: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
         from sash.kernels import paged_kv as _pkv
 
+        if snap:
+            self.ensure_capacity(ex, int(snap[0][0].shape[1]))
         for (kc, vc), (k_bytes, v_bytes) in zip((ex.kv[i] for i in sorted(ex.kv)), snap):
             n = k_bytes.shape[1]
             fi = _pkv._tok_flat(0, n, self.kv_heads, _pkv.PAGE_SIZE, kc.device)
@@ -461,7 +601,8 @@ KV_CACHE_DTYPES = ("fp8", "bf16")
 
 def make_kv_backend(
     arch: ArchProfile, q_heads: int, kv_heads: int, head_dim: int, dtype: torch.dtype,
-    kv_cache_dtype: str = "fp8",
+    kv_cache_dtype: str = "fp8", *, dynamic_kv: bool = False,
+    dynamic_init_tokens: int = 16384, dynamic_chunk_tokens: int = 16384,
 ) -> KVCacheBackend:
     """FP8 picks the architecture's FP8 layout; bf16 (or SM8x Ampere) uses ContigBF16Backend."""
     if kv_cache_dtype not in KV_CACHE_DTYPES:
@@ -470,4 +611,7 @@ def make_kv_backend(
         return ContigBF16Backend(arch, q_heads, kv_heads, head_dim, dtype)
     if arch.kv_backend_kind == "sm90_contig_fp8_vt":
         return SM90ContigFP8VTBackend(arch, q_heads, kv_heads, head_dim, dtype)
-    return PagedFP8Backend(arch, q_heads, kv_heads, head_dim, dtype)
+    return PagedFP8Backend(
+        arch, q_heads, kv_heads, head_dim, dtype,
+        dynamic=dynamic_kv, init_tokens=dynamic_init_tokens, chunk_tokens=dynamic_chunk_tokens,
+    )

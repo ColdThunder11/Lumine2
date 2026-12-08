@@ -106,6 +106,43 @@ def paged_scatter_tokens(pool, offset, data, page=PAGE_SIZE):
         flat.index_copy_(0, fi, src)
 
 
+@triton.jit
+def _paged_append_kv_ptr_kernel(
+    PTR_BOX, KVSEQ, K_NEW, V_NEW,
+    sk_t, sk_h, sv_t, sv_h,
+    S_PAGE, S_HEAD, S_TOK,
+    D: tl.constexpr, PAGE: tl.constexpr,
+):
+    """Graph-safe fused FP8 K+V append reading live pool pointers from a fixed int64[2] box."""
+    t = tl.program_id(0)
+    h = tl.program_id(1)
+    kc = tl.load(PTR_BOX + 0).to(tl.pointer_type(tl.float8e4nv))
+    vc = tl.load(PTR_BOX + 1).to(tl.pointer_type(tl.float8e4nv))
+    tok = tl.load(KVSEQ).to(tl.int64) + t.to(tl.int64)
+    pg = tok // PAGE
+    off = tok % PAGE
+    d = tl.arange(0, D)
+    dst_off = pg * S_PAGE + h.to(tl.int64) * S_HEAD + off * S_TOK + d.to(tl.int64)
+    k_val = tl.load(K_NEW + t.to(tl.int64) * sk_t + h.to(tl.int64) * sk_h + d.to(tl.int64)).to(tl.float32)
+    v_val = tl.load(V_NEW + t.to(tl.int64) * sv_t + h.to(tl.int64) * sv_h + d.to(tl.int64)).to(tl.float32)
+    k_fp8 = tl.clamp(k_val, -448.0, 448.0).to(tl.float8e4nv)
+    v_fp8 = tl.clamp(v_val, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(kc + dst_off, k_fp8)
+    tl.store(vc + dst_off, v_fp8)
+
+
+def paged_append_kv_ptr(ptr_box, kv_seq, k_new, v_new, n_kv_heads, page=PAGE_SIZE):
+    """Fused graph-safe FP8 K+V append through fixed-address int64[2] pool pointer box."""
+    T, KVH, D = k_new.shape
+    s_page = n_kv_heads * page * D
+    s_head = page * D
+    _paged_append_kv_ptr_kernel[(T, KVH)](
+        ptr_box, kv_seq, k_new, v_new,
+        k_new.stride(0), k_new.stride(1), v_new.stride(0), v_new.stride(1),
+        s_page, s_head, D, D=D, PAGE=page, num_warps=4,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Decode attention (paged read)
 # ---------------------------------------------------------------------------
@@ -186,6 +223,95 @@ def fused_decode_attn_fp8_paged(q, kpool, vpool, kv_seq, n_kv_heads, scale,
         # Hopper BF16 dot requires at least 16 rows; mask padding for T=1.
         SCALE=scale, T=T, G=G, M=M, D=D, BLOCK_M=max(16, triton.next_power_of_2(M)),
         BLOCK_N=block_n, NSPLIT=nsplit, PAGE=PAGE,
+        num_warps=4, num_stages=2)
+    _decode_attn_combine_kernel[(n_kv_heads, M)](
+        part, lse, out,
+        part.stride(0), part.stride(1), part.stride(2), lse.stride(0), lse.stride(1),
+        out.stride(1), out.stride(2),
+        G=G, M=M, D=D, NSPLIT=nsplit, num_warps=4)
+    return out
+
+
+@triton.jit
+def _decode_attn_split_kernel_fp8_paged_ptr(
+    Q, PTR_BOX, KVSEQ, OPART, OLSE,
+    sq_m, sq_h, skc_pg, skc_h, skc_t, svc_pg, svc_h, svc_t,
+    sp_s, sp_h, sp_m, sl_s, sl_h, SCALE,
+    T: tl.constexpr, G: tl.constexpr, M: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr, NSPLIT: tl.constexpr, PAGE: tl.constexpr,
+):
+    """Graph-safe paged FP8 decode attention dereferencing live K/V pool pointers from PTR_BOX."""
+    h  = tl.program_id(0)
+    sp = tl.program_id(1)
+    KC = tl.load(PTR_BOX + 0).to(tl.pointer_type(tl.float8e4nv))
+    VC = tl.load(PTR_BOX + 1).to(tl.pointer_type(tl.float8e4nv))
+    kv = tl.load(KVSEQ).to(tl.int32)
+    total = kv + T
+    nblk = tl.cdiv(total, BLOCK_N)
+    per  = tl.cdiv(nblk, NSPLIT)
+    b0   = sp * per
+    b1   = tl.minimum(b0 + per, nblk)
+    m_idx = tl.arange(0, BLOCK_M)
+    d     = tl.arange(0, D)
+    offn  = tl.arange(0, BLOCK_N)
+    tpos  = m_idx // G
+    q = tl.load(Q + m_idx[:, None] * sq_m + h * sq_h + d[None, :],
+                mask=(m_idx < M)[:, None], other=0.0)
+    acc = tl.zeros([BLOCK_M, D], dtype=tl.float32)
+    m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    for b in range(b0, b1):
+        key  = b * BLOCK_N + offn
+        page = (key // PAGE).to(tl.int64)
+        off  = (key % PAGE).to(tl.int64)
+        valid = key[None, :] <= (kv + tpos)[:, None]
+        kt = tl.load(KC + page[None, :] * skc_pg + h.to(tl.int64) * skc_h + off[None, :] * skc_t + d[:, None].to(tl.int64),
+                     mask=(key < total)[None, :], other=0.0).to(tl.bfloat16)
+        s  = tl.dot(q, kt) * SCALE
+        s  = tl.where(valid, s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
+        p     = tl.exp(s - m_new[:, None])
+        p     = tl.where(valid, p, 0.0)
+        v = tl.load(VC + page[:, None] * svc_pg + h.to(tl.int64) * svc_h + off[:, None] * svc_t + d[None, :].to(tl.int64),
+                    mask=(key < total)[:, None], other=0.0).to(tl.bfloat16)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        m_i = m_new
+    empty = l_i == 0.0
+    out   = tl.where(empty[:, None], 0.0, acc / tl.where(empty, 1.0, l_i)[:, None])
+    lse   = tl.where(empty, float("-inf"), m_i + tl.log(tl.where(empty, 1.0, l_i)))
+    tl.store(OPART + sp * sp_s + h * sp_h + m_idx[:, None] * sp_m + d[None, :], out,
+             mask=(m_idx < M)[:, None])
+    tl.store(OLSE  + sp * sl_s + h * sl_h + m_idx, lse, mask=m_idx < M)
+
+
+def fused_decode_attn_fp8_paged_ptr(q, ptr_box, kv_seq, n_kv_heads, scale,
+                                    page=PAGE_SIZE, nsplit=32, block_n=64, _ws={}):
+    """Graph-safe paged FP8 decode attention using fixed-address int64[2] pool pointer box."""
+    _, T, QH, D = q.shape
+    G = QH // n_kv_heads
+    M = T * G
+    qp = (q.view(1, T, n_kv_heads, G, D).permute(0, 1, 3, 2, 4)
+           .reshape(M, n_kv_heads, D).contiguous())
+    key = (nsplit, n_kv_heads, M, D, q.device)
+    ws = _ws.get(key)
+    if ws is None:
+        ws = (torch.empty(nsplit, n_kv_heads, M, D, dtype=torch.float32, device=q.device),
+              torch.empty(nsplit, n_kv_heads, M,    dtype=torch.float32, device=q.device))
+        _ws[key] = ws
+    part, lse = ws
+    out = torch.empty_like(q)
+    s_page = n_kv_heads * page * D
+    s_head = page * D
+    _decode_attn_split_kernel_fp8_paged_ptr[(n_kv_heads, nsplit)](
+        qp, ptr_box, kv_seq, part, lse,
+        qp.stride(0), qp.stride(1),
+        s_page, s_head, D,
+        s_page, s_head, D,
+        part.stride(0), part.stride(1), part.stride(2), lse.stride(0), lse.stride(1),
+        SCALE=scale, T=T, G=G, M=M, D=D, BLOCK_M=max(16, triton.next_power_of_2(M)),
+        BLOCK_N=block_n, NSPLIT=nsplit, PAGE=page,
         num_warps=4, num_stages=2)
     _decode_attn_combine_kernel[(n_kv_heads, M)](
         part, lse, out,

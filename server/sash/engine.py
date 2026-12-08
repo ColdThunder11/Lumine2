@@ -2083,8 +2083,13 @@ class GraphExecutor:
         self.spec_counter = torch.zeros((), dtype=torch.int64, device=DEVICE)
         begin_sampling_request(self.spec_seed, self.spec_counter)
         self.arch = get_arch_profile(DEVICE, kv_heads=LOCAL_KV_HEADS)
-        self.kv_backend = make_kv_backend(self.arch, LOCAL_Q_HEADS, LOCAL_KV_HEADS, HEAD_DIM, DTYPE,
-                                          config.get_str("KV_CACHE_DTYPE"))
+        self.kv_backend = make_kv_backend(
+            self.arch, LOCAL_Q_HEADS, LOCAL_KV_HEADS, HEAD_DIM, DTYPE,
+            config.get_str("KV_CACHE_DTYPE"),
+            dynamic_kv=(config.get_bool("DYNAMIC_KV_CACHE") and TP_SIZE == 1),
+            dynamic_init_tokens=config.get_int("DYNAMIC_KV_INIT_TOKENS"),
+            dynamic_chunk_tokens=config.get_int("DYNAMIC_KV_CHUNK_TOKENS"),
+        )
         self._sm_count = self.arch.sm_count
         self._use_sm120_prefill = self.kv_backend.uses_sm120_prefill
         self._use_sm90_fa3_kv = self.kv_backend.is_sm90_contig_fp8
@@ -2199,6 +2204,7 @@ class GraphExecutor:
             self._pf_ranges = None
         self.stream_copy.synchronize()           # drain any pending async copies first
         self.kv_seq.zero_()
+        self.kv_backend.on_reset(self)
         for conv, rec_in, *_ in self.dn.values():
             conv.zero_()
             rec_in.zero_()
@@ -2878,6 +2884,7 @@ class GraphExecutor:
 
     def decode_step_spec4(self, req, confirm_id, draft_id):
         """T=4 speculative decode: 3 drafts (or 2 in reasoning if MTP_REASONING_HOPS=2), emits 1–4 tokens."""
+        self.kv_backend.ensure_capacity(self, req.pos + 8)
         draft_id = self._ensure_mtp_prefill(req, confirm_id, draft_id)
         use_r2 = (
             getattr(self, "mtp_reasoning_hops", 3) == 2
