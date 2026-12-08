@@ -22,6 +22,7 @@ import numpy as np
 
 from lumine2_client.env import windows_input as inputs
 from lumine2_client.env.action_continuity import Observation
+from lumine2_client.env.elevation import assert_privilege_for_pid
 from lumine2_client.env.mouse_mapping import MouseMapper, parse_mouse_scale
 from lumine2_client.env.post_message import INPUT_METHODS, PostMessageInput
 from lumine2_client.env.window_capture import (
@@ -109,6 +110,92 @@ class ActionTimer:
                     raise ctypes.WinError(ctypes.get_last_error())
                 self._handle = None
             self._closed = True
+
+
+def _bring_window_to_foreground(hwnd: int) -> None:
+    """Reliably restore and bring a target window to foreground across Windows foreground lock."""
+    import win32con
+    import win32gui
+    import win32process
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    else:
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+
+    try:
+        user32.AllowSetForegroundWindow(wintypes.DWORD(0xFFFFFFFF))
+    except Exception:
+        pass
+
+    fg_hwnd = win32gui.GetForegroundWindow()
+    cur_tid = int(kernel32.GetCurrentThreadId())
+    target_tid, _ = win32process.GetWindowThreadProcessId(hwnd)
+    fg_tid = win32process.GetWindowThreadProcessId(fg_hwnd)[0] if fg_hwnd else 0
+
+    attached_fg = False
+    attached_target = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+            attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+
+        flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+        try:
+            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+            win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+        except Exception:
+            pass
+        try:
+            win32gui.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        try:
+            user32.SwitchToThisWindow(wintypes.HWND(hwnd), True)
+        except Exception:
+            pass
+    finally:
+        if attached_target:
+            try:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            except Exception:
+                pass
+        if attached_fg:
+            try:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                pass
+
+
+def _env_input_suppressed(env) -> bool:
+    pause_ev = getattr(env, "pause_event", None)
+    if pause_ev is not None and pause_ev.is_set():
+        return True
+    guard = getattr(env, "input_guard", None)
+    return bool(guard is not None and guard.is_paused())
+
+
+def _env_wait_slice(env, seconds: float) -> None:
+    """Sleep for the slice duration, breaking within ~5ms if user input takes over."""
+    if seconds <= 0:
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        env._check_stop()
+        if _env_input_suppressed(env):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        env._wait(min(0.005, remaining))
 
 
 class GeneralGameEnv(gym.Env):
@@ -412,12 +499,14 @@ class GeneralGameEnv(gym.Env):
         self._execute_no_op_action()
         if self.process_name:
             self._attach_game()
+            assert_privilege_for_pid(self.game_pid, process_name=self.process_name)
             self.refocus_game_window()
         import win32gui
         import win32process
         if not self.process_name:
             self.game_hwnd = win32gui.GetForegroundWindow()
             _, self.game_pid = win32process.GetWindowThreadProcessId(self.game_hwnd)
+            assert_privilege_for_pid(self.game_pid, process_name=win32gui.GetWindowText(self.game_hwnd) or None)
         self._bind_input_window()
         if self.capture_method == "window":
             self._start_window_capture()
@@ -513,22 +602,34 @@ class GeneralGameEnv(gym.Env):
                 # Input is posted to the window, so its foreground state does not matter.
                 return self._check_background_window()
             if win32gui.GetForegroundWindow() != self.game_hwnd:
-                if win32gui.IsIconic(self.game_hwnd):
-                    import win32con
-                    win32gui.ShowWindow(self.game_hwnd, win32con.SW_RESTORE)
                 focus_error = None
                 try:
-                    win32gui.SetForegroundWindow(self.game_hwnd)
-                except pywintypes.error as exc:
-                    # Windows may deny foreground activation even for a valid HWND.
+                    _bring_window_to_foreground(self.game_hwnd)
+                except (pywintypes.error, OSError) as exc:
                     focus_error = exc
                 # Activation of another thread's window is asynchronous. Do not
                 # interpret an immediate foreground check as a failed request.
                 if self._wait_for_game_focus(2):
+                    if self.capture_method == "monitor":
+                        with self.frame_lock:
+                            self.frame_buffer = None
+                    return True
+                # Retry once more with full foreground escalation before prompting operator.
+                try:
+                    _bring_window_to_foreground(self.game_hwnd)
+                except (pywintypes.error, OSError) as exc:
+                    focus_error = exc
+                if self._wait_for_game_focus(1):
+                    if self.capture_method == "monitor":
+                        with self.frame_lock:
+                            self.frame_buffer = None
                     return True
                 print("Could not focus the game automatically; switch to it within 10s "
                       "with Alt+Tab or a click. (Ctrl+C stops)", flush=True)
                 if self._wait_for_game_focus(10):
+                    if self.capture_method == "monitor":
+                        with self.frame_lock:
+                            self.frame_buffer = None
                     return True
                 foreground = win32gui.GetForegroundWindow()
                 raise RuntimeError(
@@ -543,6 +644,8 @@ class GeneralGameEnv(gym.Env):
     def _assert_game_focus(self):
         """Allow ten seconds to switch back, with held inputs released."""
         self._check_stop()
+        if _env_input_suppressed(self):
+            return False
         if self.game_hwnd:
             import win32gui
             if not win32gui.IsWindow(self.game_hwnd):
@@ -554,14 +657,22 @@ class GeneralGameEnv(gym.Env):
                 started = time.monotonic()
                 while True:
                     self._execute_no_op_action()
+                    if _env_input_suppressed(self):
+                        return False
                     print("Game lost focus; input paused. Switch back within 10s. "
                           "(Ctrl+C stops)", flush=True)
-                    if not self._wait_for_game_focus(10):
+                    if not self._wait_for_game_focus(10, break_on_suppress=True):
+                        if _env_input_suppressed(self):
+                            return False
                         raise RuntimeError("Game focus was lost for 10 seconds; aborting input")
+                    if _env_input_suppressed(self):
+                        return False
                     # Restore even a partly pressed slice before its caller
                     # resumes. Recheck each press in case focus is lost again.
                     for key in held_keys:
                         self._check_stop()
+                        if _env_input_suppressed(self):
+                            return False
                         if (not win32gui.IsWindow(self.game_hwnd) or
                                 win32gui.GetForegroundWindow() != self.game_hwnd):
                             break
@@ -590,11 +701,13 @@ class GeneralGameEnv(gym.Env):
             return True  # Like a focus change: the next observation waits for a frame rendered since.
         return False
 
-    def _wait_for_game_focus(self, timeout):
+    def _wait_for_game_focus(self, timeout, *, break_on_suppress=False):
         import win32gui
         deadline = time.monotonic() + timeout
         while True:
             self._check_stop()
+            if break_on_suppress and _env_input_suppressed(self):
+                return False
             if not win32gui.IsWindow(self.game_hwnd):
                 raise RuntimeError("The selected game window has closed")
             if win32gui.GetForegroundWindow() == self.game_hwnd:
@@ -640,18 +753,21 @@ class GeneralGameEnv(gym.Env):
         """
         retain_inputs = False
         try:
+            if _env_input_suppressed(self):
+                return
             self._assert_game_focus()
             self._executing_realtime = True
-            pause_ev = getattr(self, "pause_event", None)
             for slice_action in action:
-                if pause_ev is not None and pause_ev.is_set():
+                if _env_input_suppressed(self):
                     break
                 self._execute_one_step(slice_action)
+                if _env_input_suppressed(self):
+                    break
                 if on_slice is not None:
                     on_slice(slice_action)
             if on_batch_complete is not None:
                 on_batch_complete()
-            if pause_ev is not None and pause_ev.is_set():
+            if _env_input_suppressed(self):
                 retain_inputs = False
             elif keep_inputs is None:
                 self._check_realtime_input()
@@ -692,19 +808,27 @@ class GeneralGameEnv(gym.Env):
         # Reserve the pause/resume chord for the operator.
         if desired & {"ctrl", "ctrlleft", "ctrlright"}:
             desired.discard("f12")
+        if _env_input_suppressed(self):
+            return
         self._release_keys(self.active_keys - desired)
         # Real-time handoffs preserve held keys/buttons without sending a new
         # down event. Paused callers retain their existing repeat behavior.
         press_keys = desired - self.active_keys if self._executing_realtime else desired
         for key in press_keys:
+            if _env_input_suppressed(self):
+                return
             self._check_realtime_input()
             self.active_keys.add(key)
             self._set_key(key, True)
         x, y, wheel = mouse
+        if _env_input_suppressed(self):
+            return
         self._check_realtime_input()
         if x or y:
             self._move_mouse_mapped(x, y)
         if wheel:
+            if _env_input_suppressed(self):
+                return
             self._check_realtime_input()
             result = self._inputs.scroll(clicks=int(wheel))
             if result is False or result is None:
@@ -713,7 +837,7 @@ class GeneralGameEnv(gym.Env):
         # the batch or squeeze its remaining slices into an expired deadline.
         deadline = (started + self.action_duration
                     + self._focus_wait_seconds - focus_wait_before)
-        self._wait(deadline - time.monotonic())
+        _env_wait_slice(self, deadline - time.monotonic())
 
     def _move_mouse_mapped(self, x, y):
         mapper = getattr(self, "_mouse_mapper", None)
@@ -767,6 +891,11 @@ class GeneralGameEnv(gym.Env):
             raise RuntimeError(f"Failed to release inputs: {', '.join(sorted(failures))}") from next(iter(failures.values()))
 
     def _execute_no_op_action(self):
+        guard = getattr(self, "input_guard", None)
+        user_held = guard.held_env_keys() if (guard is not None and guard.is_paused()) else frozenset()
+        if user_held:
+            # Never synthesize KEYUP for a key/button the user is physically holding right now.
+            self.active_keys.difference_update(user_held)
         self._release_keys(self.active_keys)
 
 

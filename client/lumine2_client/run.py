@@ -6,7 +6,16 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
 
 from lumine2_client.step_log import StepLogger
-from lumine2_client.cli import build_system_prompt, run_evaluation
+from lumine2_client.cli import build_system_prompt, prompt_language, run_evaluation
+
+_HUMAN_TAKEOVER_RESUME_NOTE_ZH = (
+    "[系统提示：刚才已暂停并由人类玩家接管操作了一段时间，当前游戏画面、角色位置、视角或界面状态可能已经发生改变。"
+    "请以当前最新画面为准重新评估局势，再决定接下来的行动。]"
+)
+_HUMAN_TAKEOVER_RESUME_NOTE_EN = (
+    "[System notice: Control was just paused and taken over by a human player temporarily, so the game screen, "
+    "character position, camera, or UI state may have changed. Re-evaluate the situation from this latest frame before acting.]"
+)
 
 
 RETRY_BACKOFF_SECONDS = 0.25
@@ -116,9 +125,32 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
         timing.update(action_finished_at_unix=time.time(), action_finished_monotonic=time.perf_counter())
 
 
+@dataclass
+class RuntimeHooks:
+    """Optional non-blocking callbacks connecting run_loop to external UIs (e.g. Web mode)."""
+
+    on_frame: object = None
+    on_step: object = None
+    on_active_keys: object = None
+    on_pause_change: object = None
+    on_advisor_triggered: object = None
+    on_advisor_event: object = None
+    on_instruction_change: object = None
+    poll_instruction: object = None
+
+
+def _emit_hook(hooks, name, *args, **kwargs):
+    if hooks is None:
+        return None
+    fn = getattr(hooks, name, None)
+    if fn is None:
+        return None
+    return fn(*args, **kwargs)
+
+
 def run_loop(game, model_client, args, fout, *, system_prompt,
              prompt_template=None, reasoning_history_rounds=None,
-             advisor=None, advisor_event=None):
+             advisor=None, advisor_event=None, runtime_hooks=None):
     from lumine2_client.env.action_continuity import ActionContinuity, ContinuitySettings, LatencyEstimate
     from lumine2_client.env.mouse_guard import UserMouseGuard
     from lumine2_client.model.action_protocol import parse_output
@@ -154,6 +186,12 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     recovery_record = None
     retry = RetryBackoff()
     started = time.perf_counter()
+    resume_notice_text = (
+        _HUMAN_TAKEOVER_RESUME_NOTE_EN
+        if prompt_language(getattr(args, "game", "") or "") == "en"
+        else _HUMAN_TAKEOVER_RESUME_NOTE_ZH
+    )
+    pending_resume_note = None
 
     def apply_instruction(new_instruction):
         nonlocal instruction, current_system_prompt
@@ -166,6 +204,28 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             current_system_prompt = system_prompt.replace(args.instruction, new_instruction, 1)
         else:
             current_system_prompt = system_prompt
+        _emit_hook(
+            runtime_hooks,
+            "on_instruction_change",
+            args.instruction,
+            instruction,
+            advisor.active_subgoal if advisor_enabled else None,
+        )
+
+    def apply_pending_base_instruction():
+        new_base = _emit_hook(runtime_hooks, "poll_instruction")
+        if not isinstance(new_base, str):
+            return
+        cleaned = new_base.strip()
+        if not cleaned or cleaned == args.instruction:
+            return
+        args.instruction = cleaned
+        if advisor_enabled:
+            effective = advisor.update_base_instruction(cleaned)
+            apply_instruction(effective)
+        else:
+            apply_instruction(cleaned)
+        print(f"[Instruction] Updated task instruction: {cleaned}", flush=True)
 
     def flush_records():
         # Preserve observation order for history/video readers, including an
@@ -180,9 +240,11 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, requested_at, pending_advisor_log
+        nonlocal requests, requested_at, pending_advisor_log, pending_resume_note
         game._check_stop()
+        apply_pending_base_instruction()
         obs, metadata = game.observe()
+        _emit_hook(runtime_hooks, "on_frame", obs, metadata)
         if advisor_enabled:
             if advisor.observe_frame(obs):
                 apply_instruction(advisor.current_instruction)
@@ -194,10 +256,12 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             obs_meta["advisor_event"] = pending_advisor_log
             pending_advisor_log = None
         observations[requests] = obs_meta
+        note = pending_resume_note
+        pending_resume_note = None
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": current_system_prompt},
-            requests, process_frame, parse_output,
+            requests, process_frame, parse_output, user_note=note,
         )
         requests += 1
         return future
@@ -221,6 +285,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
         active_record.update(action_status="executed",
                              action_completed_at_unix=active_timing["action_finished_at_unix"],
                              action_completed_elapsed_ms=active_record["action_finished_elapsed_ms"])
+        _emit_hook(runtime_hooks, "on_active_keys", sorted(getattr(game, "active_keys", ())))
 
     def collect_response(future):
         thought, action, record = future.result()
@@ -238,12 +303,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
         if advisor_enabled and "error" not in record:
             advisor.observe_step_result(thought, action)
         records.append(record)
+        _emit_hook(runtime_hooks, "on_step", record, action, sorted(getattr(game, "active_keys", ())))
         return thought, action, record
 
+    prev_input_guard = getattr(game, "input_guard", None)
     try:
         model_client.reset()
         game.reset()
         with UserMouseGuard(pause_seconds=user_mouse_pause_secs) as mouse_guard:
+            game.input_guard = mouse_guard
             pause_event = getattr(game, "pause_event", None)
 
             def is_manual_paused() -> bool:
@@ -257,25 +325,33 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             while True:
                 game._check_stop()
                 logger.check()
+                apply_pending_base_instruction()
                 manual_now = is_manual_paused()
                 if manual_paused and not manual_now:
                     manual_paused = False
+                    refocus = getattr(game, "refocus_game_window", None)
+                    if callable(refocus):
+                        refocus()
                     mouse_guard.clear()
+                    pending_resume_note = resume_notice_text
                     if advisor_enabled:
                         advisor.reset_tracking()
-                    print("[Resumed: Ctrl+F12] Resuming capture and control.", flush=True)
+                    _emit_hook(runtime_hooks, "on_pause_change", False, False)
+                    print("[Resumed: Ctrl+F12] Refocused game window; resuming capture and control.", flush=True)
                 mouse_now = (not manual_now) and mouse_guard.is_paused()
                 if manual_now or mouse_now:
                     if manual_now and not manual_paused:
                         manual_paused = True
                         mouse_paused = False
+                        _emit_hook(runtime_hooks, "on_pause_change", True, False)
                         print("[Paused: Ctrl+F12] Capture and control paused; releasing inputs. "
                               "Press Ctrl+F12 again to resume (Ctrl+C to stop).", flush=True)
                     elif mouse_now and not mouse_paused:
                         mouse_paused = True
+                        _emit_hook(runtime_hooks, "on_pause_change", False, True)
                         pause_ms = int(round(user_mouse_pause_secs * 1000))
-                        print(f"[Paused: user mouse takeover ({pause_ms}ms idle wait)] "
-                              "Releasing inputs until clear...", flush=True)
+                        print(f"[Paused: user keyboard/mouse takeover ({pause_ms}ms idle wait)] "
+                              "Suppressing AI inputs until user stops...", flush=True)
                     if executing is not None:
                         wait((executing,), timeout=0.3)
                         if executing.done():
@@ -284,6 +360,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                             active_record = None
                     if executing is None:
                         game._execute_no_op_action()
+                        _emit_hook(runtime_hooks, "on_active_keys", [])
                     if queued is not None:
                         _, qrec = queued
                         qrec["action_status"] = "discarded"
@@ -297,7 +374,13 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     continue
                 elif mouse_paused:
                     mouse_paused = False
-                    print("[Resumed] User mouse idle; resuming control.", flush=True)
+                    refocus = getattr(game, "refocus_game_window", None)
+                    if callable(refocus):
+                        refocus()
+                    mouse_guard.clear()
+                    pending_resume_note = resume_notice_text
+                    _emit_hook(runtime_hooks, "on_pause_change", False, False)
+                    print("[Resumed] User keyboard/mouse idle; refocused game window and resuming AI control.", flush=True)
 
                 if executing is not None and executing.done():
                     collect_action()
@@ -309,14 +392,16 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     try:
                         advice = advisor_future.result()
                     except Exception as exc:
+                        retry_backoff = advisor.mark_request_failed(reason)
                         pending_advisor_log = {
                             "trigger": reason,
                             "status": "error",
                             "error": f"{type(exc).__name__}: {exc}",
+                            "retry_after_seconds": round(retry_backoff, 1),
                         }
                         if advisor_trigger_signals:
                             pending_advisor_log["matched_signals"] = list(advisor_trigger_signals)
-                        print(f"[Advisor ({reason})] Request failed: {exc}", flush=True)
+                        print(f"[Advisor ({reason})] Request failed (retry in {retry_backoff:g}s): {exc}", flush=True)
                     else:
                         changed, new_inst = advisor.apply_advice(advice)
                         if changed:
@@ -346,6 +431,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                                 flush=True,
                             )
                     finally:
+                        if pending_advisor_log is not None:
+                            _emit_hook(runtime_hooks, "on_advisor_event", dict(pending_advisor_log))
                         advisor_future = None
                         advisor_trigger_reason = None
                         advisor_trigger_signals = ()
@@ -360,6 +447,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                         advisor_trigger_signals = advisor.last_trigger_signals
                         images_b64, context_text = advisor.prepare_request(reason)
                         advisor_trigger_reason = reason
+                        _emit_hook(runtime_hooks, "on_advisor_triggered", reason, advisor_trigger_signals)
                         advisor_future = advisor_executor.submit(
                             advisor.request_advice, images_b64, context_text,
                         )
@@ -494,6 +582,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
         if pending is not None:
             pending.cancel()
         action_executor.shutdown(wait=True, cancel_futures=True)
+        game.input_guard = prev_input_guard
         if active_record is not None and active_record["action_status"] == "executing":
             # Stop can race with a successfully completed batch. Read its real
             # outcome after the input worker has drained instead of guessing.

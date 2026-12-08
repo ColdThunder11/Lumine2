@@ -30,6 +30,18 @@ class StopController:
     def is_paused(self) -> bool:
         return self.pause_event.is_set()
 
+    def set_paused(self, paused: bool) -> bool:
+        with self._pause_lock:
+            self._last_pause_toggle = time.monotonic()
+            if paused:
+                self.pause_event.set()
+            else:
+                self.pause_event.clear()
+            return self.pause_event.is_set()
+
+    def request_stop(self) -> None:
+        self.event.set()
+
     def toggle_pause(self) -> bool:
         with self._pause_lock:
             now = time.monotonic()
@@ -42,10 +54,10 @@ class StopController:
             self.pause_event.set()
             return True
 
-    def trigger_advisor(self) -> bool:
+    def trigger_advisor(self, *, force: bool = False) -> bool:
         with self._pause_lock:
             now = time.monotonic()
-            if self._pause_debounce_seconds > 0 and (now - self._last_advisor_trigger) < self._pause_debounce_seconds:
+            if not force and self._pause_debounce_seconds > 0 and (now - self._last_advisor_trigger) < self._pause_debounce_seconds:
                 return False
             self._last_advisor_trigger = now
             self.advisor_event.set()

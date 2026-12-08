@@ -196,6 +196,9 @@ KEYBOARD_MAPPING = {
 
 # C struct redefinitions
 
+# Tag all Lumine 2 synthetic SendInput events so UserMouseGuard reliably
+# distinguishes AI inputs from physical hardware and remote/driver user inputs.
+LUMINE_INPUT_MAGIC = 0x4C554D32  # ASCII "LUM2"
 PUL = ctypes.POINTER(ctypes.c_ulong)
 
 
@@ -204,7 +207,7 @@ class KeyBdInput(ctypes.Structure):
                 ("wScan", ctypes.c_ushort),
                 ("dwFlags", ctypes.c_ulong),
                 ("time", ctypes.c_ulong),
-                ("dwExtraInfo", PUL)]
+                ("dwExtraInfo", ctypes.c_size_t)]
 
 
 class HardwareInput(ctypes.Structure):
@@ -219,7 +222,7 @@ class MouseInput(ctypes.Structure):
                 ("mouseData", ctypes.c_ulong),
                 ("dwFlags", ctypes.c_ulong),
                 ("time", ctypes.c_ulong),
-                ("dwExtraInfo", PUL)]
+                ("dwExtraInfo", ctypes.c_size_t)]
 
 
 class Input_I(ctypes.Union):
@@ -244,17 +247,15 @@ def set_key(key, pressed):
         flags |= KEYEVENTF_EXTENDEDKEY
     if key in {"up", "left", "down", "right"}:
         flags |= KEYEVENTF_EXTENDEDKEY
-    extra = ctypes.c_ulong(0)
     payload = Input_I()
-    payload.ki = KeyBdInput(0, scan_code, flags, 0, ctypes.pointer(extra))
+    payload.ki = KeyBdInput(0, scan_code, flags, 0, LUMINE_INPUT_MAGIC)
     command = Input(ctypes.c_ulong(1), payload)
     return SendInput(1, ctypes.pointer(command), ctypes.sizeof(command)) == 1
 
 
 def _send_mouse(dx, dy, data, flags):
-    extra = ctypes.c_ulong(0)
     payload = Input_I()
-    payload.mi = MouseInput(dx, dy, data, flags, 0, ctypes.pointer(extra))
+    payload.mi = MouseInput(dx, dy, data, flags, 0, LUMINE_INPUT_MAGIC)
     command = Input(ctypes.c_ulong(0), payload)
     return SendInput(1, ctypes.pointer(command), ctypes.sizeof(command)) == 1
 
