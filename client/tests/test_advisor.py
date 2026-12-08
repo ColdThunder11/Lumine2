@@ -19,6 +19,8 @@ from lumine2_client.model.advisor import (
     AdvisorSettings,
     ResponsesAdvisorClient,
     compose_staged_instruction,
+    match_impasse_signals,
+    match_uncertainty_signals,
     normalize_responses_endpoint,
 )
 from lumine2_client.run import run_loop
@@ -59,6 +61,8 @@ class ResponsesEndpointAndSettingsTests(unittest.TestCase):
                         "advisor": {
                             "model": "gpt-4.1",
                             "cooldown_seconds": 15,
+                            "uncertainty_threshold": 3,
+                            "difficulty_threshold": 4,
                         }
                     }
                 },
@@ -72,6 +76,8 @@ class ResponsesEndpointAndSettingsTests(unittest.TestCase):
                 self.assertEqual(args.advisor.model, "gpt-4.1")
                 self.assertEqual(args.advisor.api_key, "sk-test-env")
                 self.assertEqual(args.advisor.cooldown_seconds, 15.0)
+                self.assertEqual(args.advisor.uncertainty_threshold, 3)
+                self.assertEqual(args.advisor.difficulty_threshold, 4)
 
                 args_cli = cli.parse_args([
                     "--game", "neverness_to_everness_cn",
@@ -79,12 +85,16 @@ class ResponsesEndpointAndSettingsTests(unittest.TestCase):
                     "--advisor-api-url", "https://cli.example.com",
                     "--advisor-model", "gpt-5",
                     "--advisor-thought-repeat", "5",
+                    "--advisor-uncertainty-threshold", "1",
+                    "--advisor-difficulty-threshold", "2",
                     "--advisor-pause-while-waiting",
                 ])
                 config.apply_config(args_cli, games)
                 self.assertEqual(args_cli.advisor.api_url, "https://cli.example.com/v1/responses")
                 self.assertEqual(args_cli.advisor.model, "gpt-5")
                 self.assertEqual(args_cli.advisor.thought_repeat_threshold, 5)
+                self.assertEqual(args_cli.advisor.uncertainty_threshold, 1)
+                self.assertEqual(args_cli.advisor.difficulty_threshold, 2)
                 self.assertTrue(args_cli.advisor.pause_while_waiting)
 
     def test_resolve_auto_enables_from_env_and_respects_explicit_disable(self):
@@ -164,16 +174,17 @@ class ResponsesAdvisorClientTests(unittest.TestCase):
 class AdvisorCoordinatorTests(unittest.TestCase):
     def _make_coordinator(self, **overrides):
         now = [100.0]
-        settings = AdvisorSettings(
-            enabled=True,
-            model="gpt-4.1",
-            cooldown_seconds=20.0,
-            frame_sample_interval_seconds=3.0,
-            max_images=3,
-            thought_repeat_threshold=3,
-            subgoal_ttl_seconds=15.0,
-            **overrides,
-        )
+        params = {
+            "enabled": True,
+            "model": "gpt-4.1",
+            "cooldown_seconds": 20.0,
+            "frame_sample_interval_seconds": 3.0,
+            "max_images": 3,
+            "thought_repeat_threshold": 3,
+            "subgoal_ttl_seconds": 15.0,
+        }
+        params.update(overrides)
+        settings = AdvisorSettings(**params)
         fake_client = type("FakeClient", (), {"close": lambda self: None})()
         coord = AdvisorCoordinator(
             settings,
@@ -238,6 +249,80 @@ class AdvisorCoordinatorTests(unittest.TestCase):
         expired = coord.observe_frame(frame_a)
         self.assertTrue(expired)
         self.assertEqual(coord.current_instruction, "推进游戏主线剧情")
+
+    def test_consecutive_uncertainty_thoughts_trigger_and_pass_cues(self):
+        coord, now = self._make_coordinator(uncertainty_threshold=2)
+        frame = np.full((360, 640, 3), 40, dtype=np.uint8)
+        coord.observe_frame(frame)
+
+        # Single isolated uncertainty thought during normal gameplay does not trigger.
+        coord.observe_step_result("剧情中出现了红光，目前还不确定会发生什么，我先观察一下。", None)
+        self.assertIsNone(coord.should_trigger())
+        # A normal progress thought resets the uncertainty streak.
+        coord.observe_step_result("红光消退了，我继续沿着金色指引向前跑。", None)
+        self.assertIsNone(coord.should_trigger())
+
+        # Consecutive confusion / uncertainty thoughts proactively trigger help.
+        coord.observe_step_result("我不太明白为什么按R键总是打开拍照界面而不是扫描。", None)
+        self.assertIsNone(coord.should_trigger())
+        coord.observe_step_result("现在依然不确定该如何关闭这个模式，只好先退一步想想。", None)
+        self.assertEqual(coord.should_trigger(), "thought_uncertainty")
+
+        coord.mark_triggered("thought_uncertainty")
+        self.assertIn("不太明白", coord.last_trigger_signals)
+        self.assertIn("不确定", coord.last_trigger_signals)
+        _, context_text = coord.prepare_request("thought_uncertainty")
+        self.assertIn("thought_uncertainty", context_text)
+        self.assertIn("不太明白", context_text)
+        self.assertIn("不确定", context_text)
+
+        # Cooldown + streak reset prevent immediate re-trigger.
+        self.assertIsNone(coord.should_trigger())
+        now[0] += 25.0
+        self.assertIsNone(coord.should_trigger())
+
+    def test_consecutive_impasse_thoughts_and_oscillating_ab_loop_trigger(self):
+        # 1) Varied wording but consecutive unresolved failure/impasse cues trigger thought_difficulty.
+        coord, _ = self._make_coordinator(difficulty_threshold=3)
+        frame = np.full((360, 640, 3), 60, dtype=np.uint8)
+        coord.observe_frame(frame)
+
+        coord.observe_step_result("按下F键后没有任何效果，看来没触发机关。", None)
+        coord.observe_step_result("绕到右侧再次尝试后，门依旧没有打开。", None)
+        self.assertIsNone(coord.should_trigger())
+        coord.observe_step_result("多次尝试后我还是没能穿过这堵墙，只好先看看四周。", None)
+        self.assertEqual(coord.should_trigger(), "thought_difficulty")
+        coord.mark_triggered("thought_difficulty")
+        _, ctx = coord.prepare_request("thought_difficulty")
+        self.assertIn("thought_difficulty", ctx)
+        self.assertIn("没有任何效果", ctx)
+
+        # 2) Alternating A-B-A-B loop triggers repeated_thought without needing identical adjacent turns.
+        coord_ab, _ = self._make_coordinator(thought_repeat_threshold=3)
+        coord_ab.observe_frame(frame)
+        coord_ab.observe_step_result("等待了片刻，火焰看起来快要喷完了，现在立刻冲刺通过这片区域。", None)
+        coord_ab.observe_step_result("这次的时机把握得太早，被火焰击中损失生命值，准备重新等待。", None)
+        coord_ab.observe_step_result("再次等待后，火焰看起来快要喷完了，现在立刻冲刺通过这片区域。", None)
+        self.assertIsNone(coord_ab.should_trigger())
+        coord_ab.observe_step_result("这次的时机把握得还是太早，被火焰击中损失生命值，准备重新等待。", None)
+        self.assertEqual(coord_ab.should_trigger(), "repeated_thought")
+
+    def test_english_uncertainty_and_impasse_signals(self):
+        self.assertTrue(match_uncertainty_signals("I'm not sure why the door won't open."))
+        self.assertTrue(match_uncertainty_signals("Still confused about what to do next."))
+        self.assertTrue(match_impasse_signals("Pressed F again but nothing happened."))
+        self.assertTrue(match_impasse_signals("Still unable to climb onto the ledge."))
+
+        coord, _ = self._make_coordinator(uncertainty_threshold=2)
+        coord.language = "en"
+        coord.observe_frame(np.full((360, 640, 3), 50, dtype=np.uint8))
+        coord.observe_step_result("I am not sure how to activate this console.", None)
+        coord.observe_step_result("Still unclear what to do here.", None)
+        self.assertEqual(coord.should_trigger(), "thought_uncertainty")
+        coord.mark_triggered("thought_uncertainty")
+        _, ctx = coord.prepare_request("thought_uncertainty")
+        self.assertIn("matched cues:", ctx)
+        self.assertIn("not sure", ctx.lower())
 
     def test_ctrl_f11_triggers_advisor_event(self):
         state = {VK_CONTROL: 0, VK_F11: 0}

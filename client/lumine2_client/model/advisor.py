@@ -1,7 +1,8 @@
 """Cloud multimodal advisor using the OpenAI Responses API for staged instruction updates.
 
-When the local fast model (Lumine 2) repeats similar reasoning without making
-progress (or when the operator presses Ctrl+F11), the advisor sends recent
+When the local fast model (Lumine 2) repeats/oscillates in similar reasoning,
+repeatedly expresses confusion/uncertainty or unresolved difficulty in its
+thoughts, or when the operator presses Ctrl+F11, the advisor sends recent
 keyframe screenshots, the main objective, and recent local model context to a
 stronger cloud multimodal model via ``POST /v1/responses``.
 
@@ -52,11 +53,12 @@ _ADVISOR_JSON_SCHEMA = {
 
 _ADVISOR_SYSTEM_PROMPT_ZH = (
     "你是实时游戏操作代理（本地小模型）的战略脱困顾问。"
-    "本地小模型负责每200ms输出具体键鼠动作，但在复杂解谜、找路、开关/电梯交互、菜单操作或反复卡住时容易陷入死循环。"
+    "本地小模型负责每200ms输出具体键鼠动作，但在复杂解谜、找路、开关/电梯交互、菜单操作或反复卡住时容易陷入死循环，"
+    "也可能会在思考中连续表达“不明白/不确定/无法解决”等困惑并主动向你求助。"
     "你会收到按时间顺序排列的最近几张游戏截图、主任务目标、当前小模型使用的阶段指引、以及小模型最近的思考与按键摘要。"
     "你的职责：\n"
-    "1. 仔细观察最新截图中的UI提示、任务标记、距离/上下箭头、门旁开关、菜单按钮或对话界面，判断小模型卡在哪里。\n"
-    "2. 给出一条简短、明确、立刻可执行的中文阶段性指引（subgoal，建议20~80字），告诉小模型下一步先做什么、按什么键或往哪边走/看，直接引导它脱困。\n"
+    "1. 仔细观察最新截图中的UI提示、任务标记、距离/上下箭头、门旁开关、菜单按钮或对话界面，直接解答小模型当前困惑的问题并判断卡点。\n"
+    "2. 给出一条简短、明确、立刻可执行的中文阶段性指引（subgoal，建议20~80字），告诉小模型下一步先做什么、按什么键或往哪边走/看，直接引导它脱困或解惑。\n"
     "3. 只规划近期最关键的1~2步，不要输出长篇大论，不要虚构画面中不存在的按键；鼠标左键请用 LB、右键用 RB、中键用 MB、数字键用 One/Two/Three/Four 或直接说明对应操作。\n"
     "4. 如果画面显示小模型已经明显推进、不再卡住且无需额外指引，将 resume_main_goal 设为 true 并将 subgoal 留空。\n"
     "严格以 JSON 对象回复，包含字段：stuck (boolean), diagnosis (string), subgoal (string), resume_main_goal (boolean)。"
@@ -65,13 +67,68 @@ _ADVISOR_SYSTEM_PROMPT_ZH = (
 _ADVISOR_SYSTEM_PROMPT_EN = (
     "You are a strategic unstuck advisor for a real-time local game-playing agent. "
     "The local model outputs low-level keyboard/mouse actions every 200ms, but can get stuck in menus, "
-    "navigation, elevators/doors, or repetitive loops. You will receive recent chronological screenshots, "
+    "navigation, elevators/doors, or repetitive loops, and may proactively request hints when it repeatedly "
+    "expresses confusion or uncertainty. You will receive recent chronological screenshots, "
     "the main objective, the current staged instruction, and recent local thoughts/actions.\n"
-    "1. Diagnose where the agent is stuck from the latest screenshot (UI prompts, objective markers, switches, menus).\n"
+    "1. Diagnose where the agent is stuck or confused from the latest screenshot (UI prompts, objective markers, switches, menus).\n"
     "2. Provide a concise, immediately actionable subgoal (1-2 sentences) telling the agent what to do next.\n"
     "3. If the agent is already making clear progress and no extra guidance is needed, set resume_main_goal=true and subgoal=''.\n"
     "Reply strictly as a JSON object with fields: stuck (boolean), diagnosis (string), subgoal (string), resume_main_goal (boolean)."
 )
+
+# Phrases indicating the local model explicitly does not understand or is uncertain how to proceed.
+_UNCERTAINTY_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"不[太很]?明白|不[太很]?清楚|不[太很]?确定|不[太很]?知道|"
+    r"不知(?:为何|为什么|怎么|该怎么|所措)|"
+    r"搞不懂|弄不清|看不懂|想不明白|想不通|无法理解|难以理解|不理解|没搞懂|不明确|"
+    r"困惑|疑惑|迷茫|纳闷|有点奇怪|奇怪的是|莫名其妙|"
+    r"无从下手|毫无头绪|没有头绪|无法判断|难以判断|难以解决|难解决|"
+    r"该怎么办|怎么回事|怎么解决|如何解决|"
+    r"not\s+sure|unsure|uncertain|don['’]t\s+know|do\s+not\s+know|unclear|confused|puzzled|"
+    r"no\s+idea|can['’]t\s+figure|cannot\s+figure|don['’]t\s+understand|do\s+not\s+understand|"
+    r"not\s+clear|hard\s+to\s+tell|hard\s+to\s+figure|at\s+a\s+loss|what\s+to\s+do"
+    r")",
+    re.IGNORECASE,
+)
+
+# Phrases indicating repeated failed attempts, no effect, or an unsolved obstacle.
+_IMPASSE_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"(?:还是|仍然|依然|依旧|始终)(?:没能|无法|没有|不能|不行|失败|没法|打不开|进不去|上不去|过不去|找不到|召唤不出|出不去)|"
+    r"还是.{0,6}(?:不出来|打不开|进不去|上不去|过不去|找不到|没反应|没效果|失败)|"
+    r"(?:并|都)?没(?:有|能)成功|(?:再次|还是|依然|依旧|仍然)失败|"
+    r"没有(?:任何)?(?:反应|变化|效果|生效|起效|回应)|(?:并|仍)?没有生效|"
+    r"(?:多次|连续|反复|屡次)(?:尝试|按了|点击|靠近)|连续(?:几次|多次|好几次)|"
+    r"卡住了?|卡在|行不通|走不通|理解错了|猜错了|点错了|找错了|走错了|方向错了|无法使用该功能|"
+    r"still\s+(?:can['’]t|cannot|unable|failed|no\s+|nothing|not\s+working)|"
+    r"failed\s+again|didn['’]t\s+work|doesn['’]t\s+work|no\s+response|nothing\s+happened|"
+    r"no\s+effect|stuck\s+(?:at|in|on|here)|can['’]t\s+(?:get|reach|open|enter|climb|interact|find)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _unique_matches(pattern: re.Pattern[str], text: str) -> list[str]:
+    seen: set[str] = set()
+    hits: list[str] = []
+    for match in pattern.finditer(text):
+        token = match.group(0).strip()
+        key = token.lower()
+        if token and key not in seen:
+            seen.add(key)
+            hits.append(token)
+    return hits
+
+
+def match_uncertainty_signals(text: str) -> list[str]:
+    """Return distinct confusion/uncertainty phrases matched in a local thought."""
+    return _unique_matches(_UNCERTAINTY_SIGNAL_RE, text or "")
+
+
+def match_impasse_signals(text: str) -> list[str]:
+    """Return distinct repeated-failure/impasse phrases matched in a local thought."""
+    return _unique_matches(_IMPASSE_SIGNAL_RE, text or "")
 
 
 def normalize_responses_endpoint(value: str) -> str:
@@ -148,6 +205,8 @@ class AdvisorSettings:
     frame_sample_interval_seconds: float = 3.0
     max_images: int = 4
     thought_repeat_threshold: int = 3
+    uncertainty_threshold: int = 2
+    difficulty_threshold: int = 3
     subgoal_ttl_seconds: float = 45.0
     pause_while_waiting: bool = False
     image_max_width: int = 960
@@ -155,7 +214,7 @@ class AdvisorSettings:
     _ALLOWED_KEYS = frozenset({
         "enabled", "api_url", "model", "api_key", "timeout_seconds", "max_output_tokens",
         "reasoning_effort", "cooldown_seconds", "frame_sample_interval_seconds",
-        "max_images", "thought_repeat_threshold",
+        "max_images", "thought_repeat_threshold", "uncertainty_threshold", "difficulty_threshold",
         "subgoal_ttl_seconds", "pause_while_waiting", "image_max_width",
     })
 
@@ -202,6 +261,14 @@ class AdvisorSettings:
             kwargs["thought_repeat_threshold"] = _parse_positive_int(
                 raw["thought_repeat_threshold"], "thought_repeat_threshold", minimum=2,
             )
+        if "uncertainty_threshold" in raw:
+            kwargs["uncertainty_threshold"] = _parse_positive_int(
+                raw["uncertainty_threshold"], "uncertainty_threshold", minimum=1,
+            )
+        if "difficulty_threshold" in raw:
+            kwargs["difficulty_threshold"] = _parse_positive_int(
+                raw["difficulty_threshold"], "difficulty_threshold", minimum=2,
+            )
         if "subgoal_ttl_seconds" in raw:
             kwargs["subgoal_ttl_seconds"] = _parse_positive_float(
                 raw["subgoal_ttl_seconds"], "subgoal_ttl_seconds", allow_zero=True,
@@ -222,6 +289,8 @@ class AdvisorSettings:
         cli_api_url: str | None = None,
         cli_model: str | None = None,
         cli_thought_repeat: int | None = None,
+        cli_uncertainty_threshold: int | None = None,
+        cli_difficulty_threshold: int | None = None,
         cli_cooldown_seconds: float | None = None,
         cli_pause_while_waiting: bool | None = None,
         environ: dict[str, str] | None = None,
@@ -240,6 +309,8 @@ class AdvisorSettings:
         env_effort = env.get("ADVISOR_REASONING_EFFORT")
         env_timeout = env.get("ADVISOR_TIMEOUT")
         env_repeat = env.get("ADVISOR_THOUGHT_REPEAT")
+        env_uncertainty = env.get("ADVISOR_UNCERTAINTY_THRESHOLD")
+        env_difficulty = env.get("ADVISOR_DIFFICULTY_THRESHOLD")
         env_cooldown = env.get("ADVISOR_COOLDOWN_SECONDS")
 
         api_url = cur.api_url
@@ -276,6 +347,22 @@ class AdvisorSettings:
         elif env_repeat and cur.thought_repeat_threshold == cls.thought_repeat_threshold:
             thought_repeat_threshold = _parse_positive_int(env_repeat, "ADVISOR_THOUGHT_REPEAT", minimum=2)
 
+        uncertainty_threshold = cur.uncertainty_threshold
+        if cli_uncertainty_threshold is not None:
+            uncertainty_threshold = _parse_positive_int(
+                cli_uncertainty_threshold, "--advisor-uncertainty-threshold", minimum=1,
+            )
+        elif env_uncertainty and cur.uncertainty_threshold == cls.uncertainty_threshold:
+            uncertainty_threshold = _parse_positive_int(env_uncertainty, "ADVISOR_UNCERTAINTY_THRESHOLD", minimum=1)
+
+        difficulty_threshold = cur.difficulty_threshold
+        if cli_difficulty_threshold is not None:
+            difficulty_threshold = _parse_positive_int(
+                cli_difficulty_threshold, "--advisor-difficulty-threshold", minimum=2,
+            )
+        elif env_difficulty and cur.difficulty_threshold == cls.difficulty_threshold:
+            difficulty_threshold = _parse_positive_int(env_difficulty, "ADVISOR_DIFFICULTY_THRESHOLD", minimum=2)
+
         cooldown_seconds = cur.cooldown_seconds
         if cli_cooldown_seconds is not None:
             cooldown_seconds = _parse_positive_float(cli_cooldown_seconds, "--advisor-cooldown-seconds", allow_zero=True)
@@ -306,6 +393,8 @@ class AdvisorSettings:
             frame_sample_interval_seconds=cur.frame_sample_interval_seconds,
             max_images=cur.max_images,
             thought_repeat_threshold=thought_repeat_threshold,
+            uncertainty_threshold=uncertainty_threshold,
+            difficulty_threshold=difficulty_threshold,
             subgoal_ttl_seconds=cur.subgoal_ttl_seconds,
             pause_while_waiting=pause_while_waiting,
             image_max_width=cur.image_max_width,
@@ -617,6 +706,11 @@ class AdvisorCoordinator:
         self._recent_thoughts: deque[str] = deque(maxlen=6)
         self._recent_actions: deque[str] = deque(maxlen=12)
         self._repeated_thoughts: int = 0
+        self._uncertainty_streak: int = 0
+        self._difficulty_streak: int = 0
+        self._uncertainty_signals: list[str] = []
+        self._difficulty_signals: list[str] = []
+        self.last_trigger_signals: tuple[str, ...] = ()
 
     @property
     def enabled(self) -> bool:
@@ -630,9 +724,17 @@ class AdvisorCoordinator:
         if self.client is not None:
             self.client.close()
 
-    def reset_tracking(self):
-        """Reset repeated-thought counter after a pause, context reset, or new sub-goal."""
+    def _clear_streaks(self):
         self._repeated_thoughts = 0
+        self._uncertainty_streak = 0
+        self._difficulty_streak = 0
+        self._uncertainty_signals.clear()
+        self._difficulty_signals.clear()
+
+    def reset_tracking(self):
+        """Reset trigger counters after a pause, context reset, or new sub-goal."""
+        self._clear_streaks()
+        self.last_trigger_signals = ()
 
     def observe_frame(self, frame: np.ndarray) -> bool:
         """Sample keyframes for multimodal context; return True if an expired sub-goal reverted."""
@@ -656,15 +758,38 @@ class AdvisorCoordinator:
         return False
 
     def observe_step_result(self, thought: str, action: list | None):
-        """Track local model thoughts and compact action summaries."""
+        """Track local model thoughts, uncertainty/impasse cues, and compact action summaries."""
         if not self.enabled:
             return
         cleaned = (thought or "").strip()
         if cleaned:
-            if self._recent_thoughts and _text_similarity(cleaned, self._recent_thoughts[-1]) >= 0.72:
+            recent_window = list(self._recent_thoughts)[-3:]
+            if recent_window and any(_text_similarity(cleaned, prev) >= 0.72 for prev in recent_window):
                 self._repeated_thoughts += 1
             else:
                 self._repeated_thoughts = 1
+
+            uncertainty_hits = match_uncertainty_signals(cleaned)
+            impasse_hits = match_impasse_signals(cleaned)
+            if uncertainty_hits:
+                self._uncertainty_streak += 1
+                for hit in uncertainty_hits:
+                    if hit not in self._uncertainty_signals:
+                        self._uncertainty_signals.append(hit)
+            else:
+                self._uncertainty_streak = 0
+                self._uncertainty_signals.clear()
+
+            combined_hits = uncertainty_hits + [h for h in impasse_hits if h not in uncertainty_hits]
+            if combined_hits:
+                self._difficulty_streak += 1
+                for hit in combined_hits:
+                    if hit not in self._difficulty_signals:
+                        self._difficulty_signals.append(hit)
+            else:
+                self._difficulty_streak = 0
+                self._difficulty_signals.clear()
+
             self._recent_thoughts.append(cleaned)
         if action:
             keys = sorted({k for _, ks in action for k in ks})
@@ -682,13 +807,23 @@ class AdvisorCoordinator:
             return "manual_hotkey"
         if self._last_trigger_at is not None and (now - self._last_trigger_at) < self.settings.cooldown_seconds:
             return None
+        if self._uncertainty_streak >= self.settings.uncertainty_threshold:
+            return "thought_uncertainty"
         if self._repeated_thoughts >= self.settings.thought_repeat_threshold:
             return "repeated_thought"
+        if self._difficulty_streak >= self.settings.difficulty_threshold:
+            return "thought_difficulty"
         return None
 
-    def mark_triggered(self):
+    def mark_triggered(self, reason: str | None = None):
         self._last_trigger_at = self._clock()
-        self._repeated_thoughts = 0
+        if reason == "thought_uncertainty":
+            self.last_trigger_signals = tuple(self._uncertainty_signals[:8])
+        elif reason == "thought_difficulty":
+            self.last_trigger_signals = tuple(self._difficulty_signals[:8])
+        else:
+            self.last_trigger_signals = ()
+        self._clear_streaks()
 
     def prepare_request(self, reason: str) -> tuple[list[str], str]:
         """Snapshot recent keyframes + context text on the coordinator thread before calling the API."""
@@ -697,13 +832,23 @@ class AdvisorCoordinator:
             images.append(encode_advisor_frame(self._latest_frame, max_width=self.settings.image_max_width))
         images = images[-self.settings.max_images :]
 
-        thoughts_block = "\n".join(f"- {t}" for t in list(self._recent_thoughts)[-4:]) or "- (无)"
+        thoughts_block = "\n".join(f"- {t}" for t in list(self._recent_thoughts)[-5:]) or "- (无)"
         actions_block = ", ".join(list(self._recent_actions)[-6:]) or "(无)"
 
+        signals = self.last_trigger_signals
+        if not signals:
+            if reason == "thought_uncertainty":
+                signals = tuple(self._uncertainty_signals[:8])
+            elif reason == "thought_difficulty":
+                signals = tuple(self._difficulty_signals[:8])
+
         if self.language == "en":
+            reason_desc = reason
+            if signals:
+                reason_desc = f"{reason} (matched cues: {', '.join(signals)})"
             context_text = (
                 f"Game: {self.game_name}\n"
-                f"Trigger reason: {reason}\n"
+                f"Trigger reason: {reason_desc}\n"
                 f"Main objective: {self.base_instruction}\n"
                 f"Current staged guidance: {self.active_subgoal or '(none)'}\n"
                 f"Recent local model thoughts:\n{thoughts_block}\n"
@@ -712,9 +857,12 @@ class AdvisorCoordinator:
                 "Analyze the latest screen and return JSON guidance."
             )
         else:
+            reason_desc = reason
+            if signals:
+                reason_desc = f"{reason}（连续命中关键词：{'、'.join(signals)}）"
             context_text = (
                 f"游戏：{self.game_name}\n"
-                f"触发原因：{reason}\n"
+                f"触发原因：{reason_desc}\n"
                 f"主任务目标：{self.base_instruction}\n"
                 f"当前阶段指引：{self.active_subgoal or '（无）'}\n"
                 f"本地小模型最近思考：\n{thoughts_block}\n"
@@ -742,6 +890,6 @@ class AdvisorCoordinator:
         else:
             self.active_subgoal = advice.subgoal
             self.subgoal_applied_at = now
-        self._repeated_thoughts = 0
+        self._clear_streaks()
         new_inst = self.current_instruction
         return new_inst != prev, new_inst

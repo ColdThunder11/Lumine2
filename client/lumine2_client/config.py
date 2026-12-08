@@ -122,6 +122,8 @@ def apply_config(args, known_games):
         cli_api_url=getattr(args, "advisor_api_url", None),
         cli_model=getattr(args, "advisor_model", None),
         cli_thought_repeat=getattr(args, "advisor_thought_repeat", None),
+        cli_uncertainty_threshold=getattr(args, "advisor_uncertainty_threshold", None),
+        cli_difficulty_threshold=getattr(args, "advisor_difficulty_threshold", None),
         cli_cooldown_seconds=getattr(args, "advisor_cooldown_seconds", None),
         cli_pause_while_waiting=True if getattr(args, "advisor_pause_while_waiting", False) else None,
     )

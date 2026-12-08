@@ -143,6 +143,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     pending = executing = queued = None
     advisor_future = None
     advisor_trigger_reason = None
+    advisor_trigger_signals = ()
     pending_advisor_log = None
     active_record = None
     active_timing = {}
@@ -313,6 +314,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                             "status": "error",
                             "error": f"{type(exc).__name__}: {exc}",
                         }
+                        if advisor_trigger_signals:
+                            pending_advisor_log["matched_signals"] = list(advisor_trigger_signals)
                         print(f"[Advisor ({reason})] Request failed: {exc}", flush=True)
                     else:
                         changed, new_inst = advisor.apply_advice(advice)
@@ -328,6 +331,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                             "resume_main_goal": advice.resume_main_goal,
                             "instruction_changed": changed,
                         }
+                        if advisor_trigger_signals:
+                            pending_advisor_log["matched_signals"] = list(advisor_trigger_signals)
                         if advice.subgoal:
                             print(
                                 f"[Advisor ({reason}, {advice.latency_ms:.0f}ms)] "
@@ -343,6 +348,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     finally:
                         advisor_future = None
                         advisor_trigger_reason = None
+                        advisor_trigger_signals = ()
 
                 if advisor_executor is not None and advisor_future is None:
                     manual_advisor = bool(advisor_event is not None and advisor_event.is_set())
@@ -350,14 +356,16 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     if reason is not None:
                         if manual_advisor and advisor_event is not None:
                             advisor_event.clear()
-                        advisor.mark_triggered()
+                        advisor.mark_triggered(reason)
+                        advisor_trigger_signals = advisor.last_trigger_signals
                         images_b64, context_text = advisor.prepare_request(reason)
                         advisor_trigger_reason = reason
                         advisor_future = advisor_executor.submit(
                             advisor.request_advice, images_b64, context_text,
                         )
+                        signal_note = f": {', '.join(advisor_trigger_signals)}" if advisor_trigger_signals else ""
                         print(
-                            f"[Advisor] Triggered ({reason}); calling OpenAI Responses API "
+                            f"[Advisor] Triggered ({reason}{signal_note}); calling OpenAI Responses API "
                             f"({advisor.settings.model}, {len(images_b64)} frame(s))...",
                             flush=True,
                         )

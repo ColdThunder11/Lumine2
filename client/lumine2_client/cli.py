@@ -62,7 +62,11 @@ def parse_args(argv=None):
                         help="Enable cloud multimodal advisor with this Responses API model name "
                              "(overrides advisor.model and ADVISOR_MODEL)")
     parser.add_argument("--advisor-thought-repeat", type=int, default=None,
-                        help="Consecutive similar local thoughts before auto-consulting the advisor (min: 2)")
+                        help="Consecutive similar/oscillating local thoughts before auto-consulting the advisor (min: 2)")
+    parser.add_argument("--advisor-uncertainty-threshold", type=int, default=None,
+                        help="Consecutive uncertain/confused local thoughts (e.g. 不明白/不确定) before auto-consulting the advisor (min: 1)")
+    parser.add_argument("--advisor-difficulty-threshold", type=int, default=None,
+                        help="Consecutive unsolved-difficulty/impasse local thoughts before auto-consulting the advisor (min: 2)")
     parser.add_argument("--advisor-cooldown-seconds", type=float, default=None,
                         help="Minimum seconds between automatic advisor consultations")
     parser.add_argument("--advisor-pause-while-waiting", action="store_true",
@@ -88,6 +92,10 @@ def parse_args(argv=None):
             parser.error("--advisor-model must not be empty")
     if args.advisor_thought_repeat is not None and args.advisor_thought_repeat < 2:
         parser.error("--advisor-thought-repeat must be >= 2")
+    if args.advisor_uncertainty_threshold is not None and args.advisor_uncertainty_threshold < 1:
+        parser.error("--advisor-uncertainty-threshold must be >= 1")
+    if args.advisor_difficulty_threshold is not None and args.advisor_difficulty_threshold < 2:
+        parser.error("--advisor-difficulty-threshold must be >= 2")
     if args.advisor_cooldown_seconds is not None and not 0 <= args.advisor_cooldown_seconds < float("inf"):
         parser.error("--advisor-cooldown-seconds must be finite and >= 0")
     if args.process_name is not None:
@@ -213,8 +221,10 @@ def run_evaluation(run_loop, argv=None):
     if args.advisor.enabled:
         print(
             f"Advisor (OpenAI Responses): model={args.advisor.model} url={args.advisor.api_url} "
-            f"(repeat={args.advisor.thought_repeat_threshold}, cooldown={args.advisor.cooldown_seconds:g}s, "
-            "hotkey=Ctrl+F11)",
+            f"(repeat={args.advisor.thought_repeat_threshold}, "
+            f"uncertainty={args.advisor.uncertainty_threshold}, "
+            f"difficulty={args.advisor.difficulty_threshold}, "
+            f"cooldown={args.advisor.cooldown_seconds:g}s, hotkey=Ctrl+F11)",
             flush=True,
         )
     print("Press Ctrl+F12 to pause/resume capture and control; press Ctrl+C in the console to stop.", flush=True)
