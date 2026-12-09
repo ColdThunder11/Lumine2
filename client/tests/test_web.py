@@ -19,8 +19,13 @@ from lumine2_client.env.elevation import PrivilegeMismatchError, assert_privileg
 from lumine2_client.env.stop_hotkey import StopController
 from lumine2_client.model.advisor import AdvisorAdvice, AdvisorCoordinator, AdvisorSettings
 from lumine2_client.run import RuntimeHooks, run_loop
-from lumine2_client.web.controller import WebSessionController, WebSessionError
-from lumine2_client.web.monitors import SystemMonitor, parse_server_health
+from lumine2_client.web.controller import (
+    DEFAULT_HEALTH_MONITOR_INTERVAL,
+    DEFAULT_SYSTEM_MONITOR_INTERVAL,
+    WebSessionController,
+    WebSessionError,
+)
+from lumine2_client.web.monitors import ServerHealthMonitor, SystemMonitor, parse_server_health
 from lumine2_client.web.server import LumineWebHTTPServer
 from lumine2_client.web.telemetry import TelemetryHub
 
@@ -251,12 +256,28 @@ class TestTelemetryAndMonitors(unittest.TestCase):
         self.assertEqual(parsed["gpu_name"], "RTX 5090")
 
         hub = TelemetryHub()
-        mon = SystemMonitor(hub, interval_seconds=1.0, process_name="NonExistentGame12345.exe")
+        mon = SystemMonitor(hub, interval_seconds=5.0, process_name="NonExistentGame12345.exe")
         sample = mon.sample_once()
         self.assertIn("cpu_percent", sample)
         self.assertIn("client_elevated", sample)
+        self.assertEqual(sample["interval_seconds"], 5.0)
         self.assertFalse(sample["game_process"]["running"])
         self.assertFalse(sample["game_process"]["privilege_mismatch"])
+
+    def test_monitor_default_intervals_and_wakeup(self):
+        hub = TelemetryHub()
+        sys_mon = SystemMonitor(hub)
+        health_mon = ServerHealthMonitor(hub, model_api_url="http://127.0.0.1:8003/v1/chat/completions")
+        self.assertGreaterEqual(sys_mon._interval, 4.0)
+        self.assertGreaterEqual(health_mon._interval, 4.0)
+        self.assertEqual(DEFAULT_SYSTEM_MONITOR_INTERVAL, 5.0)
+        self.assertEqual(DEFAULT_HEALTH_MONITOR_INTERVAL, 5.0)
+
+        # Changing target process wakes SystemMonitor immediately rather than waiting 5s.
+        sys_mon._wake.clear()
+        sys_mon.set_process_name("Endfield.exe")
+        self.assertTrue(sys_mon._wake.is_set())
+        health_mon.stop()
 
 
 class TestHotInstructionAndAdvisor(unittest.TestCase):
@@ -348,6 +369,13 @@ class TestWebServerEndToEnd(unittest.TestCase):
         r_html = requests.get(f"{self.base_url}/", timeout=3)
         self.assertEqual(r_html.status_code, 200)
         self.assertIn("Lumine 2 控制台", r_html.text)
+        self.assertNotIn("privCmdVal", r_html.text)
+        self.assertIn("privBanner", r_html.text)
+        mission_idx = r_html.text.index("游戏启动与任务目标")
+        feed_idx = r_html.text.index("实时画面与输入遥测")
+        telemetry_idx = r_html.text.index("本机性能与进程状态")
+        self.assertLess(mission_idx, feed_idx)
+        self.assertLess(mission_idx, telemetry_idx)
 
         r_boot = requests.get(f"{self.base_url}/api/bootstrap", timeout=3)
         self.assertEqual(r_boot.status_code, 200)
@@ -440,6 +468,27 @@ class TestWebServerEndToEnd(unittest.TestCase):
         r_stop = requests.post(f"{self.base_url}/api/session/stop", json={}, timeout=3)
         self.assertEqual(r_stop.status_code, 200)
         self.assertTrue(_wait_until(lambda: self.controller.hub.snapshot()["state"]["status"] == "idle", timeout=5.0))
+
+    def test_advisor_pending_state_and_ui_banner(self):
+        hub = self.controller.hub
+        hub.record_advisor_triggered("puzzle_task", ("寻找打开大门", "发光图案"))
+        st = hub.snapshot()["state"]
+        self.assertTrue(st["advisor_busy"])
+        self.assertIsNotNone(st["advisor_started_at"])
+        self.assertEqual(st["advisor_trigger_reason"], "puzzle_task")
+        self.assertEqual(st["advisor_trigger_signals"], ["寻找打开大门", "发光图案"])
+
+        hub.record_advisor_event({"status": "applied", "trigger": "puzzle_task", "subgoal": "按顺序交互"})
+        st2 = hub.snapshot()["state"]
+        self.assertFalse(st2["advisor_busy"])
+        self.assertIsNone(st2["advisor_started_at"])
+        self.assertIsNone(st2["advisor_trigger_reason"])
+        self.assertEqual(st2["advisor_trigger_signals"], [])
+
+        r_html = requests.get(f"{self.base_url}/", timeout=3)
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn("advisorPendingBanner", r_html.text)
+        self.assertIn("正在向大模型寻求建议", r_html.text)
 
 
 if __name__ == "__main__":

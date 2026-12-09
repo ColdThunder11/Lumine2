@@ -117,6 +117,10 @@ class TelemetryHub:
             "advisor_enabled": False,
             "advisor_model": None,
             "advisor_busy": False,
+            "advisor_started_at": None,
+            "advisor_trigger_reason": None,
+            "advisor_trigger_signals": [],
+            "advisor_pause_while_waiting": True,
             "manual_paused": False,
             "mouse_paused": False,
             "countdown_remaining": 0.0,
@@ -242,6 +246,9 @@ class TelemetryHub:
                 "active_keys": [],
                 "active_subgoal": None,
                 "advisor_busy": False,
+                "advisor_started_at": None,
+                "advisor_trigger_reason": None,
+                "advisor_trigger_signals": [],
                 "manual_paused": False,
                 "mouse_paused": False,
                 "countdown_remaining": 0.0,
@@ -374,14 +381,19 @@ class TelemetryHub:
             self._broadcast_locked("step", payload)
 
     def record_advisor_triggered(self, reason: str, signals: tuple[str, ...] = ()) -> None:
+        now = round(time.time(), 3)
+        sig_list = list(signals)
         event = {
-            "ts": round(time.time(), 3),
+            "ts": now,
             "status": "pending",
             "trigger": reason,
-            "matched_signals": list(signals),
+            "matched_signals": sig_list,
         }
         with self._lock:
             self._state["advisor_busy"] = True
+            self._state["advisor_started_at"] = now
+            self._state["advisor_trigger_reason"] = reason
+            self._state["advisor_trigger_signals"] = sig_list
             self._broadcast_locked("state", copy.deepcopy(self._state))
             self._broadcast_locked("advisor", event)
 
@@ -390,6 +402,9 @@ class TelemetryHub:
         item.setdefault("ts", round(time.time(), 3))
         with self._lock:
             self._state["advisor_busy"] = False
+            self._state["advisor_started_at"] = None
+            self._state["advisor_trigger_reason"] = None
+            self._state["advisor_trigger_signals"] = []
             self._recent_advisor_events.append(item)
             self._broadcast_locked("state", copy.deepcopy(self._state))
             self._broadcast_locked("advisor", copy.deepcopy(item))

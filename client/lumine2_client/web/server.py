@@ -115,6 +115,13 @@ class LumineWebRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 self._send_json(self.controller.hub.snapshot())
                 return
+            if path == "/api/rover/discover":
+                from urllib.parse import parse_qs
+
+                qs = parse_qs(urlsplit(self.path).query)
+                mode = (qs.get("mode") or ["all"])[0]
+                self._send_json(self.controller.discover_rover_devices(mode=mode))
+                return
             if path == "/api/frame.jpg":
                 _, jpeg = self.controller.hub.get_jpeg_frame()
                 if jpeg is None:
@@ -165,6 +172,10 @@ class LumineWebRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/advisor/trigger":
                 self._send_json(self.controller.trigger_advisor())
+                return
+            if path == "/api/rover/discover":
+                mode = str(body.get("mode") or "all")
+                self._send_json(self.controller.discover_rover_devices(mode=mode))
                 return
             self._send_json({"error": f"Not found: {path}"}, status=HTTPStatus.NOT_FOUND)
         except _STREAM_DISCONNECT_ERRORS:

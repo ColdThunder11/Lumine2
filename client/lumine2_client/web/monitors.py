@@ -97,12 +97,12 @@ def inspect_game_process(process_name: str | None, *, client_elevated: bool | No
     target = name.lower()
     pids: list[int] = []
     total_rss = 0
-    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
             pname = proc.info.get("name") or ""
             if pname.lower() == target:
                 pids.append(int(proc.info["pid"]))
-                mem = proc.info.get("memory_info")
+                mem = proc.memory_info()
                 if mem is not None:
                     total_rss += int(mem.rss)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
@@ -128,14 +128,15 @@ def inspect_game_process(process_name: str | None, *, client_elevated: bool | No
 
 
 class SystemMonitor:
-    """1 Hz background sampler for local CPU, RAM, NVIDIA GPU, and target game process."""
+    """Low-overhead background sampler for local CPU, RAM, NVIDIA GPU, and target game process."""
 
-    def __init__(self, hub, *, interval_seconds: float = 1.0, process_name: str | None = None):
+    def __init__(self, hub, *, interval_seconds: float = 5.0, process_name: str | None = None):
         self._hub = hub
         self._interval = max(0.5, float(interval_seconds))
         self._lock = threading.Lock()
         self._process_name = (process_name or "").strip() or None
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._nvidia_smi_path = shutil.which("nvidia-smi")
         self._nvidia_disabled = self._nvidia_smi_path is None
@@ -144,8 +145,16 @@ class SystemMonitor:
         psutil.cpu_percent(interval=None)
 
     def set_process_name(self, process_name: str | None) -> None:
+        cleaned = (process_name or "").strip() or None
         with self._lock:
-            self._process_name = (process_name or "").strip() or None
+            if cleaned == self._process_name:
+                return
+            self._process_name = cleaned
+        self._wake.set()
+
+    def trigger_refresh(self) -> None:
+        """Request an immediate sample without waiting for the next polling interval."""
+        self._wake.set()
 
     def sample_once(self) -> dict[str, Any]:
         with self._lock:
@@ -166,6 +175,7 @@ class SystemMonitor:
             "gpu_available": gpu_ok,
             "gpus": gpus,
             "game_process": inspect_game_process(target_proc, client_elevated=self._client_elevated),
+            "interval_seconds": self._interval,
             "sampled_at": round(time.time(), 3),
         }
         self._hub.update_system(payload)
@@ -175,11 +185,13 @@ class SystemMonitor:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
+        self._wake.clear()
         self._thread = threading.Thread(target=self._run, name="lumine-web-sysmon", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
 
@@ -189,7 +201,8 @@ class SystemMonitor:
                 self.sample_once()
             except Exception:
                 pass
-            self._stop.wait(self._interval)
+            self._wake.wait(self._interval)
+            self._wake.clear()
 
 
 def parse_server_health(health_url: str, raw: dict[str, Any], latency_ms: float) -> dict[str, Any]:
@@ -236,7 +249,7 @@ def parse_server_health(health_url: str, raw: dict[str, Any], latency_ms: float)
 class ServerHealthMonitor:
     """Periodic poller for the Lumine model server /health endpoint."""
 
-    def __init__(self, hub, *, model_api_url: str, interval_seconds: float = 1.5, timeout: float = 1.5):
+    def __init__(self, hub, *, model_api_url: str, interval_seconds: float = 5.0, timeout: float = 1.5):
         self._hub = hub
         self._interval = max(0.5, float(interval_seconds))
         self._timeout = max(0.5, float(timeout))
@@ -252,6 +265,10 @@ class ServerHealthMonitor:
             if model_api_url == self._model_api_url:
                 return
             self._model_api_url = model_api_url
+        self._wake.set()
+
+    def trigger_refresh(self) -> None:
+        """Request an immediate /health poll without waiting for the next interval."""
         self._wake.set()
 
     def poll_once(self) -> dict[str, Any]:

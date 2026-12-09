@@ -14,13 +14,26 @@ from lumine2_client.cli import build_system_prompt, list_games, load_prompt, pro
 from lumine2_client.config import apply_config, read_config
 from lumine2_client.env.elevation import (
     PrivilegeMismatchError,
-    assert_privilege_for_process_name,
     is_current_process_elevated,
 )
 from lumine2_client.env.mouse_mapping import parse_mouse_scale
-from lumine2_client.env.post_message import INPUT_METHODS
+from lumine2_client.env.platforms import (
+    AUTO_PLATFORM,
+    all_capture_methods,
+    all_input_methods,
+    get_platform_class,
+    list_platform_capabilities,
+    list_platform_choices,
+)
+from lumine2_client.env.rover_input import (
+    DEFAULT_ROVER_DISCOVERY_PORT,
+    DEFAULT_ROVER_PID,
+    DEFAULT_ROVER_VID,
+    ROVER_INPUT_METHODS,
+    discover_rover_network,
+    discover_rover_usb,
+)
 from lumine2_client.env.stop_hotkey import StopController
-from lumine2_client.env.window_capture import CAPTURE_METHODS
 from lumine2_client.model.action_protocol import ACTION_FPS, OBS_FPS
 from lumine2_client.model.advisor import AdvisorCoordinator, AdvisorSettings
 from lumine2_client.model.client import make_model_client, normalize_endpoint, resolve_model_api_url
@@ -33,6 +46,8 @@ from lumine2_client.web.telemetry import TelemetryHub
 
 
 FRAME_SIZE_PRESETS = ["1280x720", "960x540", "864x480", "640x360", "auto"]
+DEFAULT_SYSTEM_MONITOR_INTERVAL = 5.0
+DEFAULT_HEALTH_MONITOR_INTERVAL = 5.0
 
 
 class WebSessionError(Exception):
@@ -61,6 +76,8 @@ def _default_env_factory(session_args: argparse.Namespace, stop: StopController)
         input_method=session_args.input_method,
         capture_method=session_args.capture_method,
         mouse_scale=session_args.mouse_scale,
+        platform=getattr(session_args, "platform", None),
+        platform_options=getattr(session_args, "platform_options", None),
     )
 
 
@@ -85,7 +102,7 @@ class WebSessionController:
         self._env_factory = env_factory or _default_env_factory
         self._model_client_factory = model_client_factory or (lambda url: make_model_client(endpoint=url))
         self._stop_factory = stop_factory or StopController
-        self._privilege_check_fn = privilege_check_fn or assert_privilege_for_process_name
+        self._privilege_check_fn = privilege_check_fn
 
         self._lock = threading.Lock()
         self._stop: StopController | None = None
@@ -94,17 +111,26 @@ class WebSessionController:
         self._advisor_enabled_runtime: bool = False
         self._default_model_api_url = resolve_model_api_url(self.base_args.model_api_url)
 
+        default_backend_cls = get_platform_class(getattr(self.base_args, "platform", None))
+        default_caps = default_backend_cls.capabilities()
         initial_proc = self._resolve_initial_process_name()
         self.hub.update_state(
             model_api_url=self._default_model_api_url,
             frame_size=self.base_args.frame_size or DEFAULT_FRAME_SIZE,
-            input_method=self.base_args.input_method or "sendinput",
-            capture_method=self.base_args.capture_method or "window",
+            platform=default_caps.name,
+            input_method=self.base_args.input_method or default_caps.default_input_method,
+            capture_method=self.base_args.capture_method or default_caps.default_capture_method,
             process_name=initial_proc,
         )
-        self.system_monitor = SystemMonitor(self.hub, interval_seconds=1.0, process_name=initial_proc)
+        self.system_monitor = SystemMonitor(
+            self.hub,
+            interval_seconds=DEFAULT_SYSTEM_MONITOR_INTERVAL,
+            process_name=initial_proc,
+        )
         self.health_monitor = ServerHealthMonitor(
-            self.hub, model_api_url=self._default_model_api_url, interval_seconds=1.5,
+            self.hub,
+            model_api_url=self._default_model_api_url,
+            interval_seconds=DEFAULT_HEALTH_MONITOR_INTERVAL,
         )
         if start_monitors:
             self.system_monitor.start()
@@ -126,9 +152,13 @@ class WebSessionController:
     def _games_catalog(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         known_games = list_games()
         cfg = read_config(self.base_args.config, known_games)
-        top_input = self.base_args.input_method or cfg.get("input_method") or "sendinput"
-        top_capture = self.base_args.capture_method or cfg.get("capture_method") or (
-            "window" if top_input == "postmessage" else "monitor"
+        top_platform_cls = get_platform_class(getattr(self.base_args, "platform", None) or cfg.get("platform") or AUTO_PLATFORM)
+        top_caps = top_platform_cls.capabilities()
+        top_input = self.base_args.input_method or cfg.get("input_method") or top_caps.default_input_method
+        top_capture = (
+            self.base_args.capture_method
+            or cfg.get("capture_method")
+            or top_platform_cls.default_capture_method_for(top_input)
         )
         top_advisor = AdvisorSettings.resolve(
             cfg.get("advisor"),
@@ -137,16 +167,34 @@ class WebSessionController:
             cli_thought_repeat=self.base_args.advisor_thought_repeat,
             cli_uncertainty_threshold=self.base_args.advisor_uncertainty_threshold,
             cli_difficulty_threshold=self.base_args.advisor_difficulty_threshold,
+            cli_puzzle_threshold=getattr(self.base_args, "advisor_puzzle_threshold", None),
             cli_cooldown_seconds=self.base_args.advisor_cooldown_seconds,
             cli_pause_while_waiting=self.base_args.advisor_pause_while_waiting,
         )
 
+        top_ui_cursor_sync = (
+            bool(self.base_args.ui_cursor_sync)
+            if getattr(self.base_args, "ui_cursor_sync", None) is not None
+            else bool(cfg.get("ui_cursor_sync", True))
+        )
         entries: list[dict[str, Any]] = []
         for game in known_games:
             gcfg = cfg.get("games", {}).get(game, {})
-            g_input = self.base_args.input_method or gcfg.get("input_method") or cfg.get("input_method") or "sendinput"
-            default_cap = "window" if g_input == "postmessage" else "monitor"
+            g_plat_cls = get_platform_class(
+                getattr(self.base_args, "platform", None)
+                or gcfg.get("platform")
+                or cfg.get("platform")
+                or AUTO_PLATFORM
+            )
+            g_caps = g_plat_cls.capabilities()
+            g_input = self.base_args.input_method or gcfg.get("input_method") or cfg.get("input_method") or g_caps.default_input_method
+            default_cap = g_plat_cls.default_capture_method_for(g_input)
             g_capture = self.base_args.capture_method or gcfg.get("capture_method") or cfg.get("capture_method") or default_cap
+            g_ui_cursor_sync = (
+                bool(self.base_args.ui_cursor_sync)
+                if getattr(self.base_args, "ui_cursor_sync", None) is not None
+                else bool(gcfg.get("ui_cursor_sync", cfg.get("ui_cursor_sync", True)))
+            )
             g_advisor = AdvisorSettings.resolve(
                 gcfg.get("advisor", cfg.get("advisor")),
                 cli_api_url=self.base_args.advisor_api_url,
@@ -154,6 +202,7 @@ class WebSessionController:
                 cli_thought_repeat=self.base_args.advisor_thought_repeat,
                 cli_uncertainty_threshold=self.base_args.advisor_uncertainty_threshold,
                 cli_difficulty_threshold=self.base_args.advisor_difficulty_threshold,
+                cli_puzzle_threshold=getattr(self.base_args, "advisor_puzzle_threshold", None),
                 cli_cooldown_seconds=self.base_args.advisor_cooldown_seconds,
                 cli_pause_while_waiting=self.base_args.advisor_pause_while_waiting,
             )
@@ -162,10 +211,13 @@ class WebSessionController:
                 "language": prompt_language(game),
                 "default_instruction": gcfg.get("instruction", cfg["default_instruction"]),
                 "process_name": gcfg.get("process_name") or "",
+                "platform": g_caps.name,
                 "input_method": g_input,
                 "capture_method": g_capture,
+                "ui_cursor_sync": g_ui_cursor_sync,
                 "advisor_enabled": bool(g_advisor.enabled),
                 "advisor_model": g_advisor.model or "",
+                "advisor_pause_while_waiting": bool(g_advisor.pause_while_waiting),
             })
 
         default_game = (
@@ -177,27 +229,33 @@ class WebSessionController:
             "game": default_game,
             "instruction": self.base_args.instruction or cfg["default_instruction"],
             "model_api_url": self._default_model_api_url,
+            "platform": top_caps.name,
             "input_method": top_input,
             "capture_method": top_capture,
             "frame_size": self.base_args.frame_size or DEFAULT_FRAME_SIZE,
             "start_delay": float(self.base_args.start_delay),
             "monitor_index": int(self.base_args.monitor_index),
             "user_mouse_pause_ms": float(self.base_args.user_mouse_pause_ms),
+            "ui_cursor_sync": top_ui_cursor_sync,
             "advisor_enabled": bool(top_advisor.enabled),
             "advisor_model": top_advisor.model or "",
             "advisor_api_url": top_advisor.api_url or "",
+            "advisor_pause_while_waiting": bool(top_advisor.pause_while_waiting),
         }
         return entries, defaults
 
     def get_bootstrap_payload(self) -> dict[str, Any]:
         games, defaults = self._games_catalog()
         snap = self.hub.snapshot()
+        caps_map = list_platform_capabilities()
+        default_caps = caps_map.get(defaults["platform"]) or next(iter(caps_map.values()))
         return {
             "client_elevated": is_current_process_elevated(),
             "games": games,
             "defaults": defaults,
-            "input_methods": list(INPUT_METHODS),
-            "capture_methods": list(CAPTURE_METHODS),
+            "platforms": [caps.to_dict() for caps in caps_map.values()],
+            "input_methods": list(default_caps.input_methods),
+            "capture_methods": list(default_caps.capture_methods),
             "frame_size_presets": list(FRAME_SIZE_PRESETS),
             **snap,
         }
@@ -242,15 +300,27 @@ class WebSessionController:
         else:
             session_args.process_name = None
 
+        if "platform" in payload and payload["platform"]:
+            plat = str(payload["platform"]).strip().lower()
+            if plat not in list_platform_choices():
+                raise WebSessionError(f"不支持的执行平台: {plat}", status_code=400)
+            session_args.platform = plat
+
+        if "platform_options" in payload and payload["platform_options"] is not None:
+            opts = payload["platform_options"]
+            if not isinstance(opts, dict):
+                raise WebSessionError("platform_options 必须为 JSON 对象", status_code=400)
+            session_args.platform_options = opts
+
         if "input_method" in payload and payload["input_method"]:
             im = str(payload["input_method"]).strip()
-            if im not in INPUT_METHODS:
+            if im not in all_input_methods():
                 raise WebSessionError(f"不支持的输入模式: {im}", status_code=400)
             session_args.input_method = im
 
         if "capture_method" in payload and payload["capture_method"]:
             cm = str(payload["capture_method"]).strip()
-            if cm not in CAPTURE_METHODS:
+            if cm not in all_capture_methods():
                 raise WebSessionError(f"不支持的抓屏模式: {cm}", status_code=400)
             session_args.capture_method = cm
 
@@ -287,6 +357,9 @@ class WebSessionController:
             except ValueError as exc:
                 raise WebSessionError(f"鼠标缩放参数无效: {exc}", status_code=400) from exc
 
+        if "ui_cursor_sync" in payload and payload["ui_cursor_sync"] is not None:
+            session_args.ui_cursor_sync = bool(payload["ui_cursor_sync"])
+
         if "model_api_url" in payload and str(payload["model_api_url"] or "").strip():
             try:
                 session_args.model_api_url = normalize_endpoint(str(payload["model_api_url"]).strip())
@@ -315,17 +388,60 @@ class WebSessionController:
                     )
                 session_args.advisor = replace(session_args.advisor, enabled=True)
 
+        if "advisor_pause_while_waiting" in payload and payload["advisor_pause_while_waiting"] is not None:
+            session_args.advisor = replace(
+                session_args.advisor,
+                pause_while_waiting=bool(payload["advisor_pause_while_waiting"]),
+            )
+
         return session_args
+
+    def discover_rover_devices(
+        self,
+        *,
+        mode: str = "all",
+        vid: int = DEFAULT_ROVER_VID,
+        pid: int = DEFAULT_ROVER_PID,
+        discovery_port: int = DEFAULT_ROVER_DISCOVERY_PORT,
+        timeout: float = 1.2,
+    ) -> dict[str, Any]:
+        cleaned = (mode or "all").strip().lower()
+        if cleaned == "rover_usb":
+            cleaned = "usb"
+        elif cleaned == "rover_net":
+            cleaned = "network"
+        if cleaned not in ("usb", "network", "all"):
+            raise WebSessionError(f"不支持的 RoverInput 扫描模式: {mode}", status_code=400)
+        devices = []
+        if cleaned in ("usb", "all"):
+            devices.extend(discover_rover_usb(vid=vid, pid=pid, verify_ping=True, timeout=min(timeout, 0.8)))
+        if cleaned in ("network", "all"):
+            devices.extend(discover_rover_network(discovery_port=discovery_port, timeout=timeout, verify_ping=True))
+        return {
+            "ok": True,
+            "mode": cleaned,
+            "devices": [d.to_dict() for d in devices],
+        }
+
+    def _run_privilege_check(self, session_args: argparse.Namespace) -> None:
+        if self._privilege_check_fn is not None:
+            self._privilege_check_fn(session_args.process_name)
+            return
+        if getattr(session_args, "input_method", None) in ROVER_INPUT_METHODS:
+            return
+        backend_cls = get_platform_class(getattr(session_args, "platform", None))
+        backend_cls.check_privileges(session_args.process_name)
 
     def start_session(self, payload: dict[str, Any]) -> dict[str, Any]:
         session_args = self._build_session_args(payload)
         self.system_monitor.set_process_name(session_args.process_name)
         self.health_monitor.set_model_api_url(session_args.model_api_url)
+        self.health_monitor.trigger_refresh()
 
-        # Fail fast before countdown/focus if the target game runs elevated while client does not.
+        # Fail fast before countdown/focus if the target platform has privilege issues.
         try:
-            self._privilege_check_fn(session_args.process_name)
-        except PrivilegeMismatchError as exc:
+            self._run_privilege_check(session_args)
+        except (PrivilegeMismatchError, PermissionError) as exc:
             self.hub.update_state(error=str(exc))
             raise WebSessionError(str(exc), status_code=403) from exc
 
@@ -344,12 +460,14 @@ class WebSessionController:
                 base_instruction=session_args.instruction,
                 effective_instruction=session_args.instruction,
                 process_name=session_args.process_name,
+                platform=session_args.platform,
                 input_method=session_args.input_method,
                 capture_method=session_args.capture_method,
                 frame_size=session_args.frame_size,
                 model_api_url=session_args.model_api_url,
                 advisor_enabled=bool(session_args.advisor.enabled),
                 advisor_model=session_args.advisor.model if session_args.advisor.enabled else None,
+                advisor_pause_while_waiting=bool(session_args.advisor.pause_while_waiting),
                 countdown_remaining=float(session_args.start_delay),
                 started_at=None,
                 log_path=None,
@@ -439,8 +557,8 @@ class WebSessionController:
                 model.reset()
                 self._run_countdown(stop, float(session_args.start_delay))
 
-                # Re-verify elevation right before attaching in case the game launched during countdown.
-                self._privilege_check_fn(session_args.process_name)
+                # Re-verify platform privileges right before attaching in case the game launched during countdown.
+                self._run_privilege_check(session_args)
                 game = self._env_factory(session_args, stop)
                 hooks = self._make_runtime_hooks()
                 try:
@@ -485,8 +603,12 @@ class WebSessionController:
                 manual_paused=False,
                 mouse_paused=False,
                 advisor_busy=False,
+                advisor_started_at=None,
+                advisor_trigger_reason=None,
+                advisor_trigger_signals=[],
                 countdown_remaining=0.0,
             )
+            self.health_monitor.trigger_refresh()
 
     def pause_session(self) -> dict[str, Any]:
         with self._lock:

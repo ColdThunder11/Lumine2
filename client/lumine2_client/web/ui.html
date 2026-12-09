@@ -198,6 +198,16 @@
     border-color: var(--ef-signal);
     color: var(--ef-on-signal);
   }
+  .cmd-state.is-advisor {
+    background: var(--ef-signal);
+    border-color: var(--ef-signal);
+    color: var(--ef-on-signal);
+    animation: ef-pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes ef-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.62; }
+  }
   .cmd-util {
     display: flex;
     flex-wrap: wrap;
@@ -330,9 +340,14 @@
   .ef-notice.show { display: flex; }
   .ef-notice .notice-main {
     display: flex;
-    align-items: baseline;
+    align-items: flex-start;
     gap: 0.65rem;
     min-width: 0;
+  }
+  .ef-notice .ef-read {
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.55;
   }
   .ef-notice .flag {
     flex: none;
@@ -343,6 +358,13 @@
     font-weight: 800;
     line-height: 1.65;
     letter-spacing: 0.04em;
+  }
+  .ef-notice.is-pending {
+    border-color: var(--ef-signal);
+    border-width: 2px;
+  }
+  .ef-notice.is-pending .flag {
+    animation: ef-pulse 1.4s ease-in-out infinite;
   }
 
   /* ---------- Cut-corner Mechanical Buttons ---------- */
@@ -456,6 +478,88 @@
     letter-spacing: 0.14em;
     text-transform: uppercase;
     color: var(--ef-ink-2);
+  }
+
+  /* ---------- Mission Hero (Top Front-and-Center Launch & Goal Deck) ---------- */
+  .mission-hero {
+    margin-bottom: 1.25rem;
+  }
+  .mission-hero::before {
+    transform: scaleX(0.28);
+  }
+  .mission-primary {
+    display: grid;
+    grid-template-columns: minmax(260px, 0.92fr) minmax(0, 1.58fr);
+    gap: 0.9rem 1.25rem;
+    align-items: stretch;
+  }
+  .mission-targets {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    min-width: 0;
+  }
+  .mission-goal {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    min-width: 0;
+  }
+  .mission-goal > label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--ef-ink-2);
+  }
+  .mission-goal .goal-row {
+    flex: 1;
+  }
+  .mission-goal textarea {
+    min-height: 5.75rem;
+    height: 100%;
+  }
+  .mission-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem 1.25rem;
+    margin-top: 0.9rem;
+    padding-top: 0.8rem;
+    border-top: 1px solid var(--ef-rule);
+  }
+  .mission-bar .ef-actions {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+  .mission-bar .hint-line {
+    margin-top: 0;
+    text-align: right;
+  }
+  .ef-form .adv-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem 1rem;
+  }
+  .ef-form .rover-inline {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+  }
+  .ef-form .rover-inline input {
+    flex: 1 1 240px;
+  }
+  @media (max-width: 960px) {
+    .mission-primary { grid-template-columns: 1fr; }
+    .mission-goal textarea { min-height: 4.8rem; height: auto; }
+    .mission-bar .hint-line { text-align: left; }
+    .ef-form .adv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ef-form .adv-grid .field.adv-wide { grid-column: 1 / -1; }
+  }
+  @media (max-width: 640px) {
+    .ef-form .adv-grid { grid-template-columns: 1fr; }
+    .goal-row { flex-direction: column; }
   }
 
   .console-grid {
@@ -921,7 +1025,7 @@
     margin: 0 -1.15rem -1.15rem;
     padding: 0;
     list-style: none;
-    max-height: 21rem;
+    max-height: 30rem;
     overflow-y: auto;
     border-top: 1px solid var(--ef-rule);
   }
@@ -956,6 +1060,7 @@
     font-family: var(--ef-font-text);
     font-size: 0.88rem;
     line-height: 1.6;
+    white-space: pre-wrap;
     word-break: break-word;
   }
 
@@ -1007,7 +1112,6 @@
       <span><span id="statusPill" class="cmd-state">空闲</span></span>
       <span>STEP <b id="stepCount">000</b></span>
       <span>UPTIME <b id="uptimeVal">00:00</b></span>
-      <span id="privCmdWrap">权限 <b id="privCmdVal">检测中</b></span>
       <span id="sseWrap">链路 <b id="sseStatus">连接中</b></span>
     </div>
 
@@ -1034,6 +1138,12 @@
       </div>
       <button class="ef-btn small" type="button" onclick="hideErrorBanner()">关闭</button>
     </div>
+    <div id="advisorPendingBanner" class="ef-notice is-pending" role="status" aria-live="polite">
+      <div class="notice-main">
+        <span class="flag">大模型求助中</span>
+        <span id="advisorPendingBannerText" class="ef-read"></span>
+      </div>
+    </div>
     <div id="subgoalBanner" class="ef-notice">
       <div class="notice-main">
         <span class="flag">阶段指引</span>
@@ -1049,6 +1159,101 @@
         <small>// LUMINE 2 CLIENT TELEMETRY &amp; CONTROL</small>
       </h1>
     </div>
+
+    <!-- Primary Top Deck: Mission Control & Hot Goal Update -->
+    <section class="ef-panel mission-hero">
+      <div class="panel-head">
+        <div class="ef-pair">
+          <span class="ef-eyebrow slash">Mission Control</span>
+          <span>游戏启动与任务目标</span>
+        </div>
+        <span id="logPathHint" class="ef-field">就绪</span>
+      </div>
+
+      <form class="ef-form" onsubmit="return false">
+        <div class="mission-primary">
+          <div class="mission-targets">
+            <div class="field">
+              <label for="gameSelect">目标游戏</label>
+              <select id="gameSelect"></select>
+            </div>
+            <div class="field">
+              <label for="processInput">目标进程名</label>
+              <input id="processInput" placeholder="例如 Endfield.exe / YuanShen.exe" />
+            </div>
+          </div>
+
+          <div class="mission-goal">
+            <label for="instructionInput">任务目标提示词（运行中可热更新）</label>
+            <div class="goal-row">
+              <textarea id="instructionInput" placeholder="输入希望模型执行的任务目标"></textarea>
+              <button id="hotUpdateBtn" class="ef-btn go" type="button" disabled>热更新目标</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mission-bar">
+          <div class="ef-actions">
+            <button id="startBtn" class="ef-btn go" type="button">启动控制</button>
+            <button id="pauseBtn" class="ef-btn" type="button" disabled>暂停</button>
+            <button id="stopBtn" class="ef-btn danger" type="button" disabled>停止</button>
+            <button id="advisorBtn" class="ef-btn" type="button" disabled>手动触发 Advisor</button>
+          </div>
+        </div>
+
+        <details class="ef-advanced">
+          <summary>展开运行参数（执行平台 / 输入模式 / 抓屏方式 / 分辨率 / 服务地址 / 顾问开关）</summary>
+          <div class="adv-grid">
+            <div class="field">
+              <label for="platformSelect">执行平台</label>
+              <select id="platformSelect"></select>
+            </div>
+            <div class="field">
+              <label for="inputMethodSelect">输入模式</label>
+              <select id="inputMethodSelect"></select>
+            </div>
+            <div class="field">
+              <label for="captureMethodSelect">抓屏模式</label>
+              <select id="captureMethodSelect"></select>
+            </div>
+            <div class="field full" id="roverConfigField" style="display:none;">
+              <label for="roverAddressInput" id="roverAddressLabel">RoverInput 目标地址（留空自动检测）</label>
+              <div class="rover-inline">
+                <input id="roverAddressInput" placeholder="auto（自动检测）" />
+                <button type="button" id="roverDetectBtn" class="ef-btn">自动检测设备</button>
+                <span id="roverDetectStatus" class="ef-field">将自动扫描可用 RoverInput 设备</span>
+              </div>
+            </div>
+            <div class="field">
+              <label for="frameSizeSelect">输入分辨率</label>
+              <select id="frameSizeSelect"></select>
+            </div>
+            <div class="field">
+              <label for="startDelayInput">启动倒计时（秒）</label>
+              <input id="startDelayInput" type="number" min="0" max="60" step="0.5" value="3" />
+            </div>
+            <div class="field adv-wide">
+              <label for="modelUrlInput">模型服务地址</label>
+              <input id="modelUrlInput" placeholder="http://127.0.0.1:8003/v1/chat/completions" />
+            </div>
+            <div class="field full">
+              <label class="check-line">
+                <input id="advisorEnabledCheck" type="checkbox" />
+                <span>启用云端 Advisor 脱困与解谜辅助（<span id="advisorModelHint" class="ef-field">未配置模型</span>）</span>
+              </label>
+              <label class="check-line" style="margin-top:0.35rem;">
+                <input id="advisorPauseWaitCheck" type="checkbox" checked />
+                <span>寻求顾问模型建议时暂停本地模型操作（推荐开启，避免等待期间跑偏）</span>
+              </label>
+              <label class="check-line" style="margin-top:0.35rem;">
+                <input id="uiCursorSyncCheck" type="checkbox" checked />
+                <span>UI 鼠标闭环同步（推荐开启，等待光标移动生效后再截帧，避免点偏与来回震荡）</span>
+              </label>
+            </div>
+          </div>
+        </details>
+      </form>
+    </section>
 
     <div class="console-grid">
       <!-- Left Column: Visual Feed + Input Telemetry + Thought Log -->
@@ -1068,7 +1273,7 @@
               <img id="frameStream" alt="实时游戏画面" />
               <div id="framePlaceholder" class="feed-empty ef-read">
                 <strong>当前未传输游戏画面</strong>
-                请在右侧选择目标游戏并启动控制，启动后此处将实时呈现送入模型的游戏帧。
+                请在上方选择目标游戏并启动控制，启动后此处将实时呈现送入模型的游戏帧。
               </div>
               <div id="frameOverlay" class="feed-plate"></div>
             </div>
@@ -1118,81 +1323,8 @@
         </section>
       </div>
 
-      <!-- Right Column: Mission Control + Server Inference + Local Telemetry -->
+      <!-- Right Column: Server Inference + Local Telemetry -->
       <div class="col">
-        <!-- Mission Control & Hot Goal Update -->
-        <section class="ef-panel tab-right">
-          <div class="panel-head">
-            <div class="ef-pair">
-              <span class="ef-eyebrow slash">Mission Control</span>
-              <span>游戏启动与任务目标</span>
-            </div>
-            <span id="logPathHint" class="ef-field">就绪</span>
-          </div>
-
-          <form class="ef-form" onsubmit="return false">
-            <div class="form-grid">
-              <div class="field">
-                <label for="gameSelect">目标游戏</label>
-                <select id="gameSelect"></select>
-              </div>
-              <div class="field">
-                <label for="processInput">目标进程名</label>
-                <input id="processInput" placeholder="例如 Endfield.exe / YuanShen.exe" />
-              </div>
-              <div class="field full">
-                <label for="instructionInput">任务目标提示词（运行中可热更新）</label>
-                <div class="goal-row">
-                  <textarea id="instructionInput" placeholder="输入希望模型执行的任务目标"></textarea>
-                  <button id="hotUpdateBtn" class="ef-btn go" type="button" disabled>热更新目标</button>
-                </div>
-              </div>
-            </div>
-
-            <details class="ef-advanced">
-              <summary>展开运行参数（输入模式 / 抓屏方式 / 分辨率 / 服务地址 / 顾问开关）</summary>
-              <div class="form-grid">
-                <div class="field">
-                  <label for="inputMethodSelect">输入模式</label>
-                  <select id="inputMethodSelect"></select>
-                </div>
-                <div class="field">
-                  <label for="captureMethodSelect">抓屏模式</label>
-                  <select id="captureMethodSelect"></select>
-                </div>
-                <div class="field">
-                  <label for="frameSizeSelect">输入分辨率</label>
-                  <select id="frameSizeSelect"></select>
-                </div>
-                <div class="field">
-                  <label for="startDelayInput">启动倒计时（秒）</label>
-                  <input id="startDelayInput" type="number" min="0" max="60" step="0.5" value="3" />
-                </div>
-                <div class="field full">
-                  <label for="modelUrlInput">模型服务地址</label>
-                  <input id="modelUrlInput" placeholder="http://127.0.0.1:8003/v1/chat/completions" />
-                </div>
-                <div class="field full">
-                  <label class="check-line">
-                    <input id="advisorEnabledCheck" type="checkbox" />
-                    <span>启用云端 Advisor 脱困辅助（<span id="advisorModelHint" class="ef-field">未配置模型</span>）</span>
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <div class="ef-actions">
-              <button id="startBtn" class="ef-btn go" type="button">启动控制</button>
-              <button id="pauseBtn" class="ef-btn" type="button" disabled>暂停</button>
-              <button id="stopBtn" class="ef-btn danger" type="button" disabled>停止</button>
-              <button id="advisorBtn" class="ef-btn" type="button" disabled>手动触发 Advisor</button>
-            </div>
-            <div class="hint-line ef-read">
-              同屏操作建议使用 postmessage / window 后台模式，或通过局域网地址在手机、平板或副屏上控制。
-            </div>
-          </form>
-        </section>
-
         <!-- Server Inference Panel -->
         <section class="ef-panel tab-right">
           <div class="panel-head">
@@ -1311,9 +1443,49 @@ const app = {
   chartMode: "latency",
   streamConnected: false,
   es: null,
+  _palette: null,
+  _chartTimer: null,
+  _lastChartDraw: 0,
+  _dirtyOnHidden: false,
 };
 
 const $ = (id) => document.getElementById(id);
+
+function getThemePalette(force = false) {
+  if (app._palette && !force) return app._palette;
+  const style = getComputedStyle(document.documentElement);
+  app._palette = {
+    ink: style.getPropertyValue("--ef-ink").trim() || "#161616",
+    ink2: style.getPropertyValue("--ef-ink-2").trim() || "#5c5c5c",
+    rule: style.getPropertyValue("--ef-rule").trim() || "#d9d9d6",
+    trace: style.getPropertyValue("--ef-trace").trim() || "#161616",
+    signal: style.getPropertyValue("--ef-signal").trim() || "#fffa00",
+    onSignal: style.getPropertyValue("--ef-on-signal").trim() || "#161616",
+  };
+  return app._palette;
+}
+
+function scheduleMetricsChartRender() {
+  if (document.hidden) {
+    app._dirtyOnHidden = true;
+    return;
+  }
+  const now = performance.now();
+  const minInterval = 450;
+  const elapsed = now - app._lastChartDraw;
+  if (elapsed >= minInterval) {
+    if (app._chartTimer) {
+      clearTimeout(app._chartTimer);
+      app._chartTimer = null;
+    }
+    requestAnimationFrame(() => renderMetricsChart());
+  } else if (!app._chartTimer) {
+    app._chartTimer = setTimeout(() => {
+      app._chartTimer = null;
+      if (!document.hidden) requestAnimationFrame(() => renderMetricsChart());
+    }, minInterval - elapsed);
+  }
+}
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -1355,6 +1527,7 @@ function toggleTheme() {
   const next = cur === "dark" ? "light" : "dark";
   root.setAttribute("data-theme", next);
   try { localStorage.setItem("lumine2-ef-theme", next); } catch (_) {}
+  getThemePalette(true);
   renderMouseRadar(app.latestAction?.total_dx ?? 0, app.latestAction?.total_dy ?? 0);
   renderMetricsChart();
 }
@@ -1381,9 +1554,32 @@ function setProgress(elId, pct) {
   el.classList.toggle("is-high", clamped >= 85);
 }
 
-function updatePrivilegeBadge(elevated) {
-  app.clientElevated = Boolean(elevated);
-  $("privCmdVal").textContent = app.clientElevated ? "管理员" : "普通";
+function inputMethodRequiresPrivilege() {
+  const plat = $("platformSelect")?.value || app.state?.platform || "windows";
+  const im = $("inputMethodSelect")?.value || app.state?.input_method || "sendinput";
+  return plat === "windows" && im !== "rover_usb" && im !== "rover_net";
+}
+
+function updatePrivilegeWarning() {
+  const proc = (app.system && app.system.game_process) || {};
+  const privBanner = $("privBanner");
+  const stateEl = $("procStateVal");
+  if (!privBanner || !stateEl) return;
+
+  if (proc.name && proc.running && proc.privilege_mismatch && inputMethodRequiresPrivilege()) {
+    stateEl.textContent = "权限不足";
+    stateEl.className = "v warn";
+    $("privBannerText").textContent =
+      `游戏进程 ${proc.name} (PID ${proc.pid}) 以管理员权限运行，当前客户端权限不足，无法向游戏发送键鼠输入。` +
+      `请以管理员身份重启客户端后再启动，或改用 RoverInput 硬件输入模式。`;
+    privBanner.classList.add("show");
+  } else {
+    if (proc.name && proc.running) {
+      stateEl.textContent = "运行中";
+      stateEl.className = "v";
+    }
+    privBanner.classList.remove("show");
+  }
 }
 
 function populateSelect(selectEl, items, selectedValue) {
@@ -1399,6 +1595,79 @@ function populateSelect(selectEl, items, selectedValue) {
   }
 }
 
+const INPUT_METHOD_LABELS = {
+  sendinput: "sendinput (前台键鼠)",
+  postmessage: "postmessage (后台窗口消息)",
+  rover_usb: "RoverInput (USB)",
+  rover_net: "RoverInput (Network)",
+  cgevent: "cgevent (macOS Quartz)",
+  adb_touch: "adb_touch (安卓触控映射)",
+  adb_key: "adb_key (安卓按键)",
+};
+
+function updateRoverConfigVisibility() {
+  const im = $("inputMethodSelect").value;
+  const field = $("roverConfigField");
+  if (!field) return;
+  if (im === "rover_usb" || im === "rover_net") {
+    field.style.display = "";
+    if (im === "rover_usb") {
+      $("roverAddressLabel").textContent = "RoverInput (USB) 串口（留空自动检测 VID/PID）";
+      $("roverAddressInput").placeholder = "auto（自动检测，如 COM8）";
+    } else {
+      $("roverAddressLabel").textContent = "RoverInput (Network) 地址（留空局域网自动发现）";
+      $("roverAddressInput").placeholder = "auto（自动发现，如 192.168.1.200:9000）";
+    }
+  } else {
+    field.style.display = "none";
+  }
+  updatePrivilegeWarning();
+}
+
+async function handleRoverDetect() {
+  const im = $("inputMethodSelect").value;
+  const mode = im === "rover_usb" ? "usb" : (im === "rover_net" ? "network" : "all");
+  const statusEl = $("roverDetectStatus");
+  const btn = $("roverDetectBtn");
+  btn.disabled = true;
+  statusEl.textContent = mode === "usb" ? "正在扫描 USB RoverInput 设备..." : "正在通过局域网广播发现 RoverInput 节点...";
+  try {
+    const res = await apiPost("/api/rover/discover", { mode });
+    const devices = res.devices || [];
+    if (!devices.length) {
+      statusEl.textContent = mode === "usb"
+        ? "未检测到 RoverInput (USB) 设备，请检查 ESP32-S3 USB/OTG 口连接"
+        : "未发现局域网 RoverInput (Network) 节点，请确认与本机在同一 2.4 GHz 局域网";
+      return;
+    }
+    const dev = devices[0];
+    $("roverAddressInput").value = dev.address || "";
+    const rttText = dev.rtt_ms != null ? `，RTT ${dev.rtt_ms}ms` : "";
+    const hidText = dev.hid_ready === true ? "，HID 就绪" : (dev.hid_ready === false ? "，HID 未挂载" : "");
+    statusEl.textContent = `已检测到 ${devices.length} 台：${dev.address}${rttText}${hidText}`;
+  } catch (err) {
+    statusEl.textContent = `检测失败：${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function syncPlatformMethodOptions(platformName, preferredInput, preferredCapture) {
+  const plat = (app.platforms || []).find((p) => p.name === platformName) || (app.platforms || [])[0];
+  if (!plat) return;
+  const inputChoices = (plat.input_methods || []).map((m) => ({
+    value: m,
+    label: INPUT_METHOD_LABELS[m] || m,
+  }));
+  const captureChoices = plat.capture_methods || [];
+  const rawInputValues = plat.input_methods || [];
+  const nextInput = rawInputValues.includes(preferredInput) ? preferredInput : plat.default_input_method;
+  const nextCapture = captureChoices.includes(preferredCapture) ? preferredCapture : plat.default_capture_method;
+  populateSelect($("inputMethodSelect"), inputChoices, nextInput);
+  populateSelect($("captureMethodSelect"), captureChoices, nextCapture);
+  updateRoverConfigVisibility();
+}
+
 function onGameSelected(pushTarget = true) {
   const name = $("gameSelect").value;
   const g = app.games.find((x) => x.name === name);
@@ -1407,9 +1676,21 @@ function onGameSelected(pushTarget = true) {
   if (status === "idle" || status === "error") {
     $("instructionInput").value = g.default_instruction || "";
     $("processInput").value = g.process_name || "";
-    $("inputMethodSelect").value = g.input_method || "sendinput";
-    $("captureMethodSelect").value = g.capture_method || "window";
+    const platName = g.platform || app.defaults.platform || "windows";
+    if ($("platformSelect").options.length > 0) {
+      $("platformSelect").value = platName;
+      syncPlatformMethodOptions(platName, g.input_method, g.capture_method);
+    } else {
+      $("inputMethodSelect").value = g.input_method || "sendinput";
+      $("captureMethodSelect").value = g.capture_method || "window";
+    }
     $("advisorEnabledCheck").checked = Boolean(g.advisor_enabled);
+    $("advisorPauseWaitCheck").checked = g.advisor_pause_while_waiting !== undefined
+      ? Boolean(g.advisor_pause_while_waiting)
+      : (app.defaults.advisor_pause_while_waiting !== undefined ? Boolean(app.defaults.advisor_pause_while_waiting) : true);
+    $("uiCursorSyncCheck").checked = g.ui_cursor_sync !== undefined
+      ? Boolean(g.ui_cursor_sync)
+      : (app.defaults.ui_cursor_sync !== undefined ? Boolean(app.defaults.ui_cursor_sync) : true);
     $("advisorModelHint").textContent = g.advisor_model || "未配置模型";
   }
   if (pushTarget) syncMonitorTarget();
@@ -1436,8 +1717,16 @@ function renderState() {
     label = cd > 0 ? `倒计时 ${cd.toFixed(1)}S` : "初始化中";
     cls = "cmd-state is-paused";
   } else if (status === "running") {
-    label = s.mouse_paused ? "用户键鼠接管" : "运行中";
-    cls = s.mouse_paused ? "cmd-state is-paused" : "cmd-state is-live";
+    if (s.advisor_busy) {
+      label = "正在向大模型寻求建议";
+      cls = "cmd-state is-advisor";
+    } else if (s.mouse_paused) {
+      label = "用户键鼠接管";
+      cls = "cmd-state is-paused";
+    } else {
+      label = "运行中";
+      cls = "cmd-state is-live";
+    }
   } else if (status === "paused") {
     label = "已暂停";
     cls = "cmd-state is-paused";
@@ -1455,8 +1744,9 @@ function renderState() {
   $("logPathHint").textContent = s.log_path ? s.log_path.split(/[\\/]/).pop() : "就绪";
 
   for (const id of [
-    "gameSelect", "processInput", "inputMethodSelect", "captureMethodSelect",
-    "frameSizeSelect", "startDelayInput", "modelUrlInput", "advisorEnabledCheck",
+    "gameSelect", "processInput", "platformSelect", "inputMethodSelect", "captureMethodSelect",
+    "roverAddressInput", "roverDetectBtn",
+    "frameSizeSelect", "startDelayInput", "modelUrlInput", "advisorEnabledCheck", "advisorPauseWaitCheck", "uiCursorSyncCheck",
   ]) {
     $(id).disabled = active;
   }
@@ -1477,10 +1767,13 @@ function renderState() {
   for (const btn of [$("advisorBtn"), $("topAdvisorBtn")]) {
     btn.disabled = !canAdvisor;
     btn.setAttribute("aria-busy", s.advisor_busy ? "true" : "false");
-    btn.textContent = s.advisor_busy ? "诊断中" : (btn.id === "topAdvisorBtn" ? "求助" : "手动触发 Advisor");
+    btn.textContent = s.advisor_busy
+      ? (btn.id === "topAdvisorBtn" ? "求助中..." : "正在向大模型寻求建议...")
+      : (btn.id === "topAdvisorBtn" ? "求助" : "手动触发 Advisor");
   }
 
   if (s.error) showErrorBanner(s.error);
+  updateAdvisorPendingDisplay();
   if (s.active_subgoal) {
     $("subgoalBannerText").textContent = s.active_subgoal;
     $("subgoalBanner").classList.add("show");
@@ -1532,13 +1825,13 @@ function renderActiveKeys(keys) {
 }
 
 function renderMouseRadar(dx, dy) {
+  if (document.hidden) {
+    app._dirtyOnHidden = true;
+    return;
+  }
   const canvas = $("mouseCanvas");
   const ctx = canvas.getContext("2d");
-  const style = getComputedStyle(document.documentElement);
-  const rule = style.getPropertyValue("--ef-rule").trim() || "#d9d9d6";
-  const ink = style.getPropertyValue("--ef-ink").trim() || "#161616";
-  const trace = style.getPropertyValue("--ef-trace").trim() || "#161616";
-  const signal = style.getPropertyValue("--ef-signal").trim() || "#fffa00";
+  const { rule, ink, trace, signal } = getThemePalette();
 
   const w = canvas.width, h = canvas.height;
   const cx = w / 2, cy = h / 2, r = w / 2 - 8;
@@ -1628,8 +1921,8 @@ function renderThoughtFeed() {
       const body = a.status === "error"
         ? `顾问请求失败：${a.error || "未知错误"}`
         : (a.status === "pending"
-          ? "正在分析近期画面与思考上下文..."
-          : `${a.diagnosis || "分析完成"}${a.subgoal ? ` / 阶段指引：${a.subgoal}` : " / 恢复主目标"}`);
+          ? "正在分析历史线索截图与思考上下文..."
+          : `诊断：${a.diagnosis || "分析完成"}\n${a.subgoal ? `阶段指引：${a.subgoal}` : "阶段指引：恢复主目标"}`);
       const sig = a.matched_signals?.length ? ` / 命中：${a.matched_signals.join("、")}` : "";
       const lat = a.latency_ms ? `${Math.round(a.latency_ms)} ms / ` : "";
       return `
@@ -1665,6 +1958,10 @@ function renderThoughtFeed() {
 }
 
 function renderServerHealth() {
+  if (document.hidden) {
+    app._dirtyOnHidden = true;
+    return;
+  }
   const h = app.serverHealth || {};
   const pill = $("srvModePill");
   const meta = $("srvMetaLine");
@@ -1695,7 +1992,11 @@ function renderServerHealth() {
   setProgress("kvProgress", kvPct);
 }
 
-function renderInferenceMetrics() {
+function renderInferenceMetrics(immediateChart = false) {
+  if (document.hidden) {
+    app._dirtyOnHidden = true;
+    return;
+  }
   const sum = app.metricsSummary || {};
   const latest = sum.latest || (app.metricsHistory.length ? app.metricsHistory[app.metricsHistory.length - 1] : null);
 
@@ -1715,7 +2016,11 @@ function renderInferenceMetrics() {
   const accAvg = sum.avg_accept_rate != null ? ` (均 ${fmtNum(sum.avg_accept_rate, "x", 2)})` : "";
   $("ledgerAccept").textContent = `${latest?.decode_steps ?? "--"} / ${acc}${accAvg}`;
 
-  renderMetricsChart();
+  if (immediateChart) {
+    renderMetricsChart();
+  } else {
+    scheduleMetricsChartRender();
+  }
 }
 
 function setChartMode(mode) {
@@ -1771,17 +2076,14 @@ function _chartSeriesSpec(mode, styles) {
 }
 
 function renderMetricsChart() {
+  if (document.hidden) {
+    app._dirtyOnHidden = true;
+    return;
+  }
+  app._lastChartDraw = performance.now();
   const canvas = $("metricsCanvas");
   if (!canvas) return;
-  const style = getComputedStyle(document.documentElement);
-  const styles = {
-    ink: style.getPropertyValue("--ef-ink").trim() || "#161616",
-    ink2: style.getPropertyValue("--ef-ink-2").trim() || "#5c5c5c",
-    rule: style.getPropertyValue("--ef-rule").trim() || "#d9d9d6",
-    trace: style.getPropertyValue("--ef-trace").trim() || "#161616",
-    signal: style.getPropertyValue("--ef-signal").trim() || "#fffa00",
-    onSignal: style.getPropertyValue("--ef-on-signal").trim() || "#161616",
-  };
+  const styles = getThemePalette();
   const spec = _chartSeriesSpec(app.chartMode, styles);
 
   $("chartLegendKeys").innerHTML = spec.series
@@ -1985,9 +2287,15 @@ function renderMetricsChart() {
 }
 
 function renderSystem() {
+  if (document.hidden) {
+    app._dirtyOnHidden = true;
+    return;
+  }
   const sys = app.system || {};
-  if (sys.client_elevated !== undefined) updatePrivilegeBadge(sys.client_elevated);
-  $("sysSampledAt").textContent = sys.sampled_at ? new Date(sys.sampled_at * 1000).toLocaleTimeString() : "--:--:--";
+  if (sys.client_elevated !== undefined) app.clientElevated = Boolean(sys.client_elevated);
+  const intervalTag = sys.interval_seconds ? `${Math.round(Number(sys.interval_seconds))}s · ` : "";
+  const timeText = sys.sampled_at ? new Date(sys.sampled_at * 1000).toLocaleTimeString() : "--:--:--";
+  $("sysSampledAt").textContent = `${intervalTag}${timeText}`;
 
   const cpu = sys.cpu_percent ?? 0;
   $("cpuText").textContent = `${pad3(Math.round(cpu))}% / ${sys.cpu_count || 0} 线程`;
@@ -2040,21 +2348,9 @@ function renderSystem() {
     $("procDetailVal").textContent = "--";
     privBanner.classList.remove("show");
   } else if (proc.running) {
-    const elevLabel = proc.elevated === true ? "管理员权限" : (proc.elevated === false ? "普通权限" : "权限未知");
     $("procNameVal").textContent = proc.name;
-    $("procDetailVal").textContent = `PID ${proc.pid} / ${(proc.memory_mb || 0).toFixed(0)} MB / ${elevLabel}`;
-    if (proc.privilege_mismatch) {
-      stateEl.textContent = "权限不足";
-      stateEl.className = "v warn";
-      $("privBannerText").textContent =
-        `游戏进程 ${proc.name} (PID ${proc.pid}) 正在以管理员权限运行，当前客户端为普通权限。` +
-        `Windows UIPI 会拦截全部键鼠输入，请以管理员身份重启客户端后再启动。`;
-      privBanner.classList.add("show");
-    } else {
-      stateEl.textContent = "运行中";
-      stateEl.className = "v";
-      privBanner.classList.remove("show");
-    }
+    $("procDetailVal").textContent = `PID ${proc.pid} / ${(proc.memory_mb || 0).toFixed(0)} MB`;
+    updatePrivilegeWarning();
   } else {
     $("procNameVal").textContent = proc.name;
     stateEl.textContent = "未运行";
@@ -2076,7 +2372,7 @@ function applySnapshot(snap) {
   renderAction(snap.latest_action);
   renderThoughtFeed();
   renderServerHealth();
-  renderInferenceMetrics();
+  renderInferenceMetrics(true);
   renderSystem();
 }
 
@@ -2144,17 +2440,36 @@ function connectSSE() {
 
 async function handleStart() {
   hideErrorBanner();
+  const inputMethod = $("inputMethodSelect").value;
   const payload = {
     game: $("gameSelect").value,
     instruction: $("instructionInput").value.trim(),
     process_name: $("processInput").value.trim(),
-    input_method: $("inputMethodSelect").value,
+    platform: $("platformSelect").value,
+    input_method: inputMethod,
     capture_method: $("captureMethodSelect").value,
     frame_size: $("frameSizeSelect").value,
     start_delay: Number($("startDelayInput").value || 0),
     model_api_url: $("modelUrlInput").value.trim(),
     advisor_enabled: $("advisorEnabledCheck").checked,
+    advisor_pause_while_waiting: $("advisorPauseWaitCheck").checked,
+    ui_cursor_sync: $("uiCursorSyncCheck").checked,
   };
+  if (inputMethod === "rover_usb" || inputMethod === "rover_net") {
+    const rawAddr = ($("roverAddressInput").value || "").trim();
+    if (rawAddr && rawAddr.toLowerCase() !== "auto") {
+      if (inputMethod === "rover_usb") {
+        payload.platform_options = { rover: { serial_port: rawAddr } };
+      } else {
+        const parts = rawAddr.split(":");
+        const roverOpt = { host: parts[0].trim() };
+        if (parts.length === 2 && /^\d+$/.test(parts[1].trim())) {
+          roverOpt.port = Number(parts[1].trim());
+        }
+        payload.platform_options = { rover: roverOpt };
+      }
+    }
+  }
   try {
     await apiPost("/api/session/start", payload);
     showToast("已启动游戏控制流程");
@@ -2209,32 +2524,97 @@ async function handleAdvisorTrigger() {
   }
 }
 
-setInterval(() => {
+const ADVISOR_REASON_LABELS = {
+  explicit_help_request: "模型主动求助",
+  puzzle_task: "解谜/机关任务",
+  repeated_thought: "重复思考",
+  thought_uncertainty: "思考困惑/不确定",
+  thought_difficulty: "遇阻未解决",
+  loop_regression: "循环回退",
+  periodic_loop: "周期性循环",
+  manual_hotkey: "手动触发",
+};
+
+function updateAdvisorPendingDisplay() {
   const s = app.state || {};
+  const banner = $("advisorPendingBanner");
+  const textEl = $("advisorPendingBannerText");
+  if (!banner || !textEl) return;
+  if (!s.advisor_busy) {
+    banner.classList.remove("show");
+    return;
+  }
+  const modelPart = s.advisor_model ? `（${s.advisor_model}）` : "";
+  const elapsed = s.advisor_started_at
+    ? Math.max(0, Math.floor(Date.now() / 1000 - Number(s.advisor_started_at)))
+    : 0;
+  const rawReason = s.advisor_trigger_reason || "";
+  const reasonLabel = ADVISOR_REASON_LABELS[rawReason] || rawReason;
+  const signals = Array.isArray(s.advisor_trigger_signals) && s.advisor_trigger_signals.length
+    ? `，命中：${s.advisor_trigger_signals.join("、")}`
+    : "";
+  const reasonPart = reasonLabel ? ` · 触发：${reasonLabel}${signals}` : "";
+  const waitPart = s.advisor_pause_while_waiting === false ? " · 本地模型继续运行" : " · 本地模型已暂停等待";
+  textEl.textContent = `正在向云端大模型${modelPart}寻求建议，已等待 ${elapsed}s${reasonPart}${waitPart}`;
+  banner.classList.add("show");
+}
+
+function updateUptimeDisplay() {
+  const s = app.state || {};
+  const el = $("uptimeVal");
+  let nextText = el.textContent;
   if (s.started_at && (s.status === "running" || s.status === "paused")) {
     const sec = Math.max(0, Math.floor(Date.now() / 1000 - s.started_at));
     const m = String(Math.floor(sec / 60)).padStart(2, "0");
     const r = String(sec % 60).padStart(2, "0");
-    $("uptimeVal").textContent = `${m}:${r}`;
+    nextText = `${m}:${r}`;
   } else if (s.status === "idle") {
-    $("uptimeVal").textContent = "00:00";
+    nextText = "00:00";
   }
+  if (el.textContent !== nextText) el.textContent = nextText;
+}
+
+setInterval(() => {
+  if (document.hidden) return;
+  updateUptimeDisplay();
+  updateAdvisorPendingDisplay();
 }, 1000);
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && app._dirtyOnHidden) {
+    app._dirtyOnHidden = false;
+    updateUptimeDisplay();
+    updateAdvisorPendingDisplay();
+    renderMouseRadar(app.latestAction?.total_dx ?? 0, app.latestAction?.total_dy ?? 0);
+    renderServerHealth();
+    renderInferenceMetrics(true);
+    renderSystem();
+  }
+});
 
 async function bootstrap() {
   const res = await fetch("/api/bootstrap");
   const data = await res.json();
   app.games = data.games || [];
   app.defaults = data.defaults || {};
-  updatePrivilegeBadge(data.client_elevated);
+  app.platforms = data.platforms || [];
+  app.clientElevated = Boolean(data.client_elevated);
 
   populateSelect(
     $("gameSelect"),
     app.games.map((g) => ({ value: g.name, label: `${g.name}${g.process_name ? ` (${g.process_name})` : ""}` })),
     data.state?.game || app.defaults.game
   );
-  populateSelect($("inputMethodSelect"), data.input_methods || ["sendinput", "postmessage"], app.defaults.input_method);
-  populateSelect($("captureMethodSelect"), data.capture_methods || ["window", "monitor"], app.defaults.capture_method);
+  populateSelect(
+    $("platformSelect"),
+    app.platforms.map((p) => ({ value: p.name, label: p.display_name || p.name })),
+    data.state?.platform || app.defaults.platform || "windows"
+  );
+  syncPlatformMethodOptions(
+    $("platformSelect").value || app.defaults.platform || "windows",
+    data.state?.input_method || app.defaults.input_method,
+    data.state?.capture_method || app.defaults.capture_method
+  );
   populateSelect($("frameSizeSelect"), data.frame_size_presets || ["1280x720"], app.defaults.frame_size);
 
   $("startDelayInput").value = app.defaults.start_delay ?? 3;
@@ -2250,6 +2630,9 @@ async function bootstrap() {
 }
 
 $("gameSelect").addEventListener("change", () => onGameSelected(true));
+$("platformSelect").addEventListener("change", () => syncPlatformMethodOptions($("platformSelect").value));
+$("inputMethodSelect").addEventListener("change", updateRoverConfigVisibility);
+$("roverDetectBtn").addEventListener("click", handleRoverDetect);
 $("processInput").addEventListener("change", syncMonitorTarget);
 $("modelUrlInput").addEventListener("change", syncMonitorTarget);
 $("startBtn").addEventListener("click", handleStart);
