@@ -102,6 +102,18 @@
         "D": "continuous",
         "Shift": "continuous"
       }
+    },
+    "wuthering_waves_cn": {
+      "instruction": "推进游戏主线剧情",
+      "handoff_release_keys": ["W", "A", "S", "D"],
+      "process_name": "Client-Win64-Shipping.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     }
   }
 }

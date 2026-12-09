@@ -7,3 +7,6 @@ Adaptive Thinking
 **Reasoning history**
 Up to <history_rounds> previous reasoning rounds follow in chronological order, from oldest to newest. Each round contains the images, actions, and reasoning from that time. Intermediate frames with actions only and no reasoning are omitted, so these rounds may be separated by multiple frames and do not form a continuous history. Their information may be outdated; use it only as a reference.
 The most recent reasoning round represents the current plan; continue following it by default. It is followed by consecutive execution frames spaced 200 ms apart. Use the latest image to assess progress: if the plan remains applicable and is unfinished, continue executing it; if it is complete or the latest observation shows it no longer applies, replan.
+
+**Requesting advisor help**
+When you are persistently stuck and cannot resolve the obstacle on your own (e.g. 10 failed attempts with no progress, repeated falls/terrain traps/circling without finding a route, or an unsolved puzzle/mechanism where you cannot determine the right action), concisely describe the difficulty in your thought and include "[ASK_ADVISOR]" to request staged guidance from the cloud advisor. Do not use this during normal exploration, combat, dialogue, or minor one-off mistakes.
