@@ -99,6 +99,7 @@ Only explicitly profiled `continuous` movement keys can stay held after the last
 |---|---|
 | Install, connect, start and stop | [Five-step installation guide](docs/INSTALL.md) |
 | Set the server address, task and keys | [Connection](docs/CONFIGURATION.md#connection) · [Game settings](docs/CONFIGURATION.md#games) |
+| Switch platforms (Windows / macOS / Android emulator) or write a backend | [Platform Abstraction &amp; Backends](docs/PLATFORMS.md) · [Input &amp; Window Capture](docs/INPUT_METHODS.md) |
 | Look up all startup options | [Command-line arguments](docs/CONFIGURATION.md#command-line) |
 | Understand Reasoning / Instant or add a game | [Modes](docs/CONFIGURATION.md#modes) · [Prompts](docs/CONFIGURATION.md#prompts) |
 | Inspect focus handling, retries and logs | [Runtime notes](docs/INSTALL.md#step-4) · [Logs](docs/INSTALL.md#step-5) |
@@ -125,9 +126,10 @@ client/
 │   │   ├── interruptible.py  Interruptible client wrapper; resets once at startup
 │   │   └── action_protocol.py  Action parsing, mouse splitting, key mapping and timing constants
 │   └── env/
-│       ├── game_env.py       Gymnasium wrapper: capture, focus and timed action execution
-│       ├── windows_input.py  Keyboard, mouse buttons, relative movement and scrolling
-│       └── stop_hotkey.py    Ctrl+F12 and the shared stop event
+│       ├── game_env.py       Platform-agnostic Gymnasium wrapper: buffering, 30 Hz pacing and safe release
+│       ├── platforms/        Platform backend layer (base / registry / windows / macos / android)
+│       ├── windows_input.py  Windows scan-code keyboard, mouse buttons, relative/absolute move and scrolling
+│       └── stop_hotkey.py    Ctrl+F12 pause/resume hotkey and shared stop/pause events
 ├── prompts/          Game prompts and mode endings
 ├── config.json       User configuration
 ├── docs/             Installation and configuration

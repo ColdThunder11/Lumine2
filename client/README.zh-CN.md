@@ -99,6 +99,7 @@ python run.py --game cyberpunk_2077_en --model-api-url http://127.0.0.1:8765
 |---|---|
 | 安装、连接、启动与停止 | [五步安装指南](docs/INSTALL.zh-CN.md) |
 | 设置服务地址、任务与按键 | [连接设置](docs/CONFIGURATION.zh-CN.md#connection) · [游戏配置](docs/CONFIGURATION.zh-CN.md#games) |
+| 切换多平台（Windows / macOS / 安卓模拟器）与扩展后端 | [平台解耦与多平台后端](docs/PLATFORMS.zh-CN.md) · [输入方式与窗口截图](docs/INPUT_METHODS.zh-CN.md) |
 | 查询完整启动参数 | [命令行参数](docs/CONFIGURATION.zh-CN.md#command-line) |
 | 理解 Reasoning / Instant 模式，添加游戏 | [模式说明](docs/CONFIGURATION.zh-CN.md#modes) · [提示词](docs/CONFIGURATION.zh-CN.md#prompts) |
 | 查看失焦处理、重试与日志 | [运行备注](docs/INSTALL.zh-CN.md#step-4) · [日志](docs/INSTALL.zh-CN.md#step-5) |
@@ -125,9 +126,10 @@ client/
 │   │   ├── interruptible.py  模型客户端的包装：按 Ctrl+F12 可中断请求，启动时只 reset 一次
 │   │   └── action_protocol.py  模型动作格式：动作解析、鼠标拆分、按键名映射、与提示词一致的时序常量（OBS_FPS、ACTION_FPS、NUM_CHUNK）
 │   └── env/
-│       ├── game_env.py   Gymnasium 封装：截图、窗口焦点、动作执行（含高精度 ActionTimer）
-│       ├── windows_input.py  按键、鼠标按钮、相对移动和滚轮输入
-│       └── stop_hotkey.py    Ctrl+F12 停止热键，以及各线程共用的停止事件
+│       ├── game_env.py   平台无关的 Gymnasium 封装：帧缓冲、30 Hz 动作调度与安全释放
+│       ├── platforms/    平台后端抽象层（base / registry / windows / macos / android）
+│       ├── windows_input.py  Windows 扫描码按键、鼠标按钮、相对/绝对移动和滚轮输入
+│       └── stop_hotkey.py    Ctrl+F12 暂停/恢复热键，以及各线程共用的停止事件
 ├── prompts/          游戏提示词与模式结尾
 ├── config.json       用户配置
 ├── docs/             安装与配置指南

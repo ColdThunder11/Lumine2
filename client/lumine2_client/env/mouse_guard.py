@@ -20,6 +20,7 @@ input ends.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import sys
@@ -57,6 +58,7 @@ LLKHF_INJECTED = 0x00000010
 LLKHF_LOWER_IL_INJECTED = 0x00000002
 
 RID_INPUT = 0x10000003
+RIDI_DEVICENAME = 0x20000007
 RIDEV_REMOVE = 0x00000001
 RIDEV_INPUTSINK = 0x00000100
 RIM_TYPEMOUSE = 0
@@ -258,11 +260,19 @@ class UserMouseGuard:
         *,
         clock: Callable[[], float] = time.monotonic,
         get_key_state: Callable[[int], int] | None = None,
+        ignored_vid_pids: set[tuple[int, int]] | frozenset[tuple[int, int]] | list[tuple[int, int]] = (),
+        device_name_fn: Callable[[int], str | None] | None = None,
     ) -> None:
         self.pause_seconds = max(0.0, float(pause_seconds))
         self._clock = clock
         self._get_key_state = get_key_state
+        self._ignored_vid_pid_tags = tuple(
+            f"VID_{int(vid):04X}&PID_{int(pid):04X}" for vid, pid in ignored_vid_pids
+        )
+        self._device_name_fn = device_name_fn
+        self._ignored_device_cache: dict[int, bool] = {}
         self._pause_until = 0.0
+        self._suppress_ll_move_until = 0.0
         self._held_keys: set[int] = set()
         self._held_mouse_buttons: set[int] = set()
         self._last_abs_mouse_pos: tuple[int, int] | None = None
@@ -342,17 +352,51 @@ class UserMouseGuard:
             if deadline > self._pause_until:
                 self._pause_until = deadline
 
+    def add_ignored_vid_pid(self, vid: int, pid: int) -> None:
+        """Exclude a USB HID VID/PID pair (e.g. dynamically discovered RoverInput) from takeover detection."""
+        tag = f"VID_{int(vid):04X}&PID_{int(pid):04X}"
+        with self._lock:
+            if tag not in self._ignored_vid_pid_tags:
+                self._ignored_vid_pid_tags = (*self._ignored_vid_pid_tags, tag)
+                self._ignored_device_cache.clear()
+
+    @contextmanager
+    def suppress_synthetic(self, grace_seconds: float = 0.03):
+        """Suppress WH_MOUSE_LL WM_MOUSEMOVE false positives while Lumine 2 calls SetCursorPos.
+
+        Does NOT suppress real physical WM_INPUT Raw Input events or mouse clicks.
+        """
+        with self._lock:
+            self._suppress_ll_move_until = max(self._suppress_ll_move_until, self._clock() + max(0.0, grace_seconds) + 1.0)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._suppress_ll_move_until = self._clock() + max(0.0, grace_seconds)
+
+    def _is_ll_move_suppressed(self) -> bool:
+        now = self._clock()
+        with self._lock:
+            return now < self._suppress_ll_move_until
+
     def on_physical_key(self, vk_code: int, pressed: bool) -> None:
         if self.pause_seconds <= 0 or vk_code in _IGNORED_OPERATOR_VKS:
             return
-        deadline = self._clock() + self.pause_seconds
+        now = self._clock()
+        deadline = now + self.pause_seconds
         with self._lock:
             if pressed:
                 self._held_keys.add(int(vk_code))
+                if deadline > self._pause_until:
+                    self._pause_until = deadline
             else:
+                was_held = int(vk_code) in self._held_keys
                 self._held_keys.discard(int(vk_code))
-            if deadline > self._pause_until:
-                self._pause_until = deadline
+                # Only extend pause on KEYUP if this key was tracked as held or takeover is already active;
+                # avoids stray KEYUP (e.g. releasing Ctrl right after Ctrl+F12 resume) starting a new pause.
+                if was_held or self._held_keys or self._held_mouse_buttons or now < self._pause_until:
+                    if deadline > self._pause_until:
+                        self._pause_until = deadline
 
     def on_physical_mouse_button(self, vk_code: int, pressed: bool) -> None:
         if self.pause_seconds <= 0:
@@ -366,6 +410,42 @@ class UserMouseGuard:
             if deadline > self._pause_until:
                 self._pause_until = deadline
 
+    def _query_raw_device_name(self, h_device: int) -> str | None:
+        if self._device_name_fn is not None:
+            return self._device_name_fn(h_device)
+        if sys.platform != "win32" or self._user32 is None or not h_device:
+            return None
+        try:
+            size = wintypes.UINT(0)
+            self._user32.GetRawInputDeviceInfoW(
+                wintypes.HANDLE(h_device), RIDI_DEVICENAME, None, ctypes.byref(size),
+            )
+            if size.value <= 0 or size.value > 2048:
+                return None
+            buf = ctypes.create_unicode_buffer(size.value)
+            ret = self._user32.GetRawInputDeviceInfoW(
+                wintypes.HANDLE(h_device), RIDI_DEVICENAME, buf, ctypes.byref(size),
+            )
+            if ret == 0xFFFFFFFF:
+                return None
+            return buf.value
+        except Exception:
+            return None
+
+    def _is_ignored_device(self, h_device: int) -> bool:
+        with self._lock:
+            tags = self._ignored_vid_pid_tags
+            if not tags or not h_device:
+                return False
+            cached = self._ignored_device_cache.get(h_device)
+        if cached is not None:
+            return cached
+        name = (self._query_raw_device_name(h_device) or "").upper()
+        with self._lock:
+            ignored = any(tag in name for tag in self._ignored_vid_pid_tags)
+            self._ignored_device_cache[h_device] = ignored
+        return ignored
+
     def on_raw_mouse_input(
         self,
         us_flags: int,
@@ -377,7 +457,12 @@ class UserMouseGuard:
         extra_info: int = 0,
     ) -> bool:
         """Process one Win32 RAWMOUSE packet; return True if physical user activity was detected."""
-        if self.pause_seconds <= 0 or not h_device or extra_info == LUMINE_INPUT_MAGIC:
+        if (
+            self.pause_seconds <= 0
+            or not h_device
+            or extra_info == LUMINE_INPUT_MAGIC
+            or self._is_ignored_device(h_device)
+        ):
             return False
         triggered = False
         if us_button_flags & RI_MOUSE_LEFT_BUTTON_DOWN:
@@ -423,7 +508,12 @@ class UserMouseGuard:
         extra_info: int = 0,
     ) -> bool:
         """Process one Win32 RAWKEYBOARD packet; return True if physical user activity was detected."""
-        if self.pause_seconds <= 0 or not h_device or extra_info == LUMINE_INPUT_MAGIC:
+        if (
+            self.pause_seconds <= 0
+            or not h_device
+            or extra_info == LUMINE_INPUT_MAGIC
+            or self._is_ignored_device(h_device)
+        ):
             return False
         vk = int(vkey)
         if vk in (0, 0xFF) or vk in _IGNORED_OPERATOR_VKS:
@@ -489,6 +579,10 @@ class UserMouseGuard:
             ctypes.POINTER(wintypes.UINT), wintypes.UINT,
         ]
         user32.GetRawInputData.restype = wintypes.UINT
+        user32.GetRawInputDeviceInfoW.argtypes = [
+            wintypes.HANDLE, wintypes.UINT, ctypes.c_void_p, ctypes.POINTER(wintypes.UINT),
+        ]
+        user32.GetRawInputDeviceInfoW.restype = wintypes.UINT
 
         user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
         user32.SetWindowsHookExW.restype = wintypes.HANDLE
@@ -545,6 +639,9 @@ class UserMouseGuard:
                         self.on_physical_mouse_button(_MOUSE_DOWN_VK[wParam], True)
                     elif wParam in _MOUSE_UP_VK:
                         self.on_physical_mouse_button(_MOUSE_UP_VK[wParam], False)
+                    elif wParam == WM_MOUSEMOVE:
+                        if not self._is_ll_move_suppressed():
+                            self.trigger()
                     elif wParam in _MOUSE_MOTION_MSGS:
                         self.trigger()
             return user32.CallNextHookEx(self._mouse_hook, nCode, wParam, lParam)
@@ -597,8 +694,12 @@ class UserMouseGuard:
             except Exception:
                 pass
 
-            self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_hook_proc, None, 0)
-            self._kbd_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_hook_proc, None, 0)
+            # When hardware HID actuators (e.g. RoverInput ESP32-S3) are excluded by VID/PID,
+            # rely solely on WM_INPUT Raw Input because WH_MOUSE_LL/WH_KEYBOARD_LL do not
+            # expose hDevice and would misclassify the AI's own USB HID packets as human input.
+            if not (self._ignored_vid_pid_tags and raw_registered):
+                self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_hook_proc, None, 0)
+                self._kbd_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_hook_proc, None, 0)
             self._ready.set()
             if not raw_registered and not self._mouse_hook and not self._kbd_hook:
                 if hwnd:

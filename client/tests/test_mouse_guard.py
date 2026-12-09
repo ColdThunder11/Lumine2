@@ -209,6 +209,7 @@ class UserMouseGuardTests(unittest.TestCase):
         stop_ev = threading.Event()
         pause_ev = threading.Event()
         refocus_calls = []
+        resume_init_calls = []
 
         class FakeGame:
             stop_event = stop_ev
@@ -243,6 +244,9 @@ class UserMouseGuardTests(unittest.TestCase):
                 refocus_calls.append(time.monotonic())
                 return True
 
+            def on_resume_from_pause(self):
+                resume_init_calls.append(time.monotonic())
+
             def step(self, action, **kwargs):
                 pass
 
@@ -274,6 +278,7 @@ class UserMouseGuardTests(unittest.TestCase):
         threading.Thread(target=resume_soon, daemon=True).start()
         run_loop(FakeGame(), FakeModel(), args, io.StringIO(), system_prompt="测试")
         self.assertGreaterEqual(len(refocus_calls), 1)
+        self.assertGreaterEqual(len(resume_init_calls), 1)
         self.assertEqual(len(seen_user_contents), 2)
         first_texts = [p["text"] for p in seen_user_contents[0] if p.get("type") == "text"]
         second_texts = [p["text"] for p in seen_user_contents[1] if p.get("type") == "text"]
@@ -334,6 +339,26 @@ class UserMouseGuardTests(unittest.TestCase):
         down_vks.clear()
         self.assertTrue(guard.on_raw_keyboard_input(ord("A"), RI_KEY_BREAK, h_device=123))
         self.assertEqual(guard.held_env_keys(), frozenset())
+
+    def test_stray_keyup_after_clear_and_suppress_synthetic(self):
+        now = [100.0]
+        guard = UserMouseGuard(pause_seconds=1.0, clock=lambda: now[0], get_key_state=lambda _: 0)
+        guard.on_physical_key(0x11, True)  # Ctrl down
+        self.assertTrue(guard.is_paused())
+        guard.clear()
+        self.assertFalse(guard.is_paused())
+        # Releasing Ctrl right after Ctrl+F12 manual resume + clear() must NOT trigger a new pause.
+        guard.on_physical_key(0x11, False)
+        self.assertFalse(guard.is_paused())
+
+        # suppress_synthetic suppresses WH_MOUSE_LL WM_MOUSEMOVE only during the window.
+        self.assertFalse(guard._is_ll_move_suppressed())
+        with guard.suppress_synthetic(grace_seconds=0.05):
+            self.assertTrue(guard._is_ll_move_suppressed())
+        now[0] = 100.04
+        self.assertTrue(guard._is_ll_move_suppressed())
+        now[0] = 100.06
+        self.assertFalse(guard._is_ll_move_suppressed())
 
     def test_win32_raw_input_registers_and_reenters_cleanly(self):
         import sys

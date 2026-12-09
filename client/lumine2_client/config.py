@@ -6,8 +6,14 @@ from lumine2_client.model.action_protocol import canonical_key
 from lumine2_client.model.advisor import AdvisorSettings
 from lumine2_client.env.action_continuity import ContinuitySettings, action_profile
 from lumine2_client.env.mouse_mapping import parse_mouse_scale
-from lumine2_client.env.post_message import INPUT_METHODS
-from lumine2_client.env.window_capture import CAPTURE_METHODS
+from lumine2_client.env.platforms import (
+    AUTO_PLATFORM,
+    BackendConfig,
+    all_capture_methods,
+    all_input_methods,
+    get_platform_class,
+    list_platform_choices,
+)
 from lumine2_client.paths import CONFIG_PATH
 
 
@@ -16,12 +22,27 @@ from lumine2_client.paths import CONFIG_PATH
 # makes sense per game.
 REQUIRED_CONFIG_FIELDS = {"default_instruction", "default_handoff_release_keys"}
 CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {
-    "games", "action_continuity", "input_method", "capture_method", "mouse_scale", "advisor",
+    "games", "action_continuity", "platform", "platform_options",
+    "input_method", "capture_method", "mouse_scale", "ui_cursor_sync", "advisor",
 }
 GAME_CONFIG_FIELDS = {
     "instruction", "process_name", "handoff_release_keys", "action_profile",
-    "input_method", "capture_method", "mouse_scale", "advisor",
+    "platform", "platform_options", "input_method", "capture_method", "mouse_scale", "ui_cursor_sync", "advisor",
 }
+
+
+def _merge_platform_options(*dicts):
+    """Shallow-to-nested merge of platform_options dicts (later entries override earlier ones)."""
+    merged = {}
+    for item in dicts:
+        if not item:
+            continue
+        for key, value in item.items():
+            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key] = _merge_platform_options(merged[key], value)
+            else:
+                merged[key] = value
+    return merged
 
 
 def read_config(config_path, known_games):
@@ -56,14 +77,23 @@ def _check_section(section, allowed, where):
     for field in ("default_instruction", "instruction", "process_name"):
         if field in section and (not isinstance(section[field], str) or not section[field].strip()):
             raise ValueError(f"{where}: {field} must be a non-empty string")
-    for field, choices in (("input_method", INPUT_METHODS), ("capture_method", CAPTURE_METHODS)):
-        if field in section and section[field] not in choices:
+    if "platform" in section:
+        platform_choices = list_platform_choices()
+        if not isinstance(section["platform"], str) or section["platform"] not in platform_choices:
+            raise ValueError(f"{where}: platform must be one of: {', '.join(platform_choices)}")
+    if "platform_options" in section:
+        if not isinstance(section["platform_options"], dict):
+            raise ValueError(f"{where}: platform_options must be a JSON object")
+    for field, choices in (("input_method", all_input_methods()), ("capture_method", all_capture_methods())):
+        if field in section and (not isinstance(section[field], str) or section[field] not in choices):
             raise ValueError(f"{where}: {field} must be one of: {', '.join(choices)}")
     if "mouse_scale" in section:
         try:
             section["mouse_scale"] = parse_mouse_scale(section["mouse_scale"])
         except ValueError as exc:
             raise ValueError(f"{where}: invalid mouse_scale: {exc}") from exc
+    if "ui_cursor_sync" in section and not isinstance(section["ui_cursor_sync"], bool):
+        raise ValueError(f"{where}: ui_cursor_sync must be a boolean")
     for field, parse in (("action_continuity", ContinuitySettings.read),
                          ("action_profile", action_profile),
                          ("advisor", AdvisorSettings.read)):
@@ -99,16 +129,50 @@ def apply_config(args, known_games):
     args.handoff_release_keys = game_config.get("handoff_release_keys", config["default_handoff_release_keys"])
     args.action_continuity = config.get("action_continuity", ContinuitySettings())
     args.action_profile = game_config.get("action_profile", {})
-    args.input_method = (args.input_method or game_config.get("input_method")
-                         or config.get("input_method") or "sendinput")
-    if args.input_method == "postmessage" and not args.process_name:
-        # Without a process, the foreground window at the end of the countdown would receive every action.
-        raise ValueError(f"input_method postmessage requires process_name: set games.{args.game}.process_name "
-                         "in config.json or pass --process-name")
-    # Posted input does not need the game in front, so capture its window itself unless configured otherwise.
-    default_capture = "window" if args.input_method == "postmessage" else "monitor"
-    args.capture_method = (args.capture_method or game_config.get("capture_method")
-                           or config.get("capture_method") or default_capture)
+
+    raw_platform = (
+        getattr(args, "platform", None)
+        or game_config.get("platform")
+        or config.get("platform")
+        or AUTO_PLATFORM
+    )
+    backend_cls = get_platform_class(raw_platform)
+    caps = backend_cls.capabilities()
+    args.platform = caps.name
+    args.platform_options = _merge_platform_options(
+        config.get("platform_options"),
+        game_config.get("platform_options"),
+        getattr(args, "platform_options", None),
+    )
+
+    args.input_method = (
+        args.input_method
+        or game_config.get("input_method")
+        or config.get("input_method")
+        or caps.default_input_method
+    )
+    default_capture = backend_cls.default_capture_method_for(args.input_method)
+    args.capture_method = (
+        args.capture_method
+        or game_config.get("capture_method")
+        or config.get("capture_method")
+        or default_capture
+    )
+
+    backend_cls.validate_config(
+        BackendConfig(
+            platform=args.platform,
+            input_method=args.input_method,
+            capture_method=args.capture_method,
+            process_name=args.process_name,
+            monitor_index=getattr(args, "monitor_index", 1),
+            crop_to_window=not getattr(args, "no_crop_window", False),
+            mouse_scale=getattr(args, "mouse_scale", None),
+            options=args.platform_options,
+        ),
+        game_name=args.game,
+    )
+
     if not getattr(args, "_mouse_scale_explicit", False):
         if "mouse_scale" in game_config:
             args.mouse_scale = game_config["mouse_scale"]
@@ -116,6 +180,15 @@ def apply_config(args, known_games):
             args.mouse_scale = config["mouse_scale"]
         else:
             args.mouse_scale = None
+    cli_ui_sync = getattr(args, "ui_cursor_sync", None)
+    if cli_ui_sync is not None:
+        args.ui_cursor_sync = bool(cli_ui_sync)
+    elif "ui_cursor_sync" in game_config:
+        args.ui_cursor_sync = bool(game_config["ui_cursor_sync"])
+    elif "ui_cursor_sync" in config:
+        args.ui_cursor_sync = bool(config["ui_cursor_sync"])
+    else:
+        args.ui_cursor_sync = True
     base_advisor = game_config.get("advisor", config.get("advisor"))
     args.advisor = AdvisorSettings.resolve(
         base_advisor,
@@ -124,6 +197,7 @@ def apply_config(args, known_games):
         cli_thought_repeat=getattr(args, "advisor_thought_repeat", None),
         cli_uncertainty_threshold=getattr(args, "advisor_uncertainty_threshold", None),
         cli_difficulty_threshold=getattr(args, "advisor_difficulty_threshold", None),
+        cli_puzzle_threshold=getattr(args, "advisor_puzzle_threshold", None),
         cli_cooldown_seconds=getattr(args, "advisor_cooldown_seconds", None),
-        cli_pause_while_waiting=True if getattr(args, "advisor_pause_while_waiting", False) else None,
+        cli_pause_while_waiting=getattr(args, "advisor_pause_while_waiting", None),
     )

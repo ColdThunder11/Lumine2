@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 
 CAPTURE_METHODS = ("monitor", "window")
 
@@ -10,9 +11,30 @@ SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
+MONITOR_DEFAULTTONEAREST = 2
+MONITORINFOF_PRIMARY = 1
 _DPI_SCALE_RATIO_TOLERANCE = 0.03
 
 _api_cache = None
+
+
+@dataclass(frozen=True)
+class MonitorInfo:
+    """Physical display geometry and per-monitor DPI matching Win32/WGC enumeration order."""
+
+    index: int                           # 1-based index matching EnumDisplayMonitors / windows-capture
+    hmonitor: int
+    rect: tuple[int, int, int, int]      # (left, top, right, bottom) in physical screen pixels
+    dpi_scale: float = 1.0
+    primary: bool = False
+
+    @property
+    def width(self) -> int:
+        return self.rect[2] - self.rect[0]
+
+    @property
+    def height(self) -> int:
+        return self.rect[3] - self.rect[1]
 
 
 def _api():
@@ -28,6 +50,12 @@ def _api():
         user32.ClientToScreen.restype = wintypes.BOOL
         user32.GetSystemMetrics.argtypes = [ctypes.c_int]
         user32.GetSystemMetrics.restype = ctypes.c_int
+        if hasattr(user32, "MonitorFromWindow"):
+            user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.MonitorFromWindow.restype = wintypes.HANDLE
+        if hasattr(user32, "MonitorFromPoint"):
+            user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+            user32.MonitorFromPoint.restype = wintypes.HANDLE
         if hasattr(user32, "GetDpiForWindow"):
             user32.GetDpiForWindow.argtypes = [wintypes.HWND]
             user32.GetDpiForWindow.restype = wintypes.UINT
@@ -41,15 +69,121 @@ def _api():
     return _api_cache
 
 
+def _dpi_for_hmonitor(hmon) -> int:
+    if not hmon:
+        return 0
+    try:
+        shcore = ctypes.WinDLL("shcore")
+        shcore.GetDpiForMonitor.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT),
+        ]
+        shcore.GetDpiForMonitor.restype = ctypes.c_long
+        dx, dy = wintypes.UINT(0), wintypes.UINT(0)
+        if shcore.GetDpiForMonitor(wintypes.HANDLE(int(hmon)), 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value > 0:
+            return int(dx.value)
+    except Exception:
+        pass
+    return 0
+
+
 def window_dpi_scale(hwnd=None):
-    """Return the DPI scale factor (e.g. 1.75 for 175%) for a window or the system."""
+    """Return the physical monitor DPI scale factor (e.g. 1.75 for 175%) for a window or the system.
+
+    Prefers ``GetDpiForMonitor`` over ``GetDpiForWindow`` because ``GetDpiForWindow``
+    always reports 96 (1.0x) for DPI-unaware game windows even on a 175% DPI display.
+    """
     user32, _ = _api()
     dpi = 0
-    if hwnd and hasattr(user32, "GetDpiForWindow"):
+    if hwnd and hasattr(user32, "MonitorFromWindow"):
+        try:
+            hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), MONITOR_DEFAULTTONEAREST)
+            dpi = _dpi_for_hmonitor(hmon)
+        except Exception:
+            pass
+    if dpi <= 0 and hwnd and hasattr(user32, "GetDpiForWindow"):
         dpi = int(user32.GetDpiForWindow(hwnd) or 0)
     if dpi <= 0 and hasattr(user32, "GetDpiForSystem"):
         dpi = int(user32.GetDpiForSystem() or 0)
     return (dpi / 96.0) if dpi > 0 else 1.0
+
+
+def dpi_scale_for_point(x: int, y: int) -> float:
+    """Return the physical monitor DPI scale factor at screen pixel ``(x, y)``."""
+    user32, _ = _api()
+    dpi = 0
+    if hasattr(user32, "MonitorFromPoint"):
+        try:
+            hmon = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST)
+            dpi = _dpi_for_hmonitor(hmon)
+        except Exception:
+            pass
+    if dpi <= 0 and hasattr(user32, "GetDpiForSystem"):
+        dpi = int(user32.GetDpiForSystem() or 0)
+    return (dpi / 96.0) if dpi > 0 else 1.0
+
+
+def list_monitors_info() -> list[MonitorInfo]:
+    """Enumerate all displays in 1-based Win32/windows-capture order with physical rects and DPI."""
+    try:
+        import win32api
+    except Exception:
+        return []
+    result: list[MonitorInfo] = []
+    try:
+        monitors = win32api.EnumDisplayMonitors()
+    except Exception:
+        return []
+    for idx, (hmon, _, _rect) in enumerate(monitors, start=1):
+        try:
+            info = win32api.GetMonitorInfo(hmon)
+            mrect = tuple(int(v) for v in info["Monitor"])
+            primary = bool(info.get("Flags", 0) & MONITORINFOF_PRIMARY)
+            h_int = int(hmon)
+            dpi = _dpi_for_hmonitor(h_int)
+            scale = (dpi / 96.0) if dpi > 0 else 1.0
+            result.append(MonitorInfo(
+                index=idx,
+                hmonitor=h_int,
+                rect=mrect,
+                dpi_scale=scale,
+                primary=primary,
+            ))
+        except Exception:
+            continue
+    return result
+
+
+def monitor_info_for_window(hwnd) -> MonitorInfo | None:
+    """Resolve the ``MonitorInfo`` hosting ``hwnd`` (including 1-based WGC monitor_index)."""
+    if not hwnd:
+        return None
+    monitors = list_monitors_info()
+    if not monitors:
+        return None
+    user32, _ = _api()
+    target_hmon = None
+    if hasattr(user32, "MonitorFromWindow"):
+        try:
+            hmon = user32.MonitorFromWindow(wintypes.HWND(int(hwnd)), MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                target_hmon = int(hmon)
+        except Exception:
+            pass
+    if target_hmon is not None:
+        for m in monitors:
+            if m.hmonitor == target_hmon:
+                return m
+    # Fallback: match by window center point against monitor rects.
+    try:
+        win_rect, _, client = window_geometry(int(hwnd))
+        cx = client[0] + client[2] // 2 if client[2] > 0 else (win_rect[0] + win_rect[2]) // 2
+        cy = client[1] + client[3] // 2 if client[3] > 0 else (win_rect[1] + win_rect[3]) // 2
+        for m in monitors:
+            if m.rect[0] <= cx < m.rect[2] and m.rect[1] <= cy < m.rect[3]:
+                return m
+    except Exception:
+        pass
+    return monitors[0]
 
 
 def virtual_screen_rect():

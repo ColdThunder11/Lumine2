@@ -1,1 +1,1 @@
-"""Windows game capture and input control."""
+"""Platform-decoupled game capture, target lifecycle, and input control."""

@@ -28,6 +28,160 @@ INPUT_HANDOFF_GRACE_SECONDS = 0.700
 # must survive slower action or reasoning turns so dragged items are not dropped.
 MOUSE_HOLD_HANDOFF_GRACE_SECONDS = 2.500
 _MOUSE_HOLD_KEYS = frozenset({"LMB", "RMB", "MMB"})
+# UI closed-loop cursor sync: wait for UI mouse moves/clicks to finish and capture a fresh
+# post-action frame before querying the next model step (avoids 1-step stale-cursor overshoot).
+UI_CURSOR_SYNC_MIN_DELTA = 4
+UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS = 0.06
+UI_CURSOR_SYNC_CLICK_FRESH_FRAME_TIMEOUT_SECONDS = 0.10
+_UI_SYNC_MOUSE_BUTTONS = frozenset({"LMB", "RMB", "MMB", "LB", "RB", "MB"})
+
+
+def _split_total_delta(total_dx: int, total_dy: int, count: int) -> list[tuple[int, int]]:
+    """Split ``(total_dx, total_dy)`` evenly across ``count`` slices with exact integer sum."""
+    if count <= 0:
+        return []
+    out: list[tuple[int, int]] = []
+    prev_x = 0
+    prev_y = 0
+    for i in range(1, count + 1):
+        cur_x = int(round(total_dx * i / count))
+        cur_y = int(round(total_dy * i / count))
+        out.append((cur_x - prev_x, cur_y - prev_y))
+        prev_x, prev_y = cur_x, cur_y
+    return out
+
+
+def _batch_has_mouse_click(action) -> bool:
+    return bool(action and any(_UI_SYNC_MOUSE_BUTTONS.intersection(keys) for _, keys in action))
+
+
+def _normalize_ui_click_batch(action, active_keys=()):
+    """In UI cursor mode, finish moving the cursor BEFORE clicking so clicks never fire mid-move.
+
+    Lumine 2 emits a single batch-level ``(dx, dy)`` that is split uniformly across all 6 slices.
+    When a UI batch combines cursor movement with a discrete click (e.g. ``LMB`` on slices 0..2
+    while ``dx=+127`` spans slices 0..5), executing slices verbatim presses ``LMB`` at the old
+    position and drags across the UI instead of clicking the destination button.
+
+    For non-drag UI clicks (button not already held in ``active_keys`` and not held across every
+    slice), this moves the entire ``(dx, dy)`` first, then performs a stationary click (with at
+    least 2 hold slices and a trailing release slice when room permits) while preserving all
+    keyboard keys and scroll wheel values.
+    """
+    if not action or len(action) < 3 or _is_continuous_mouse_drag(action):
+        return action, False
+
+    held_mouse = _UI_SYNC_MOUSE_BUTTONS.intersection(active_keys or ())
+    if held_mouse:
+        return action, False
+
+    n = len(action)
+    click_buttons_seen: list[str] = []
+    click_slice_indices: list[int] = []
+    total_dx = 0
+    total_dy = 0
+    for idx, ((dx, dy, _), keys) in enumerate(action):
+        total_dx += int(dx)
+        total_dy += int(dy)
+        mkeys = [k for k in keys if k in _UI_SYNC_MOUSE_BUTTONS]
+        if mkeys:
+            click_slice_indices.append(idx)
+            for k in mkeys:
+                if k not in click_buttons_seen:
+                    click_buttons_seen.append(k)
+
+    if not click_slice_indices:
+        return action, False
+
+    first_click = click_slice_indices[0]
+    click_count = len(click_slice_indices)
+    has_move = (total_dx != 0 or total_dy != 0)
+    move_at_or_after_click = any(
+        (int(action[i][0][0]) != 0 or int(action[i][0][1]) != 0)
+        for i in range(first_click, n)
+    )
+    single_trailing_slice_click = (click_count == 1 and first_click == n - 1)
+
+    if not ((has_move and move_at_or_after_click) or single_trailing_slice_click):
+        return action, False
+
+    if has_move:
+        # Finish 100% of cursor movement before pressing the mouse button, keep click stationary,
+        # and leave a trailing release slice whenever click_count <= n - 3 (e.g. 1..3 on 6 slices).
+        hold_slices = max(2, min(click_count, n - 1))
+        if hold_slices <= n - 3:
+            move_slices = n - hold_slices - 1
+            click_start = move_slices
+            click_end = click_start + hold_slices  # exclusive; last slice releases cleanly
+        else:
+            move_slices = max(1, n - hold_slices)
+            click_start = move_slices
+            click_end = n
+        move_deltas = _split_total_delta(total_dx, total_dy, move_slices)
+    else:
+        # Stationary 1-slice click on the final slice (33ms): widen to 2 slices (66ms) with
+        # a trailing release slice so games reliably register the click before next observation.
+        move_slices = 0
+        move_deltas = []
+        click_start = max(0, n - 3)
+        click_end = n - 1
+
+    rebuilt = []
+    for idx, ((_, _, wheel), keys) in enumerate(action):
+        non_mouse_keys = [k for k in keys if k not in _UI_SYNC_MOUSE_BUTTONS]
+        if idx < move_slices:
+            sx, sy = move_deltas[idx]
+        else:
+            sx, sy = 0, 0
+        if click_start <= idx < click_end:
+            slice_keys = non_mouse_keys + list(click_buttons_seen)
+        else:
+            slice_keys = non_mouse_keys
+        rebuilt.append(((sx, sy, int(wheel)), slice_keys))
+    return rebuilt, True
+
+
+def _is_continuous_mouse_drag(action) -> bool:
+    """Return True when the same mouse button is held continuously across every slice."""
+    if not action or len(action) < 2:
+        return False
+    held = set(action[0][1]) & _UI_SYNC_MOUSE_BUTTONS
+    if not held:
+        return False
+    for _, keys in action[1:]:
+        held &= set(keys)
+        if not held:
+            return False
+    return True
+
+
+def _action_needs_ui_sync(action) -> bool:
+    """Return True when a batch moves the pointer, clicks, or scrolls (excluding continuous drags)."""
+    if not action or _is_continuous_mouse_drag(action):
+        return False
+    abs_dx = 0
+    abs_dy = 0
+    for (dx, dy, wheel), keys in action:
+        abs_dx += abs(int(dx))
+        abs_dy += abs(int(dy))
+        if wheel:
+            return True
+        if _UI_SYNC_MOUSE_BUTTONS.intersection(keys):
+            return True
+    return abs_dx >= UI_CURSOR_SYNC_MIN_DELTA or abs_dy >= UI_CURSOR_SYNC_MIN_DELTA
+
+
+def _should_sync_ui_action(game, action) -> bool:
+    """Return True when ``action`` should finish before capturing the next UI observation."""
+    if not _action_needs_ui_sync(action):
+        return False
+    check = getattr(game, "is_ui_cursor_active", None)
+    if not callable(check):
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        return False
 
 
 @dataclass
@@ -159,6 +313,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     instruction = args.instruction
     current_system_prompt = system_prompt
     advisor_enabled = bool(advisor is not None and advisor.enabled)
+    ui_cursor_sync = bool(getattr(args, "ui_cursor_sync", True))
     user_mouse_pause_secs = max(0.0, float(getattr(args, "user_mouse_pause_ms", 0.0)) / 1000.0)
     settings = getattr(args, "action_continuity", ContinuitySettings())
     continuity = ActionContinuity(settings, args.action_profile) if settings.mode == "adaptive" else None
@@ -173,6 +328,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     )
     logger = StepLogger(fout)
     pending = executing = queued = None
+    await_fresh_frame_after_executing = False
+    await_fresh_frame_timeout = UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
+    wait_fresh_after_monotonic = None
+    wait_fresh_timeout = UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
     advisor_future = None
     advisor_trigger_reason = None
     advisor_trigger_signals = ()
@@ -181,6 +340,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     active_timing = {}
     records = deque()
     observations = {}
+    observation_frames = {}
     requests = 0
     invalid_actions = 0
     recovery_record = None
@@ -240,9 +400,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, requested_at, pending_advisor_log, pending_resume_note
+        nonlocal requests, requested_at, pending_advisor_log, pending_resume_note, wait_fresh_after_monotonic, wait_fresh_timeout
         game._check_stop()
         apply_pending_base_instruction()
+        if wait_fresh_after_monotonic is not None:
+            wait_fn = getattr(game, "wait_for_fresh_frame", None)
+            if callable(wait_fn):
+                wait_fn(wait_fresh_after_monotonic, timeout=wait_fresh_timeout)
+            wait_fresh_after_monotonic = None
+            wait_fresh_timeout = UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
         obs, metadata = game.observe()
         _emit_hook(runtime_hooks, "on_frame", obs, metadata)
         if advisor_enabled:
@@ -256,12 +422,32 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             obs_meta["advisor_event"] = pending_advisor_log
             pending_advisor_log = None
         observations[requests] = obs_meta
-        note = pending_resume_note
-        pending_resume_note = None
+        if advisor_enabled:
+            observation_frames[requests] = obs
+        note_parts = []
+        force_thinking = False
+        if pending_resume_note:
+            note_parts.append(pending_resume_note)
+            pending_resume_note = None
+            force_thinking = True
+        if advisor_enabled:
+            consume_note = getattr(advisor, "consume_user_note", None)
+            if callable(consume_note):
+                advisor_note, advisor_force = consume_note()
+                if advisor_note:
+                    note_parts.append(advisor_note)
+                if advisor_force:
+                    force_thinking = True
+            else:
+                advisor_note = advisor.pop_user_note()
+                if advisor_note:
+                    note_parts.append(advisor_note)
+        note = "\n".join(note_parts) if note_parts else None
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": current_system_prompt},
-            requests, process_frame, parse_output, user_note=note,
+            requests, process_frame, parse_output,
+            user_note=note, force_thinking=force_thinking,
         )
         requests += 1
         return future
@@ -300,8 +486,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             response_elapsed_ms=(received_at - started) * 1000,
             action_status="inference_error" if "error" in record else "empty_action",
         )
+        obs_frame = observation_frames.pop(record["observation_index"], None)
         if advisor_enabled and "error" not in record:
-            advisor.observe_step_result(thought, action)
+            advisor.observe_step_result(thought, action, frame=obs_frame)
         records.append(record)
         _emit_hook(runtime_hooks, "on_step", record, action, sorted(getattr(game, "active_keys", ())))
         return thought, action, record
@@ -310,7 +497,13 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     try:
         model_client.reset()
         game.reset()
-        with UserMouseGuard(pause_seconds=user_mouse_pause_secs) as mouse_guard:
+        create_guard = getattr(game, "create_takeover_guard", None)
+        guard_ctx = (
+            create_guard(user_mouse_pause_secs)
+            if callable(create_guard)
+            else UserMouseGuard(pause_seconds=user_mouse_pause_secs)
+        )
+        with guard_ctx as mouse_guard:
             game.input_guard = mouse_guard
             pause_event = getattr(game, "pause_event", None)
 
@@ -329,10 +522,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                 manual_now = is_manual_paused()
                 if manual_paused and not manual_now:
                     manual_paused = False
+                    # Clear pre-resume mouse/keyboard activity (e.g. clicking WebUI Resume or Ctrl+F12)
+                    # before refocusing and initializing cursor position so centering is not aborted.
+                    mouse_guard.clear()
                     refocus = getattr(game, "refocus_game_window", None)
                     if callable(refocus):
                         refocus()
-                    mouse_guard.clear()
+                    on_resume = getattr(game, "on_resume_from_pause", None)
+                    if callable(on_resume):
+                        on_resume()
                     pending_resume_note = resume_notice_text
                     if advisor_enabled:
                         advisor.reset_tracking()
@@ -358,6 +556,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                             collect_action()
                             executing = None
                             active_record = None
+                            await_fresh_frame_after_executing = False
+                            wait_fresh_after_monotonic = None
                     if executing is None:
                         game._execute_no_op_action()
                         _emit_hook(runtime_hooks, "on_active_keys", [])
@@ -374,10 +574,13 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     continue
                 elif mouse_paused:
                     mouse_paused = False
+                    mouse_guard.clear()
                     refocus = getattr(game, "refocus_game_window", None)
                     if callable(refocus):
                         refocus()
-                    mouse_guard.clear()
+                    on_resume = getattr(game, "on_resume_from_pause", None)
+                    if callable(on_resume):
+                        on_resume()
                     pending_resume_note = resume_notice_text
                     _emit_hook(runtime_hooks, "on_pause_change", False, False)
                     print("[Resumed] User keyboard/mouse idle; refocused game window and resuming AI control.", flush=True)
@@ -386,6 +589,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     collect_action()
                     executing = None
                     active_record = None
+                    if await_fresh_frame_after_executing:
+                        wait_fresh_after_monotonic = time.monotonic()
+                        wait_fresh_timeout = await_fresh_frame_timeout
+                        await_fresh_frame_after_executing = False
 
                 if advisor_future is not None and advisor_future.done():
                     reason = advisor_trigger_reason or "unknown"
@@ -437,48 +644,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                         advisor_trigger_reason = None
                         advisor_trigger_signals = ()
 
-                if advisor_executor is not None and advisor_future is None:
-                    manual_advisor = bool(advisor_event is not None and advisor_event.is_set())
-                    reason = advisor.should_trigger(manual_requested=manual_advisor)
-                    if reason is not None:
-                        if manual_advisor and advisor_event is not None:
-                            advisor_event.clear()
-                        advisor.mark_triggered(reason)
-                        advisor_trigger_signals = advisor.last_trigger_signals
-                        images_b64, context_text = advisor.prepare_request(reason)
-                        advisor_trigger_reason = reason
-                        _emit_hook(runtime_hooks, "on_advisor_triggered", reason, advisor_trigger_signals)
-                        advisor_future = advisor_executor.submit(
-                            advisor.request_advice, images_b64, context_text,
-                        )
-                        signal_note = f": {', '.join(advisor_trigger_signals)}" if advisor_trigger_signals else ""
-                        print(
-                            f"[Advisor] Triggered ({reason}{signal_note}); calling OpenAI Responses API "
-                            f"({advisor.settings.model}, {len(images_b64)} frame(s))...",
-                            flush=True,
-                        )
-
-                if advisor_future is not None and advisor.settings.pause_while_waiting:
-                    if executing is None:
-                        game._execute_no_op_action()
-                    if queued is not None:
-                        _, qrec = queued
-                        qrec["action_status"] = "discarded"
-                        queued = None
-                    if pending is not None and pending.done():
-                        _, _, prec = collect_response(pending)
-                        prec["action_status"] = "discarded"
-                        pending = None
-                    flush_records()
-                    wait([f for f in (advisor_future, executing) if f is not None],
-                         timeout=0.02, return_when=FIRST_COMPLETED)
-                    continue
-
+                # Collect completed model inference BEFORE checking advisor triggers so that
+                # if this thought triggers the advisor (with pause_while_waiting), its movement/camera
+                # action is immediately discarded instead of executing and turning the camera away.
                 if pending is not None and pending.done():
                     _, action, record = collect_response(pending)
                     pending = None
-                    # A failed request must not insert a timed six-frame empty action.
-                    if "error" not in record and action:
+                    if advisor_future is not None and advisor.settings.pause_while_waiting:
+                        record["action_status"] = "discarded"
+                    elif "error" not in record and action:
                         invalid_actions = 0
                         retry.reset()
                         record["action_status"] = "queued"
@@ -487,8 +661,6 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                         invalid_output = ("error" not in record or
                                           (record.get("error_phase") == "parse"
                                            and record.get("retryable", False)))
-                        # Retry recoverable failures until stopped or the request
-                        # limit is reached; permanent errors still fail fast.
                         if not record.get("retryable", True):
                             raise RuntimeError(f"Inference stopped for a non-retryable error: "
                                                f"{record.get('error', 'Model returned no action frames')}")
@@ -505,11 +677,57 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                               f"discarding and retrying in {retry.delay:g}s: "
                               f"{record.get('error', 'Model returned no action frames')}", flush=True)
 
-                if pending is None and executing is None:
+                if advisor_executor is not None and advisor_future is None:
+                    manual_advisor = bool(advisor_event is not None and advisor_event.is_set())
+                    reason = advisor.should_trigger(manual_requested=manual_advisor)
+                    if reason is not None:
+                        if manual_advisor and advisor_event is not None:
+                            advisor_event.clear()
+                        advisor.mark_triggered(reason)
+                        advisor_trigger_signals = advisor.last_trigger_signals
+                        images_b64, context_text = advisor.prepare_request(reason)
+                        advisor_trigger_reason = reason
+                        _emit_hook(runtime_hooks, "on_advisor_triggered", reason, advisor_trigger_signals)
+                        advisor_future = advisor_executor.submit(
+                            advisor.request_advice, images_b64, context_text,
+                        )
+                        signal_note = f": {', '.join(advisor_trigger_signals)}" if advisor_trigger_signals else ""
+                        wait_note = " (pausing local actions while waiting)" if advisor.settings.pause_while_waiting else ""
+                        print(
+                            f"[Advisor] Triggered ({reason}{signal_note}); calling OpenAI Responses API "
+                            f"({advisor.settings.model}, {len(images_b64)} frame(s)){wait_note}...",
+                            flush=True,
+                        )
+
+                if advisor_future is not None and advisor.settings.pause_while_waiting:
+                    if executing is None:
+                        game._execute_no_op_action()
+                        _emit_hook(runtime_hooks, "on_active_keys", [])
+                    if queued is not None:
+                        _, qrec = queued
+                        qrec["action_status"] = "discarded"
+                        queued = None
+                    flush_records()
+                    wait([f for f in (advisor_future, executing) if f is not None],
+                         timeout=0.02, return_when=FIRST_COMPLETED)
+                    continue
+
+                defer_obs_for_ui_sync = (
+                    ui_cursor_sync
+                    and pending is None
+                    and executing is None
+                    and queued is not None
+                    and recovery_record is None
+                    and _should_sync_ui_action(game, queued[0])
+                )
+                if pending is None and executing is None and not defer_obs_for_ui_sync:
                     # An early reply waits for the current batch to finish. A late
                     # reply ends the idle wait immediately. In both cases sample
                     # NOW, before dispatching the returned action, not at reply
                     # arrival or batch completion if the other is still pending.
+                    # Exception: when UI cursor closed-loop sync is enabled and a
+                    # free-cursor UI move/click is queued, execute that action first
+                    # so the next observation shows the updated cursor/UI state.
                     if (args.max_steps == 0 or requests < args.max_steps) and retry.remaining() == 0:
                         if recovery_record is not None:
                             # Both workers are idle; no request or action can race
@@ -550,6 +768,19 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     queued = None
                     game._check_stop()
                     active_timing = {}
+                    if defer_obs_for_ui_sync:
+                        action, reordered = _normalize_ui_click_batch(
+                            action, getattr(game, "active_keys", ()),
+                        )
+                        active_record["ui_cursor_sync"] = True
+                        if reordered:
+                            active_record["ui_click_reordered"] = True
+                        await_fresh_frame_after_executing = True
+                        await_fresh_frame_timeout = (
+                            UI_CURSOR_SYNC_CLICK_FRESH_FRAME_TIMEOUT_SECONDS
+                            if _batch_has_mouse_click(action)
+                            else UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
+                        )
                     handoff = {} if latency is None else dict(continuity=continuity, next_requested_at=requested_at,
                                                              predicted_latency=latency.seconds)
                     executing = action_executor.submit(_execute_batch, game, action, active_timing,

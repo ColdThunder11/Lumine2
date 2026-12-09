@@ -1,178 +1,45 @@
-"""Gymnasium environment for controlling an already-running Windows game.
+"""Platform-decoupled Gymnasium environment for real-time game control.
 
-The operator opens the game. Attach by process name for automatic focus, or
-use the foreground window. With the postmessage input method, input is posted
-to the game window instead, which may then stay behind other windows. That
-method requires a process name, so that the window is known and not guessed
-from whatever is in front.
+``GeneralGameEnv`` owns the platform-agnostic runtime contract:
+- frame buffering, freshness checks, and continuity observation snapshots,
+- 30 Hz action slice pacing, stop/pause/human-takeover suppression,
+- active-key tracking and safe input release.
+
+All OS-, windowing-, capture-, and actuator-specific behavior (Windows
+SendInput/PostMessage/WGC, macOS Quartz CGEvent, Android ADB touch/key, etc.)
+is delegated to a ``PlatformBackend`` under ``lumine2_client.env.platforms``.
 """
 
-import ctypes
-from ctypes import wintypes
-import math
-import sys
-import warnings
+from __future__ import annotations
+
 from numbers import Integral
 import threading
 import time
+from typing import Any
 
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 
-from lumine2_client.env import windows_input as inputs
 from lumine2_client.env.action_continuity import Observation
-from lumine2_client.env.elevation import assert_privilege_for_pid
-from lumine2_client.env.mouse_mapping import MouseMapper, parse_mouse_scale
-from lumine2_client.env.post_message import INPUT_METHODS, PostMessageInput
-from lumine2_client.env.window_capture import (
-    CAPTURE_METHODS,
-    client_crop,
-    is_dpi_scaled_window_frame,
-    window_dpi_scale,
-    window_geometry,
+from lumine2_client.env.mouse_mapping import parse_mouse_scale
+from lumine2_client.env.platforms.base import (
+    EventActionTimer,
+    NullTakeoverGuard,
+    PlatformBackend,
+    TargetInfo,
+)
+from lumine2_client.env.platforms.registry import create_platform_backend
+from lumine2_client.env.platforms.windows import (
+    WINDOW_CAPTURE_HINT,
+    Win32WaitableTimer,
 )
 
+# Backwards-compatible alias used by recorder/capture_session.py and tests.
+ActionTimer = Win32WaitableTimer
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
 MAX_FRAME_AGE_SECONDS = 2
-WINDOW_CAPTURE_HINT = ("Capture the whole monitor with --capture-method monitor instead, or "
-                       "switch the game from exclusive fullscreen to borderless or windowed mode.")
-
-
-def _open_timer():
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateWaitableTimerExW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
-                                             wintypes.DWORD, wintypes.DWORD]
-    kernel.CreateWaitableTimerExW.restype = wintypes.HANDLE
-    kernel.SetWaitableTimer.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_longlong),
-                                       wintypes.LONG, ctypes.c_void_p, ctypes.c_void_p,
-                                       wintypes.BOOL]
-    kernel.SetWaitableTimer.restype = wintypes.BOOL
-    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    kernel.WaitForSingleObject.restype = wintypes.DWORD
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-    # CREATE_WAITABLE_TIMER_HIGH_RESOLUTION; SYNCHRONIZE | TIMER_MODIFY_STATE.
-    handle = kernel.CreateWaitableTimerExW(None, None, 0x2, 0x100002)
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
-    return kernel, handle
-
-
-class ActionTimer:
-    """Event.wait-compatible, single-waiter timer owned by the environment.
-
-    Native timed waits release the GIL. A 10ms timeout bounds checks of the
-    existing Python stop Event; the timer itself wakes the thread at expiry.
-    Timeout wakeups never re-arm the timer or extend its original deadline.
-    close() serializes with a wait to avoid closing an in-use Windows handle.
-    """
-
-    def __init__(self):
-        self._kernel = self._handle = None
-        self._closed = False
-        self._lock = threading.Lock()
-        if sys.platform == "win32":
-            try:
-                self._kernel, self._handle = _open_timer()
-            except OSError as exc:
-                warnings.warn(f"High-resolution action timer unavailable; using Event.wait: {exc}",
-                              RuntimeWarning, stacklevel=2)
-
-    def wait(self, seconds, stop_event):
-        if not math.isfinite(seconds):
-            raise ValueError("Action wait must be finite")
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("Action timer is closed")
-            if stop_event.is_set() or seconds <= 0:
-                return stop_event.is_set()
-            if self._handle is None:
-                return stop_event.wait(seconds)
-            # Negative relative due time, in 100ns units; one-shot timer.
-            due = ctypes.c_longlong(-max(1, math.ceil(seconds * 10_000_000)))
-            if not self._kernel.SetWaitableTimer(self._handle, ctypes.byref(due), 0,
-                                                None, None, False):
-                raise ctypes.WinError(ctypes.get_last_error())
-            while not stop_event.is_set():
-                result = self._kernel.WaitForSingleObject(self._handle, 10)
-                if result == 0:  # WAIT_OBJECT_0
-                    return stop_event.is_set()
-                if result != 258:  # WAIT_TIMEOUT
-                    raise ctypes.WinError(ctypes.get_last_error())
-            return True
-
-    def close(self):
-        with self._lock:
-            if self._handle is not None:
-                if not self._kernel.CloseHandle(self._handle):
-                    raise ctypes.WinError(ctypes.get_last_error())
-                self._handle = None
-            self._closed = True
-
-
-def _bring_window_to_foreground(hwnd: int) -> None:
-    """Reliably restore and bring a target window to foreground across Windows foreground lock."""
-    import win32con
-    import win32gui
-    import win32process
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-    if win32gui.IsIconic(hwnd):
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    else:
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-
-    try:
-        user32.AllowSetForegroundWindow(wintypes.DWORD(0xFFFFFFFF))
-    except Exception:
-        pass
-
-    fg_hwnd = win32gui.GetForegroundWindow()
-    cur_tid = int(kernel32.GetCurrentThreadId())
-    target_tid, _ = win32process.GetWindowThreadProcessId(hwnd)
-    fg_tid = win32process.GetWindowThreadProcessId(fg_hwnd)[0] if fg_hwnd else 0
-
-    attached_fg = False
-    attached_target = False
-    try:
-        if fg_tid and fg_tid != cur_tid:
-            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
-        if target_tid and target_tid != cur_tid and target_tid != fg_tid:
-            attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
-
-        flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
-        try:
-            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
-            win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
-        except Exception:
-            pass
-        try:
-            win32gui.BringWindowToTop(hwnd)
-        except Exception:
-            pass
-        try:
-            win32gui.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
-        try:
-            user32.SwitchToThisWindow(wintypes.HWND(hwnd), True)
-        except Exception:
-            pass
-    finally:
-        if attached_target:
-            try:
-                user32.AttachThreadInput(cur_tid, target_tid, False)
-            except Exception:
-                pass
-        if attached_fg:
-            try:
-                user32.AttachThreadInput(cur_tid, fg_tid, False)
-            except Exception:
-                pass
 
 
 def _env_input_suppressed(env) -> bool:
@@ -199,21 +66,47 @@ def _env_wait_slice(env, seconds: float) -> None:
 
 
 class GeneralGameEnv(gym.Env):
-    def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
-                 *, stop_event=None, pause_event=None, process_name=None, crop_to_window=True,
-                 input_method="sendinput", capture_method="monitor",
-                 mouse_scale=None):
+    """Real-time game environment backed by a pluggable ``PlatformBackend``."""
+
+    def __init__(
+        self,
+        obs_fps=5,
+        action_fps=30,
+        monitor_index=1,
+        *,
+        stop_event=None,
+        pause_event=None,
+        process_name=None,
+        crop_to_window=True,
+        input_method=None,
+        capture_method=None,
+        mouse_scale=None,
+        platform=None,
+        platform_options=None,
+        backend: PlatformBackend | None = None,
+    ):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
-        if input_method not in INPUT_METHODS or capture_method not in CAPTURE_METHODS:
-            raise ValueError(f"input_method must be one of {INPUT_METHODS} and "
-                             f"capture_method one of {CAPTURE_METHODS}")
-        if input_method == "postmessage" and not process_name:
-            # Whatever window is in front must never receive posted input.
-            raise ValueError("postmessage input requires process_name: posted input must target the game window")
         parsed_mouse_scale = parse_mouse_scale(mouse_scale)
-        self._enable_dpi_awareness()
+
+        if backend is None:
+            backend = create_platform_backend(
+                platform=platform,
+                input_method=input_method,
+                capture_method=capture_method,
+                process_name=process_name,
+                monitor_index=monitor_index,
+                crop_to_window=crop_to_window,
+                mouse_scale=parsed_mouse_scale,
+                options=platform_options,
+            )
+
+        self.backend: PlatformBackend = backend
+        self.platform = backend.capabilities().name
+        self.platform_options = dict(backend.config.options)
+        self.backend.enable_dpi_awareness()
+
         self.obs_fps = obs_fps
         self.action_fps = action_fps
         self.action_duration = 1 / action_fps
@@ -221,21 +114,14 @@ class GeneralGameEnv(gym.Env):
         self._executing_realtime = False
         self._focus_wait_seconds = 0.0
         self._action_timer = None
-        self.monitor_index = monitor_index
+        self.monitor_index = backend.config.monitor_index
         self.crop_to_window = crop_to_window
-        self.input_method = input_method
-        self.capture_method = capture_method
+        self.input_method = backend.config.input_method
+        self.capture_method = backend.config.capture_method
         self.mouse_scale = parsed_mouse_scale
-        self._mouse_mapper = MouseMapper(
-            scale_override=parsed_mouse_scale,
-            clamp_to_client=(input_method == "sendinput" and capture_method == "window"),
-        )
-        self._last_mouse_mapping_info = None
-        # windows_input is a module with the same four calls as PostMessageInput.
-        self._inputs = PostMessageInput() if input_method == "postmessage" else inputs
-        self._foreground = None
-        self._monitor_rect = self._get_monitor_rect(monitor_index)
-        self._last_crop_size = None
+        self._mouse_mapper = backend.create_mouse_mapper()
+        self._inputs = backend.actuator
+        self._target = TargetInfo()
         self.observation_space = spaces.Box(low=0, high=255, shape=(1080, 1920, 3), dtype=np.uint8)
         self.active_keys = set()
         self.frame_buffer = None
@@ -249,14 +135,61 @@ class GeneralGameEnv(gym.Env):
         self.capture_closed = threading.Event()
         self.capture_error = None
         self.capture_control = None
-        self.game_hwnd = None
-        self.game_pid = None
-        self.process_name = process_name
+        self.process_name = backend.config.process_name
         try:
             self._init_capture()
         except BaseException:
             self.close()
             raise
+
+    @property
+    def target(self) -> TargetInfo:
+        target = getattr(self, "_target", None)
+        if target is None:
+            target = TargetInfo()
+            self._target = target
+        return target
+
+    @property
+    def game_hwnd(self):
+        return self.target.target_id
+
+    @game_hwnd.setter
+    def game_hwnd(self, value):
+        self.target.target_id = value
+
+    @property
+    def game_pid(self):
+        return self.target.pid
+
+    @game_pid.setter
+    def game_pid(self, value):
+        self.target.pid = value
+
+    @property
+    def _foreground(self):
+        backend = getattr(self, "backend", None)
+        return getattr(backend, "_foreground", None) if backend is not None else None
+
+    @_foreground.setter
+    def _foreground(self, value):
+        backend = getattr(self, "backend", None)
+        if backend is not None:
+            backend._foreground = value
+
+    def create_takeover_guard(self, pause_seconds: float):
+        """Create a platform-appropriate physical human input takeover guard."""
+        backend = getattr(self, "backend", None)
+        if backend is not None:
+            return backend.create_takeover_guard(pause_seconds)
+        return NullTakeoverGuard(pause_seconds=pause_seconds)
+
+    def _is_input_suppressed(self) -> bool:
+        return _env_input_suppressed(self)
+
+    def _clear_frame_buffer(self) -> None:
+        with self.frame_lock:
+            self.frame_buffer = None
 
     def _check_stop(self):
         if self.stop_event.is_set():
@@ -267,153 +200,105 @@ class GeneralGameEnv(gym.Env):
     def _wait(self, seconds):
         if self._executing_realtime and seconds > 0 and not self.stop_event.is_set():
             if self._action_timer is None:
-                self._action_timer = ActionTimer()
+                backend = getattr(self, "backend", None)
+                self._action_timer = (
+                    backend.create_timer() if backend is not None else EventActionTimer()
+                )
             stopped = self._action_timer.wait(seconds, self.stop_event)
         else:
             stopped = self.stop_event.wait(max(0, seconds))
         if stopped:
             raise KeyboardInterrupt
 
-    @staticmethod
-    def _enable_dpi_awareness():
-        if sys.platform != "win32":
-            return
-        try:
-            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-        except Exception:
-            try:
-                ctypes.windll.shcore.SetProcessDpiAwareness(2)
-            except Exception:
-                pass
-
-    @staticmethod
-    def _get_monitor_rect(monitor_index):
-        if sys.platform != "win32":
-            return (0, 0, 0, 0)
-        try:
-            import win32api
-            monitors = win32api.EnumDisplayMonitors()
-            if 1 <= monitor_index <= len(monitors):
-                info = win32api.GetMonitorInfo(monitors[monitor_index - 1][0])
-                return tuple(info["Monitor"])
-        except Exception:
-            pass
-        return (0, 0, 0, 0)
-
     def _crop_frame_to_window(self, frame):
-        if not self.crop_to_window or sys.platform != "win32":
+        if not self.crop_to_window:
             return frame
-        try:
-            import win32gui
-            hwnd = (self.game_hwnd
-                    if (self.game_hwnd and win32gui.IsWindow(self.game_hwnd))
-                    else win32gui.GetForegroundWindow())
-            if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
-                return frame
-            # Use client area (excludes title bar & window borders) in physical screen coords.
-            _, _, cw, ch = win32gui.GetClientRect(hwnd)
-            if cw < 64 or ch < 64:
-                return frame
-            left, top = win32gui.ClientToScreen(hwnd, (0, 0))
-            right, bottom = left + cw, top + ch
-            mon_left, mon_top = self._monitor_rect[0], self._monitor_rect[1]
-            try:
-                import win32api
-                hmon = win32api.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
-                mon_rect = win32api.GetMonitorInfo(hmon)["Monitor"]
-                mon_left, mon_top = mon_rect[0], mon_rect[1]
-            except Exception:
-                pass
-            fh, fw = frame.shape[:2]
-            x1 = max(0, min(fw, left - mon_left))
-            y1 = max(0, min(fh, top - mon_top))
-            x2 = max(0, min(fw, right - mon_left))
-            y2 = max(0, min(fh, bottom - mon_top))
-            if (x2 - x1) < 64 or (y2 - y1) < 64:
-                return frame
-            size = (x2 - x1, y2 - y1)
-            if size != self._last_crop_size:
-                self._last_crop_size = size
-                print(f"Capture window crop updated: {size[0]}x{size[1]} "
-                      f"(offset {x1},{y1} on {fw}x{fh} monitor)", flush=True)
-            if x1 == 0 and y1 == 0 and x2 == fw and y2 == fh:
-                return frame
-            return frame[y1:y2, x1:x2].copy()
-        except Exception:
-            return frame
+        backend = getattr(self, "backend", None)
+        if backend is not None and hasattr(backend, "crop_monitor_frame"):
+            return backend.crop_monitor_frame(frame, self.target)
+        return frame
 
     def _crop_window_frame(self, frame):
         """Crop a captured game window frame to its client area, like the monitor crop."""
-        if not self.crop_to_window or sys.platform != "win32":
+        if not self.crop_to_window:
             return frame
-        try:
-            if not self.game_hwnd:
-                return frame
-            window, frame_bounds, client = window_geometry(self.game_hwnd)
-        except Exception:
-            return frame
-        fh, fw = frame.shape[:2]
-        if client[2] < 64 or client[3] < 64:
-            return frame
-        if (fw < client[2] or fh < client[3]) and not is_dpi_scaled_window_frame(
-                frame.shape, window, frame_bounds, client):
-            return frame
-        x1, y1, x2, y2 = client_crop(frame.shape, window, frame_bounds, client)
-        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(fw, x2), min(fh, y2)
-        if (x2 - x1) < 64 or (y2 - y1) < 64:
-            return frame
-        size = (x2 - x1, y2 - y1)
-        if size != self._last_crop_size:
-            self._last_crop_size = size
-            print(f"Capture window crop updated: {size[0]}x{size[1]} "
-                  f"(client area at offset {x1},{y1} in a {fw}x{fh} window frame)", flush=True)
-        if x1 == 0 and y1 == 0 and x2 == fw and y2 == fh:
-            return frame
-        return frame[y1:y2, x1:x2].copy()
+        backend = getattr(self, "backend", None)
+        if backend is not None and hasattr(backend, "crop_window_frame"):
+            return backend.crop_window_frame(frame, self.target)
+        return frame
 
     def _crop_frame(self, frame):
-        if self.capture_method == "window":
-            return self._crop_window_frame(frame)
-        return self._crop_frame_to_window(frame)
+        if not self.crop_to_window:
+            return frame
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return frame
+        return backend.crop_frame(frame, self.target)
 
     def _start_capture(self, **target):
-        from windows_capture import WindowsCapture, Frame, InternalCaptureControl
-        try:
-            capture = WindowsCapture(cursor_capture=True, draw_border=False, **target)
-        except Exception:
-            capture = WindowsCapture(cursor_capture=True, **target)
-
-        @capture.event
-        def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl):
-            try:
-                pause_ev = getattr(self, "pause_event", None)
-                if pause_ev is not None and pause_ev.is_set():
-                    return
-                self._store_frame(frame.convert_to_bgr().frame_buffer)
-            except Exception as exc:
-                self._capture_failed(exc)
-
-        @capture.event
-        def on_closed():
-            self.capture_closed.set()
-
-        self.capture_control = capture.start_free_threaded()
+        """Start a capture stream via the backend (preserved as a hook for Windows capture tests)."""
+        if hasattr(self.backend, "start_capture_with_kwargs"):
+            self.capture_control = self.backend.start_capture_with_kwargs(
+                self._store_frame,
+                self._capture_failed,
+                self.capture_closed.set,
+                pause_event=self.pause_event,
+                **target,
+            )
+            return
+        self.capture_control = self.backend.start_initial_capture(
+            self._store_frame,
+            self._capture_failed,
+            self.capture_closed.set,
+        )
 
     def _init_capture(self):
-        if self.capture_method == "window":
-            return  # The game window is only known once reset() has attached to it.
+        if self.backend.uses_deferred_target_capture():
+            return  # The game target is only known once reset() has attached to it.
+        if hasattr(self.backend, "start_capture_with_kwargs"):
+            self._start_capture(monitor_index=self.monitor_index)
+            return
+        self.capture_control = self.backend.start_initial_capture(
+            self._store_frame,
+            self._capture_failed,
+            self.capture_closed.set,
+        )
+
+    def _restart_monitor_capture(self, monitor_index: int) -> None:
+        """Switch active monitor capture stream when the game window resides on another display."""
+        if not hasattr(self.backend, "start_capture_with_kwargs"):
+            return
+        old = self.capture_control
+        self.capture_control = None
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                pass
+        self.capture_closed.clear()
+        self.capture_error = None
+        self._clear_frame_buffer()
+        self.monitor_index = int(monitor_index)
         self._start_capture(monitor_index=self.monitor_index)
 
     def _start_window_capture(self):
-        """Capture the game window itself, so it may stay behind other windows."""
-        with self.frame_lock:
-            self.frame_buffer = None
-        try:
-            self._start_capture(window_hwnd=self.game_hwnd)
-        except Exception as exc:
-            raise RuntimeError(f"Window capture failed for the game window "
-                               f"(HWND {self.game_hwnd:#x}): {exc}. {WINDOW_CAPTURE_HINT}") from exc
+        """Start target-bound capture after ``reset()`` resolves the game window/target."""
+        self._clear_frame_buffer()
+        if hasattr(self.backend, "start_capture_with_kwargs") and self.platform == "windows":
+            try:
+                self._start_capture(window_hwnd=self.game_hwnd)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Window capture failed for the game window "
+                    f"(HWND {self.game_hwnd:#x}): {exc}. {WINDOW_CAPTURE_HINT}"
+                ) from exc
+            return
+        self.capture_control = self.backend.start_target_capture(
+            self.target,
+            self._store_frame,
+            self._capture_failed,
+            self.capture_closed.set,
+        )
 
     def _store_frame(self, frame):
         captured_monotonic, captured_at_unix = time.monotonic(), time.time()
@@ -428,12 +313,17 @@ class GeneralGameEnv(gym.Env):
         self.capture_error = error
         self.capture_closed.set()
 
-
     def _get_obs(self):
         return self._read_observation()[0]
 
-    def _read_observation(self, *, check_age=True, after_frame_id=None,
-                          captured_after=None, on_stale=None):
+    def _read_observation(
+        self,
+        *,
+        check_age=True,
+        after_frame_id=None,
+        captured_after=None,
+        on_stale=None,
+    ):
         self._check_stop()
         timeout = 10 if after_frame_id is None else self.max_frame_age_seconds
         deadline = time.monotonic() + timeout
@@ -446,11 +336,17 @@ class GeneralGameEnv(gym.Env):
                 raise RuntimeError("Screen capture closed")
             stale_age = None
             with self.frame_lock:
-                if (self.frame_buffer is not None and
-                        (after_frame_id is None or self.frame_num > after_frame_id) and
-                        (captured_after is None or
-                         (self.frame_captured_monotonic is not None and
-                          self.frame_captured_monotonic >= captured_after))):
+                if (
+                    self.frame_buffer is not None
+                    and (after_frame_id is None or self.frame_num > after_frame_id)
+                    and (
+                        captured_after is None
+                        or (
+                            self.frame_captured_monotonic is not None
+                            and self.frame_captured_monotonic >= captured_after
+                        )
+                    )
+                ):
                     captured = self.frame_captured_monotonic
                     if captured is None or self.frame_captured_at_unix is None:
                         raise RuntimeError("Screen capture frame has no capture timestamp")
@@ -467,11 +363,45 @@ class GeneralGameEnv(gym.Env):
                 stale_reported = True
                 if on_stale is not None:
                     on_stale()
-                print(f"Screen capture frame is stale ({stale_age:.3f}s old); "
-                      f"waiting up to {timeout:g}s for a fresh frame", flush=True)
+                print(
+                    f"Screen capture frame is stale ({stale_age:.3f}s old); "
+                    f"waiting up to {timeout:g}s for a fresh frame",
+                    flush=True,
+                )
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
             self._wait(0.01)
+
+    def is_ui_cursor_active(self) -> bool:
+        """Return True when the attached game is currently in free-cursor UI mode."""
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return False
+        check = getattr(backend, "is_ui_cursor_active", None)
+        if not callable(check):
+            return False
+        return bool(check(self.target, getattr(self, "_mouse_mapper", None)))
+
+    def wait_for_fresh_frame(self, after_monotonic: float, timeout: float = 0.06) -> bool:
+        """Best-effort short wait for a frame captured at or after ``after_monotonic``.
+
+        Used by UI cursor closed-loop sync so the next observation reflects the
+        cursor's post-move / post-click position without risking a timeout on
+        completely static windows.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._check_stop()
+            with self.frame_lock:
+                if (
+                    self.frame_captured_monotonic is not None
+                    and self.frame_captured_monotonic >= after_monotonic
+                ):
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._wait(min(0.005, remaining))
 
     def observe(self):
         """Return the newest healthy game frame and its capture timestamps."""
@@ -485,9 +415,11 @@ class GeneralGameEnv(gym.Env):
                 captured_after = time.monotonic()
                 with self.frame_lock:
                     after_frame_id = self.frame_num
-            observation = self._read_observation(after_frame_id=after_frame_id,
-                                                 captured_after=captured_after,
-                                                 on_stale=self._execute_no_op_action)
+            observation = self._read_observation(
+                after_frame_id=after_frame_id,
+                captured_after=captured_after,
+                on_stale=self._execute_no_op_action,
+            )
             if self._assert_game_focus() is not True:
                 return observation
             # A frame taken before a manual switch back may show another app.
@@ -497,241 +429,72 @@ class GeneralGameEnv(gym.Env):
         super().reset(seed=seed)
         self._check_stop()
         self._execute_no_op_action()
+        self._attach_game()
+        self.backend.check_target_privileges(self.target)
         if self.process_name:
-            self._attach_game()
-            assert_privilege_for_pid(self.game_pid, process_name=self.process_name)
             self.refocus_game_window()
-        import win32gui
-        import win32process
-        if not self.process_name:
-            self.game_hwnd = win32gui.GetForegroundWindow()
-            _, self.game_pid = win32process.GetWindowThreadProcessId(self.game_hwnd)
-            assert_privilege_for_pid(self.game_pid, process_name=win32gui.GetWindowText(self.game_hwnd) or None)
         self._bind_input_window()
-        if self.capture_method == "window":
+        if self.backend.uses_deferred_target_capture():
             self._start_window_capture()
-        if self.input_method == "postmessage":
-            print("Posting input to the game window "
-                  f"{win32gui.GetWindowText(self.game_hwnd)!r} (HWND {self.game_hwnd:#x})", flush=True)
-        else:
-            client_rect = self._game_client_rect()
-            self._log_mouse_mapping(client_rect)
-            recenter = self._mouse_mapper.plan_recenter_if_outside(client_rect)
-            if recenter.mode == "absolute":
-                self._inputs.move_mouse_absolute(recenter.x, recenter.y)
-        # Toggling Caps Lock changes the real keyboard state, which posted keys never depend on.
-        if self.input_method != "postmessage" and ctypes.windll.user32.GetKeyState(0x14) & 1:
-            self.active_keys.add("capslock")
-            try:
-                self._set_key("capslock", True)
-            finally:
-                self._release_keys({"capslock"})
-        self._set_key('shift', False)
-        self._set_key('alt', False)
-        if self.process_name:
-            # Discard the terminal frame captured before focusing the game.
-            with self.frame_lock:
-                self.frame_buffer = None
+        self.backend.prepare_reset_inputs(self.target, self)
+        if self.backend.should_discard_pre_reset_frame():
+            # Discard frames captured before focusing the game.
+            self._clear_frame_buffer()
         return self._get_obs()
 
-
     def _attach_game(self):
-        import psutil
-        import win32gui
-        import win32process
-
-        processes = {}
-        for process in psutil.process_iter(['name']):
-            try:
-                if (process.info['name'] or '').casefold() == self.process_name.casefold():
-                    processes[process.pid] = process
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        windows = []
-
-        def collect(hwnd, _):
-            if win32gui.IsWindowVisible(hwnd):
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if pid in processes:
-                    windows.append((pid, hwnd))
-            return True
-
-        win32gui.EnumWindows(collect, None)
-        if not windows:
-            raise RuntimeError(f"No visible window for running game process {self.process_name!r}")
-        if len({pid for pid, _ in windows}) > 1:
-            raise RuntimeError(f"Multiple games match {self.process_name!r}; keep only one instance open")
-        self.game_pid, self.game_hwnd = windows[0]
-        print(f"Attached to {self.process_name} (PID {self.game_pid})", flush=True)
+        self._target = self.backend.attach_target()
 
     def _bind_input_window(self):
-        """Posted input targets the attached game window."""
-        if self.input_method == "postmessage":
-            self._inputs.hwnd = self.game_hwnd
+        """Bind the attached target (window/device) to the backend's actuator."""
+        self.backend.on_target_bound(self.target)
 
     def _game_client_rect(self):
-        """Return (left, top, width, height) of the game client area in physical screen pixels."""
-        if sys.platform != "win32" or not self.game_hwnd:
-            return None
-        try:
-            _, _, client = window_geometry(self.game_hwnd)
-        except Exception:
-            return None
-        if client[2] < 64 or client[3] < 64:
-            return None
-        return client
-
-    def _log_mouse_mapping(self, client_rect, dpi_scale=None):
-        if sys.platform != "win32":
-            return
-        if dpi_scale is None:
-            dpi_scale = window_dpi_scale(self.game_hwnd)
-        summary = self._mouse_mapper.describe(client_rect, dpi_scale=dpi_scale)
-        if summary != self._last_mouse_mapping_info:
-            self._last_mouse_mapping_info = summary
-            print(summary, flush=True)
+        """Return (left, top, width, height) of the target client area if available."""
+        backend = getattr(self, "backend", None)
+        return backend.get_client_rect(self.target) if backend is not None else None
 
     def refocus_game_window(self):
         self._check_stop()
-        if self.game_hwnd:
-            import pywintypes
-            import win32gui
-            if not win32gui.IsWindow(self.game_hwnd):
-                raise RuntimeError("The selected game window has closed")
-            if self.input_method == "postmessage":
-                # Input is posted to the window, so its foreground state does not matter.
-                return self._check_background_window()
-            if win32gui.GetForegroundWindow() != self.game_hwnd:
-                focus_error = None
-                try:
-                    _bring_window_to_foreground(self.game_hwnd)
-                except (pywintypes.error, OSError) as exc:
-                    focus_error = exc
-                # Activation of another thread's window is asynchronous. Do not
-                # interpret an immediate foreground check as a failed request.
-                if self._wait_for_game_focus(2):
-                    if self.capture_method == "monitor":
-                        with self.frame_lock:
-                            self.frame_buffer = None
-                    return True
-                # Retry once more with full foreground escalation before prompting operator.
-                try:
-                    _bring_window_to_foreground(self.game_hwnd)
-                except (pywintypes.error, OSError) as exc:
-                    focus_error = exc
-                if self._wait_for_game_focus(1):
-                    if self.capture_method == "monitor":
-                        with self.frame_lock:
-                            self.frame_buffer = None
-                    return True
-                print("Could not focus the game automatically; switch to it within 10s "
-                      "with Alt+Tab or a click. (Ctrl+C stops)", flush=True)
-                if self._wait_for_game_focus(10):
-                    if self.capture_method == "monitor":
-                        with self.frame_lock:
-                            self.frame_buffer = None
-                    return True
-                foreground = win32gui.GetForegroundWindow()
-                raise RuntimeError(
-                    f"Unable to focus the game window: target HWND={self.game_hwnd}, "
-                    f"title={win32gui.GetWindowText(self.game_hwnd)!r}; "
-                    f"foreground HWND={foreground}, "
-                    f"title={win32gui.GetWindowText(foreground)!r}. "
-                    "Switch to the game when prompted, or rerun with --start-delay 5."
-                ) from focus_error
-        return False
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return False
+        return bool(backend.refocus_target(self.target, self))
+
+    def on_resume_from_pause(self):
+        """Re-initialize cursor & capture alignment after manual pause or human takeover ends."""
+        self._check_stop()
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return
+        hook = getattr(backend, "on_resume", None)
+        if callable(hook):
+            hook(self.target, self)
 
     def _assert_game_focus(self):
-        """Allow ten seconds to switch back, with held inputs released."""
         self._check_stop()
-        if _env_input_suppressed(self):
+        backend = getattr(self, "backend", None)
+        if backend is None:
             return False
-        if self.game_hwnd:
-            import win32gui
-            if not win32gui.IsWindow(self.game_hwnd):
-                raise RuntimeError("The selected game window has closed")
-            if self.input_method == "postmessage":
-                return self._check_background_window()
-            if win32gui.GetForegroundWindow() != self.game_hwnd:
-                held_keys = self.active_keys.copy()
-                started = time.monotonic()
-                while True:
-                    self._execute_no_op_action()
-                    if _env_input_suppressed(self):
-                        return False
-                    print("Game lost focus; input paused. Switch back within 10s. "
-                          "(Ctrl+C stops)", flush=True)
-                    if not self._wait_for_game_focus(10, break_on_suppress=True):
-                        if _env_input_suppressed(self):
-                            return False
-                        raise RuntimeError("Game focus was lost for 10 seconds; aborting input")
-                    if _env_input_suppressed(self):
-                        return False
-                    # Restore even a partly pressed slice before its caller
-                    # resumes. Recheck each press in case focus is lost again.
-                    for key in held_keys:
-                        self._check_stop()
-                        if _env_input_suppressed(self):
-                            return False
-                        if (not win32gui.IsWindow(self.game_hwnd) or
-                                win32gui.GetForegroundWindow() != self.game_hwnd):
-                            break
-                        self.active_keys.add(key)
-                        self._set_key(key, True)
-                    else:
-                        break
-                self._focus_wait_seconds += time.monotonic() - started
-                print("Game focus restored; resuming.", flush=True)
-                return True
-        return False
-
-    def _check_background_window(self):
-        """Posted input needs a live, unminimized window; the foreground stays free."""
-        import win32gui
-        foreground = win32gui.GetForegroundWindow()
-        if self._foreground is not None and foreground != self._foreground:
-            # The window may have seen a real WM_ACTIVATE(WA_INACTIVE) since the last input.
-            self._inputs.on_foreground_change()
-        self._foreground = foreground
-        if win32gui.IsIconic(self.game_hwnd):
-            # A minimized window renders nothing for capture and may ignore input.
-            # Restore it in place without switching to it.
-            win32gui.ShowWindow(self.game_hwnd, 4)  # SW_SHOWNOACTIVATE
-            print("Game window was minimized; restored it without switching focus.", flush=True)
-            return True  # Like a focus change: the next observation waits for a frame rendered since.
-        return False
-
-    def _wait_for_game_focus(self, timeout, *, break_on_suppress=False):
-        import win32gui
-        deadline = time.monotonic() + timeout
-        while True:
-            self._check_stop()
-            if break_on_suppress and _env_input_suppressed(self):
-                return False
-            if not win32gui.IsWindow(self.game_hwnd):
-                raise RuntimeError("The selected game window has closed")
-            if win32gui.GetForegroundWindow() == self.game_hwnd:
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            self._wait(min(0.05, remaining))
+        return bool(backend.assert_target_focus(self.target, self))
 
     def continuity_focus(self):
-        """Identify the focused window without waiting or restoring any input."""
-        import win32gui
-
-        if self.input_method == "postmessage":
-            return self.game_hwnd  # Posted input follows this window, whichever window is in front.
-        hwnd = win32gui.GetForegroundWindow()
-        return hwnd if hwnd and (not self.game_hwnd or hwnd == self.game_hwnd) else None
+        """Identify the focused target without waiting or restoring any input."""
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return self.game_hwnd
+        return backend.continuity_focus_token(self.target)
 
     def continuity_observation(self, visual_feedback):
         """Read an immutable capture snapshot without refocusing or waiting."""
         if self.capture_closed.is_set() or self.capture_error is not None:
             return None
         with self.frame_lock:
-            frame, frame_id, captured = self.frame_buffer, self.frame_num, self.frame_captured_monotonic
+            frame, frame_id, captured = (
+                self.frame_buffer,
+                self.frame_num,
+                self.frame_captured_monotonic,
+            )
         if frame is None or captured is None:
             return None
         signature = ()
@@ -798,9 +561,13 @@ class GeneralGameEnv(gym.Env):
     def _execute_one_step(self, action):
         self._check_realtime_input()
         mouse, keys = action
-        if (len(mouse) != 3 or any(isinstance(value, bool) or not isinstance(value, Integral)
-                                   for value in mouse) or
-                abs(mouse[0]) > 10_000 or abs(mouse[1]) > 10_000 or abs(mouse[2]) > 120):
+        if (
+            len(mouse) != 3
+            or any(isinstance(value, bool) or not isinstance(value, Integral) for value in mouse)
+            or abs(mouse[0]) > 10_000
+            or abs(mouse[1]) > 10_000
+            or abs(mouse[2]) > 120
+        ):
             raise ValueError("Action mouse values must be bounded integers: dx/dy <= 10000, wheel <= 120")
         started = time.monotonic()
         focus_wait_before = self._focus_wait_seconds
@@ -810,67 +577,72 @@ class GeneralGameEnv(gym.Env):
             desired.discard("f12")
         if _env_input_suppressed(self):
             return
-        self._release_keys(self.active_keys - desired)
-        # Real-time handoffs preserve held keys/buttons without sending a new
-        # down event. Paused callers retain their existing repeat behavior.
-        press_keys = desired - self.active_keys if self._executing_realtime else desired
-        for key in press_keys:
+
+        # Allow non-PC actuators (e.g. Android touch-emulation or gamepad bridges)
+        # to translate the complete canonical slice atomically.
+        apply_slice = getattr(self._inputs, "apply_slice", None)
+        handled = (
+            apply_slice(
+                desired,
+                self.active_keys,
+                (int(mouse[0]), int(mouse[1]), int(mouse[2])),
+                realtime=self._executing_realtime,
+                target=getattr(self, "_target", None),
+            )
+            if callable(apply_slice)
+            else None
+        )
+        if handled is None:
+            self._release_keys(self.active_keys - desired)
+            # Real-time handoffs preserve held keys/buttons without sending a new
+            # down event. Paused callers retain their existing repeat behavior.
+            press_keys = desired - self.active_keys if self._executing_realtime else desired
+            for key in press_keys:
+                if _env_input_suppressed(self):
+                    return
+                self._check_realtime_input()
+                if key in MOUSE_BUTTON_MAPPING:
+                    backend = getattr(self, "backend", None)
+                    ensure_in = getattr(backend, "ensure_cursor_in_client", None)
+                    if callable(ensure_in) and ensure_in(
+                        self.target, getattr(self, "_mouse_mapper", None), self._inputs, env=self,
+                    ):
+                        # Cursor was outside the game window and has just been recentered inside;
+                        # skip this stray click so we neither click outside nor misfire at center.
+                        continue
+                self.active_keys.add(key)
+                self._set_key(key, True)
+            x, y, wheel = mouse
             if _env_input_suppressed(self):
                 return
             self._check_realtime_input()
-            self.active_keys.add(key)
-            self._set_key(key, True)
-        x, y, wheel = mouse
-        if _env_input_suppressed(self):
-            return
-        self._check_realtime_input()
-        if x or y:
-            self._move_mouse_mapped(x, y)
-        if wheel:
-            if _env_input_suppressed(self):
-                return
-            self._check_realtime_input()
-            result = self._inputs.scroll(clicks=int(wheel))
-            if result is False or result is None:
-                raise RuntimeError("Input mouse wheel failed")
+            if x or y:
+                self._move_mouse_mapped(x, y)
+            if wheel:
+                if _env_input_suppressed(self):
+                    return
+                self._check_realtime_input()
+                result = self._inputs.scroll(clicks=int(wheel))
+                if result is False or result is None:
+                    raise RuntimeError("Input mouse wheel failed")
+
         # Each slice gets its own duration. Scheduler lateness must not abort
         # the batch or squeeze its remaining slices into an expired deadline.
-        deadline = (started + self.action_duration
-                    + self._focus_wait_seconds - focus_wait_before)
+        deadline = (
+            started + self.action_duration + self._focus_wait_seconds - focus_wait_before
+        )
         _env_wait_slice(self, deadline - time.monotonic())
 
     def _move_mouse_mapped(self, x, y):
+        backend = getattr(self, "backend", None)
         mapper = getattr(self, "_mouse_mapper", None)
-        if mapper is None:
-            result = self._inputs.move_mouse(x, y)
-            if result is False or result is None:
-                raise RuntimeError("Input mouse movement failed")
-            return
-        if self.input_method == "postmessage":
-            client_size = None
+        if backend is not None:
             try:
-                cw, ch, _, _ = self._inputs._client_area()
-                client_size = (cw, ch)
-            except Exception:
-                pass
-            mx, my = mapper.plan_postmessage_delta(x, y, client_size)
-            if not mx and not my:
-                return
-            result = self._inputs.move_mouse(mx, my)
-            if result is False or result is None:
-                raise RuntimeError("Input mouse movement failed")
+                backend.move_mouse_mapped(x, y, self.target, mapper, self._inputs, env=self)
+            except TypeError:
+                backend.move_mouse_mapped(x, y, self.target, mapper, self._inputs)
             return
-        client_rect = self._game_client_rect()
-        dpi_scale = window_dpi_scale(self.game_hwnd) if sys.platform == "win32" else 1.0
-        if client_rect is not None:
-            self._log_mouse_mapping(client_rect, dpi_scale=dpi_scale)
-        plan = mapper.plan_move(x, y, client_rect, dpi_scale=dpi_scale)
-        if plan.mode == "noop":
-            return
-        if plan.mode == "absolute":
-            result = self._inputs.move_mouse_absolute(plan.x, plan.y)
-        else:
-            result = self._inputs.move_mouse(plan.x, plan.y)
+        result = self._inputs.move_mouse(x, y)
         if result is False or result is None:
             raise RuntimeError("Input mouse movement failed")
 
@@ -888,7 +660,9 @@ class GeneralGameEnv(gym.Env):
                     failures.pop(key, None)
                     break
         if failures:
-            raise RuntimeError(f"Failed to release inputs: {', '.join(sorted(failures))}") from next(iter(failures.values()))
+            raise RuntimeError(
+                f"Failed to release inputs: {', '.join(sorted(failures))}"
+            ) from next(iter(failures.values()))
 
     def _execute_no_op_action(self):
         guard = getattr(self, "input_guard", None)
@@ -896,8 +670,10 @@ class GeneralGameEnv(gym.Env):
         if user_held:
             # Never synthesize KEYUP for a key/button the user is physically holding right now.
             self.active_keys.difference_update(user_held)
+        release_all = getattr(self._inputs, "release_all", None)
+        if callable(release_all) and release_all(self.active_keys):
+            return
         self._release_keys(self.active_keys)
-
 
     def close(self):
         self.running = False
@@ -909,6 +685,11 @@ class GeneralGameEnv(gym.Env):
                     self._action_timer.close()
                     self._action_timer = None
         finally:
-            if self.capture_control is not None:
-                self.capture_control.stop()
-                self.capture_control = None
+            try:
+                if self.capture_control is not None:
+                    self.capture_control.stop()
+                    self.capture_control = None
+            finally:
+                backend = getattr(self, "backend", None)
+                if backend is not None:
+                    backend.close()

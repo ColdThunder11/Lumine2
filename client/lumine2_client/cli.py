@@ -2,18 +2,43 @@
 
 import argparse
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 
 from lumine2_client.config import CONFIG_PATH, apply_config
 from lumine2_client.env.mouse_mapping import parse_mouse_scale
-from lumine2_client.env.post_message import INPUT_METHODS
+from lumine2_client.env.platforms import (
+    all_capture_methods,
+    all_input_methods,
+    get_platform_class,
+    list_platform_choices,
+)
 from lumine2_client.env.stop_hotkey import StopController
-from lumine2_client.env.window_capture import CAPTURE_METHODS
 from lumine2_client.model.action_protocol import ACTION_FPS, OBS_FPS
 from lumine2_client.model.frame_size import DEFAULT_FRAME_SIZE, parse_frame_size
 from lumine2_client.model.interruptible import InterruptibleModel
 from lumine2_client.paths import PROMPT_ROOT
+
+
+def _parse_platform_options(raw: str | None) -> dict | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return {}
+    if text.startswith("@"):
+        path = Path(text[1:].strip())
+        if not path.is_file():
+            raise ValueError(f"platform-options file not found: {path}")
+        text = path.read_text(encoding="utf-8-sig")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("must be a JSON object")
+    return parsed
 
 
 def parse_args(argv=None):
@@ -35,19 +60,26 @@ def parse_args(argv=None):
     parser.add_argument("--no-crop-window", action="store_true",
                         help="Do not crop to the game window client area: capture the full monitor, or with "
                              "--capture-method window the whole window frame")
-    parser.add_argument("--input-method", choices=INPUT_METHODS,
-                        help="sendinput: foreground scan-code keyboard and relative mouse (default); "
-                             "postmessage: window messages posted to the game window, which may stay in the "
-                             "background and must be named by --process-name or games.<game>.process_name; "
-                             "overrides input_method in config.json (see docs/INPUT_METHODS.md)")
-    parser.add_argument("--capture-method", choices=CAPTURE_METHODS,
-                        help="monitor: the whole display, cropped to the game window; window: the game window "
-                             "itself, even when other windows cover it; overrides capture_method in config.json "
-                             "(default: window with postmessage input, otherwise monitor)")
+    parser.add_argument("--platform", choices=list_platform_choices(), default=None,
+                        help="Execution platform backend (auto, windows, macos, android); "
+                             "overrides platform in config.json (default: auto)")
+    parser.add_argument("--platform-options", default=None,
+                        help="Platform-specific JSON options object (or @path/to/file.json), e.g. "
+                             "'{\"adb_serial\": \"127.0.0.1:16384\"}'; merged over config.json platform_options")
+    parser.add_argument("--input-method", choices=all_input_methods(),
+                        help="Platform input method (Windows: sendinput/postmessage/rover_usb/rover_net; "
+                             "macOS: cgevent/rover_usb/rover_net; Android: adb_touch/adb_key); "
+                             "overrides input_method in config.json (see docs/PLATFORMS.md)")
+    parser.add_argument("--capture-method", choices=all_capture_methods(),
+                        help="Platform screen capture method (Windows: monitor/window; macOS: screen/window; "
+                             "Android: adb_screencap); overrides capture_method in config.json")
     parser.add_argument("--mouse-scale", default=None,
                         help="Mouse movement scale for UI cursor mapping: 'auto' (scale from 1920x1080 "
                              "reference to game client physical size) or a positive float (e.g. 1.0, 2.0); "
                              "overrides mouse_scale in config.json")
+    parser.add_argument("--ui-cursor-sync", action=argparse.BooleanOptionalAction, default=None,
+                        help="Wait for UI cursor moves/clicks to finish and capture a fresh frame "
+                             "before the next inference to prevent stale-cursor overshoot (default: enabled)")
     parser.add_argument("--user-mouse-pause-ms", type=float, default=1000.0,
                         help="Pause agent for N ms after physical user mouse input (0 disables; default: %(default)s)")
     parser.add_argument("--execution-data-path", type=Path)
@@ -67,10 +99,12 @@ def parse_args(argv=None):
                         help="Consecutive uncertain/confused local thoughts (e.g. 不明白/不确定) before auto-consulting the advisor (min: 1)")
     parser.add_argument("--advisor-difficulty-threshold", type=int, default=None,
                         help="Consecutive unsolved-difficulty/impasse local thoughts before auto-consulting the advisor (min: 2)")
+    parser.add_argument("--advisor-puzzle-threshold", type=int, default=None,
+                        help="Puzzle/mechanism local thoughts within recent window before auto-consulting the advisor (min: 1)")
     parser.add_argument("--advisor-cooldown-seconds", type=float, default=None,
                         help="Minimum seconds between automatic advisor consultations")
-    parser.add_argument("--advisor-pause-while-waiting", action="store_true",
-                        help="Pause local actions while waiting for the cloud advisor response")
+    parser.add_argument("--advisor-pause-while-waiting", action=argparse.BooleanOptionalAction, default=None,
+                        help="Pause local actions while waiting for the cloud advisor response (default: enabled)")
     parser.add_argument("--web", action="store_true",
                         help="Start the Web control console instead of the interactive CLI loop")
     parser.add_argument("--web-host", default="0.0.0.0",
@@ -104,6 +138,8 @@ def parse_args(argv=None):
         parser.error("--advisor-uncertainty-threshold must be >= 1")
     if args.advisor_difficulty_threshold is not None and args.advisor_difficulty_threshold < 2:
         parser.error("--advisor-difficulty-threshold must be >= 2")
+    if args.advisor_puzzle_threshold is not None and args.advisor_puzzle_threshold < 1:
+        parser.error("--advisor-puzzle-threshold must be >= 1")
     if args.advisor_cooldown_seconds is not None and not 0 <= args.advisor_cooldown_seconds < float("inf"):
         parser.error("--advisor-cooldown-seconds must be finite and >= 0")
     if args.process_name is not None:
@@ -134,6 +170,11 @@ def parse_args(argv=None):
             parser.error(f"--mouse-scale: {exc}")
     else:
         args._mouse_scale_explicit = False
+    if args.platform_options is not None:
+        try:
+            args.platform_options = _parse_platform_options(args.platform_options)
+        except ValueError as exc:
+            parser.error(f"--platform-options: {exc}")
     return args
 
 
@@ -215,21 +256,31 @@ def run_evaluation(run_loop, argv=None):
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
-    from lumine2_client.env.elevation import assert_privilege_for_process_name
     from lumine2_client.env.game_env import GeneralGameEnv
     from lumine2_client.model.client import make_model_client
     from lumine2_client.model.inference import set_target_frame_size
-    assert_privilege_for_process_name(args.process_name)
+    backend_cls = get_platform_class(args.platform)
+    if args.input_method not in ("rover_usb", "rover_net"):
+        backend_cls.check_privileges(args.process_name)
     resolved_size = set_target_frame_size(args.frame_size)
     size_label = f"{resolved_size[0]}x{resolved_size[1]}" if resolved_size else "auto (capped at 1920x1080)"
-    if args.input_method == "postmessage":
+    print(f"Platform: {args.platform} ({backend_cls.capabilities().display_name})", flush=True)
+    if args.platform == "windows" and args.input_method == "postmessage":
         print("Input method: postmessage (window messages; the game may stay behind other windows)", flush=True)
-    else:
+    elif args.input_method == "rover_usb":
+        print("Input method: rover_usb (RoverInput (USB) hardware HID with auto-detect)", flush=True)
+    elif args.input_method == "rover_net":
+        print("Input method: rover_net (RoverInput (Network) hardware HID with LAN auto-discovery)", flush=True)
+    elif args.platform == "windows":
         print("Input method: sendinput (foreground keyboard and mouse)", flush=True)
-    if args.capture_method == "window":
-        source = "game window, also when covered"
     else:
+        print(f"Input method: {args.input_method}", flush=True)
+    if args.platform == "windows" and args.capture_method == "window":
+        source = "game window, also when covered"
+    elif args.platform == "windows":
         source = "full monitor" if args.no_crop_window else "game window crop"
+    else:
+        source = args.capture_method
     print(f"Capture: {source} -> model input {size_label}", flush=True)
     save_path = args.execution_data_path or Path(
         f"execution_data/general_game_async_{datetime.now():%Y%m%d_%H%M%S_%f}.jsonl"
@@ -242,6 +293,8 @@ def run_evaluation(run_loop, argv=None):
             f"(repeat={args.advisor.thought_repeat_threshold}, "
             f"uncertainty={args.advisor.uncertainty_threshold}, "
             f"difficulty={args.advisor.difficulty_threshold}, "
+            f"puzzle={args.advisor.puzzle_threshold}, "
+            f"pause_wait={args.advisor.pause_while_waiting}, "
             f"cooldown={args.advisor.cooldown_seconds:g}s, hotkey=Ctrl+F11)",
             flush=True,
         )
@@ -276,7 +329,9 @@ def run_evaluation(run_loop, argv=None):
                                   process_name=args.process_name,
                                   crop_to_window=not args.no_crop_window,
                                   input_method=args.input_method, capture_method=args.capture_method,
-                                  mouse_scale=args.mouse_scale)
+                                  mouse_scale=args.mouse_scale,
+                                  platform=args.platform,
+                                  platform_options=args.platform_options)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
                     run_loop(

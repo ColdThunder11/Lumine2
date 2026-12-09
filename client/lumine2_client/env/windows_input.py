@@ -55,9 +55,8 @@
 """Windows scan-code keyboard and relative mouse input, adapted from PyDirectInput."""
 
 import ctypes
+import sys
 
-SendInput = ctypes.windll.user32.SendInput
-MapVirtualKey = ctypes.windll.user32.MapVirtualKeyW
 MAPVK_VK_TO_VSC = 0
 EXTENDED_KEY_OFFSET = 1024
 KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -69,6 +68,28 @@ MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 WHEEL_DELTA = 120
 MOUSE_BUTTON_FLAGS = {"left": (0x0002, 0x0004), "middle": (0x0020, 0x0040), "right": (0x0008, 0x0010)}
+
+_user32 = None
+
+
+def _get_user32():
+    """Bind user32 lazily so importing this module stays safe on non-Windows hosts."""
+    global _user32
+    if _user32 is None:
+        if sys.platform != "win32":
+            raise RuntimeError("windows_input requires Windows (win32)")
+        _user32 = ctypes.windll.user32
+    return _user32
+
+
+def _map_arrow_scancode(vk_code: int, fallback_scancode: int) -> int:
+    if sys.platform == "win32":
+        return int(ctypes.windll.user32.MapVirtualKeyW(vk_code, MAPVK_VK_TO_VSC))
+    return fallback_scancode
+
+
+SendInput = ctypes.windll.user32.SendInput if sys.platform == "win32" else None
+MapVirtualKey = ctypes.windll.user32.MapVirtualKeyW if sys.platform == "win32" else None
 
 # Keyboard Scan Code Mappings
 KEYBOARD_MAPPING = {
@@ -188,10 +209,10 @@ KEYBOARD_MAPPING = {
     # arrow key scancodes can be different depending on the hardware,
     # so I think the best solution is to look it up based on the virtual key
     # https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeya?redirectedfrom=MSDN
-    'up': MapVirtualKey(0x26, MAPVK_VK_TO_VSC),
-    'left': MapVirtualKey(0x25, MAPVK_VK_TO_VSC),
-    'down': MapVirtualKey(0x28, MAPVK_VK_TO_VSC),
-    'right': MapVirtualKey(0x27, MAPVK_VK_TO_VSC),
+    'up': _map_arrow_scancode(0x26, 0x48),
+    'left': _map_arrow_scancode(0x25, 0x4B),
+    'down': _map_arrow_scancode(0x28, 0x50),
+    'right': _map_arrow_scancode(0x27, 0x4D),
 }
 
 # C struct redefinitions
@@ -250,14 +271,16 @@ def set_key(key, pressed):
     payload = Input_I()
     payload.ki = KeyBdInput(0, scan_code, flags, 0, LUMINE_INPUT_MAGIC)
     command = Input(ctypes.c_ulong(1), payload)
-    return SendInput(1, ctypes.pointer(command), ctypes.sizeof(command)) == 1
+    send_input = SendInput if SendInput is not None else _get_user32().SendInput
+    return send_input(1, ctypes.pointer(command), ctypes.sizeof(command)) == 1
 
 
 def _send_mouse(dx, dy, data, flags):
     payload = Input_I()
     payload.mi = MouseInput(dx, dy, data, flags, 0, LUMINE_INPUT_MAGIC)
     command = Input(ctypes.c_ulong(0), payload)
-    return SendInput(1, ctypes.pointer(command), ctypes.sizeof(command)) == 1
+    send_input = SendInput if SendInput is not None else _get_user32().SendInput
+    return send_input(1, ctypes.pointer(command), ctypes.sizeof(command)) == 1
 
 
 def set_mouse_button(button, pressed):
@@ -290,6 +313,100 @@ def move_mouse_absolute(x, y, virtual_rect=None):
     norm_x, norm_y = normalize_virtual_desktop_coords(x, y, virtual_rect)
     return _send_mouse(norm_x, norm_y, 0,
                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+
+
+def get_cursor_pos():
+    """Return current physical screen cursor ``(x, y)`` via Win32 GetCursorPos, or None."""
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes
+
+    pt = wintypes.POINT()
+    if not _get_user32().GetCursorPos(ctypes.byref(pt)):
+        return None
+    return int(pt.x), int(pt.y)
+
+
+def move_mouse_setcursorpos(x, y, *, nudge=True, tolerance_px=1, get_pos_fn=None, set_cursor_fn=None):
+    """Move cursor directly to physical pixel (x, y) via SetCursorPos.
+
+    Bypasses mixed-DPI multi-monitor SendInput virtual-desktop scaling drift.
+    On mixed-DPI multi-monitor setups, crossing a DPI boundary with a single
+    ``SetCursorPos`` call can land offset by the source/destination DPI ratio;
+    when ``get_pos_fn`` reports a landing error exceeding ``tolerance_px``, a
+    second ``SetCursorPos`` call is issued now that the cursor is on the target
+    monitor so it snaps to the exact physical pixel.
+    When ``nudge`` is True, sends a zero-delta SendInput(MOUSEEVENTF_MOVE)
+    afterwards so games listening for WM_MOUSEMOVE / hover updates refresh.
+    """
+    tx, ty = int(x), int(y)
+    setter = set_cursor_fn or (lambda px, py: bool(_get_user32().SetCursorPos(px, py)))
+    pos_fn = get_pos_fn or get_cursor_pos
+    ok = bool(setter(tx, ty))
+    if not ok:
+        return False
+    actual = pos_fn()
+    if actual is not None and (
+        abs(actual[0] - tx) > tolerance_px or abs(actual[1] - ty) > tolerance_px
+    ):
+        setter(tx, ty)
+    if nudge:
+        _send_mouse(0, 0, 0, MOUSEEVENTF_MOVE)
+    return True
+
+
+def move_mouse_absolute_hybrid(
+    x,
+    y,
+    *,
+    virtual_rect=None,
+    tolerance_px=1,
+    move_abs_fn=None,
+    get_pos_fn=None,
+    set_pos_fn=None,
+):
+    """SendInput absolute move with closed-loop SetCursorPos correction on landing error.
+
+    Fixes mixed-DPI multi-monitor drift where SendInput(ABSOLUTE|VIRTUALDESK)
+    can land several pixels off from the intended physical pixel (or on the
+    wrong monitor when displays have different DPI scaling).
+    Returns ``(ok, actual_pos)``.
+    """
+    tx, ty = int(x), int(y)
+    abs_fn = move_abs_fn or (lambda px, py: move_mouse_absolute(px, py, virtual_rect=virtual_rect))
+    pos_fn = get_pos_fn or get_cursor_pos
+    set_fn = set_pos_fn or (lambda px, py: move_mouse_setcursorpos(px, py, tolerance_px=tolerance_px, get_pos_fn=pos_fn))
+
+    ok = bool(abs_fn(tx, ty))
+    if not ok:
+        return False, None
+    actual = pos_fn()
+    if actual is None:
+        return True, None
+    ax, ay = actual
+    if abs(ax - tx) > tolerance_px or abs(ay - ty) > tolerance_px:
+        if set_fn(tx, ty):
+            actual = pos_fn() or (tx, ty)
+            # Second pass if a custom set_pos_fn crossed a mixed-DPI monitor boundary.
+            if abs(actual[0] - tx) > tolerance_px or abs(actual[1] - ty) > tolerance_px:
+                if set_fn(tx, ty):
+                    actual = pos_fn() or (tx, ty)
+    return True, actual
+
+
+def move_mouse_relative_substeps(dx, dy, *, max_step=0, move_fn=None):
+    """Deliver a relative delta split into uniform micro-steps when ``max_step > 0``."""
+    from lumine2_client.env.mouse_mapping import split_relative_move
+
+    sender = move_fn or move_mouse
+    steps = split_relative_move(dx, dy, max_step)
+    if not steps:
+        return True
+    for sx, sy in steps:
+        result = sender(sx, sy)
+        if result is False or result is None:
+            return False
+    return True
 
 
 def scroll(clicks):
