@@ -57,6 +57,28 @@ _SM90_SHAPE_CONFIGS = {
     (124160, 4096): (64, 256, 3, 4, 1),
 }
 
+# Blackwell SM120 (RTX 50-series) hardware cvt.rn.f16x2.e4m3x2 decode configs:
+# keyed by (M, N, K) -> (BLOCK_N, BLOCK_K, num_stages, num_warps, SPLIT_K).
+# Verified bit-identical to BF16 dequant path and 1.2x-2.0x faster on MTP/decode/lm_head.
+_SM120_FP16A_SHAPE_CONFIGS = {
+    (1, 4096, 4096):    (64, 256, 3, 4, 1),
+    (1, 4096, 8192):    (64, 256, 3, 4, 1),
+    (1, 4096, 12288):   (64, 256, 3, 4, 1),
+    (1, 10240, 4096):   (64, 256, 3, 4, 1),
+    (1, 12352, 4096):   (64, 256, 3, 4, 1),
+    (1, 24576, 4096):   (32, 256, 3, 4, 1),
+    (1, 65536, 4096):   (64, 256, 3, 4, 1),
+    (1, 248320, 4096):  (64, 256, 3, 4, 1),
+    (4, 4096, 4096):    (32, 256, 3, 4, 1),
+    (4, 4096, 8192):    (32, 256, 3, 4, 1),
+    (4, 4096, 12288):   (32, 256, 3, 4, 1),
+    (4, 10240, 4096):   (32, 256, 3, 4, 1),
+    (4, 12352, 4096):   (64, 256, 3, 4, 1),
+    (4, 24576, 4096):   (32, 256, 3, 4, 1),
+    (4, 65536, 4096):   (64, 256, 3, 4, 1),
+    (4, 248320, 4096):  (64, 256, 3, 4, 1),
+}
+
 # Native FP8xFP8 SM90 decode configs (H100 NVL CUDA-graph tuned)
 _SM90_FP8A_SHAPE_CONFIGS = {
     (4096, 12288):  (64, 256, 4, 4, 4),
@@ -75,6 +97,13 @@ _SM90_FP8A_SHAPE_CONFIGS = {
     (5120, 4096):   (64, 256, 4, 4, 2),
     (32768, 4096):  (64, 256, 3, 4, 1),
     (124160, 4096): (64, 256, 3, 4, 1),
+}
+
+# Native FP8xFP8 SM120 decode overrides (measured cold-L2 CUDA-graph winners on RTX 5070 Ti)
+_SM120_FP8A_SHAPE_CONFIGS = {
+    **_SM90_FP8A_SHAPE_CONFIGS,
+    (10240, 4096):  (32, 128, 4, 4, 1),
+    (4096, 4096):   (64, 128, 3, 4, 2),
 }
 
 @triton.jit
@@ -264,8 +293,9 @@ def _fused_splitk_add_gemma_rms_norm_bf16_kernel(
     Part_ptr, WS_ptr, X_ptr, NormW_ptr, Out_ptr,
     M,
     D: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK: tl.constexpr, EPS: tl.constexpr,
+    APPLY_FWHT16: tl.constexpr = False,
 ):
-    """Single-pass Split-K reduce + residual x += r + GemmaRMSNorm -> BF16 (final layer)."""
+    """Single-pass Split-K reduce + residual x += r + GemmaRMSNorm (+ optional FWHT-16) -> BF16."""
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK)
     mask = cols < D
@@ -282,6 +312,13 @@ def _fused_splitk_add_gemma_rms_norm_bf16_kernel(
     rms_inv = tl.rsqrt(tl.sum(xf * xf) / D + EPS)
     w = tl.load(NormW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     y = (xf * rms_inv).to(tl.bfloat16) * (1.0 + w).to(tl.bfloat16)
+    if APPLY_FWHT16:
+        y_f32 = tl.reshape(y.to(tl.float32), (BLOCK // 16, 16))
+        for _ in tl.static_range(4):
+            a, b = tl.split(tl.reshape(y_f32, (BLOCK // 16, 8, 2)))
+            t = tl.join(a + b, a - b)
+            y_f32 = tl.reshape(tl.permute(t, (0, 2, 1)), (BLOCK // 16, 16))
+        y = tl.reshape(y_f32 * 0.25, (BLOCK,)).to(tl.bfloat16)
     tl.store(Out_ptr + row * D + cols, y, mask=mask)
 
 
@@ -393,19 +430,30 @@ def splitk_add_rms_norm_fp8(
 
 def splitk_add_gemma_rms_norm_bf16(
     part: torch.Tensor, ws: torch.Tensor, x: torch.Tensor, norm_w: torch.Tensor,
-    split_k: int, eps: float = 1e-6, tp_ctx=None,
+    split_k: int, eps: float = 1e-6, tp_ctx=None, apply_fwht16: bool = False,
 ):
     if tp_ctx is not None:
-        return tp_ctx.splitk_p2p_add_rms_norm_bf16(part, ws.flatten(), x, norm_w, split_k, eps=eps)
+        out = tp_ctx.splitk_p2p_add_rms_norm_bf16(part, ws.flatten(), x, norm_w, split_k, eps=eps)
+        if apply_fwht16:
+            from sash.kernels.nvfp4 import fwht16
+            return fwht16(out)
+        return out
     orig = x.shape
     x2d = x.reshape(-1, orig[-1])
     m, d = x2d.shape
     out = torch.empty((m, d), dtype=torch.bfloat16, device=x.device)
     block = triton.next_power_of_2(d)
+    do_fwht = bool(apply_fwht16 and d == block and (d % 16 == 0))
     _fused_splitk_add_gemma_rms_norm_bf16_kernel[(m,)](
         part, ws.flatten(), x2d, norm_w, out, m,
-        D=d, SPLIT_K=split_k, BLOCK=block, EPS=eps, num_warps=max(4, min(16, block // 64)))
-    return out.reshape(orig)
+        D=d, SPLIT_K=split_k, BLOCK=block, EPS=eps,
+        APPLY_FWHT16=do_fwht,
+        num_warps=max(4, min(16, block // 64)))
+    res = out.reshape(orig)
+    if apply_fwht16 and not do_fwht:
+        from sash.kernels.nvfp4 import fwht16
+        return fwht16(res)
+    return res
 
 
 def silu_mul_fp8_row(gateup: torch.Tensor):
@@ -444,11 +492,17 @@ def gdn_norm4_fp8_row(out4: torch.Tensor, z: torch.Tensor, normw: torch.Tensor, 
     return out, sc
 
 
+def _fp8a_shape_cfg(n: int, k: int, device, default):
+    if get_arch_profile(device).is_sm120:
+        return _SM120_FP8A_SHAPE_CONFIGS.get((n, k), default)
+    return _SM90_FP8A_SHAPE_CONFIGS.get((n, k), default)
+
+
 def fp8a_decode_gemm(x_fp8: torch.Tensor, x_scale: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor):
     """Native FP8xFP8 decode GEMM returning BF16 [M, N] (uses SPLIT_K=1 when configured)."""
     m, k = x_fp8.shape
     n = w_fp8.shape[0]
-    bn, bk, stages, warps, split_k = _SM90_FP8A_SHAPE_CONFIGS.get((n, k), (64, 256, 3, 4, 1))
+    bn, bk, stages, warps, split_k = _fp8a_shape_cfg(n, k, x_fp8.device, (64, 256, 3, 4, 1))
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x_fp8.device)
     if split_k == 1:
         _fp8w_fp8a_sm90_kernel[(triton.cdiv(n, bn), 1)](
@@ -477,7 +531,7 @@ def fp8a_decode_gemm_part(x_fp8: torch.Tensor, x_scale: torch.Tensor, w_fp8: tor
     """Split-K FP8xFP8 decode GEMM returning raw FP32 partials [SPLIT_K, M, N] for fused epilogue."""
     m, k = x_fp8.shape
     n = w_fp8.shape[0]
-    bn, bk, stages, warps, split_k = _SM90_FP8A_SHAPE_CONFIGS.get((n, k), (64, 256, 4, 4, 4))
+    bn, bk, stages, warps, split_k = _fp8a_shape_cfg(n, k, x_fp8.device, (64, 256, 4, 4, 4))
     assert split_k > 1, f"fp8a_decode_gemm_part expects split_k > 1 for ({n}, {k})"
     skey = (split_k, m, n, x_fp8.device)
     part = _SPLITK_SCRATCH.get(skey)
@@ -497,14 +551,18 @@ def fp8w_bf16a_gemm(x, w_fp8, w_scale):
     k = orig[-1]
     m = x.numel() // k
     n = w_fp8.shape[0]
-    if x.is_cuda and 1 <= m <= 4 and _is_sm90_device(x.device):
-        sm90_cfg = _SM90_SHAPE_CONFIGS.get((n, k))
-        if sm90_cfg is not None:
+    if x.is_cuda and 1 <= m <= 4:
+        f16a_cfg = None
+        if _is_sm90_device(x.device):
+            f16a_cfg = _SM90_SHAPE_CONFIGS.get((n, k))
+        elif get_arch_profile(x.device).is_sm120:
+            f16a_cfg = _SM120_FP16A_SHAPE_CONFIGS.get((m, n, k))
+        if f16a_cfg is not None:
             assert w_fp8.dtype == torch.float8_e4m3fn
             assert w_fp8.is_contiguous() and w_fp8.shape[1] == k
             x2d = x.reshape(m, k).contiguous()
             out = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
-            bn, bk, stages, warps, split_k = sm90_cfg
+            bn, bk, stages, warps, split_k = f16a_cfg
             if split_k == 1:
                 _fp8w_f16a_sm90_kernel[(triton.cdiv(n, bn), 1)](
                     x2d, w_fp8, w_scale.flatten(), out, m, n, k,

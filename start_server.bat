@@ -18,6 +18,7 @@ set "IDLE_RESET_SECS=3600"
 set "UNIFIED_DECODE_GRAPH=1"
 set "PREFILL_CHUNK=1024"
 set "VIT_FP8_OPT=1"
+set "MTP_LOCAL_MAX_CHUNK=256"
 rem -------------------------------------------------------------------
 
 if not exist "%MODEL_PATH_FILE%" (

@@ -140,6 +140,31 @@ if triton is not None:
         tl.atomic_max(AMAX_I32, blk_max.to(tl.int32, bitcast=True))
 
 
+    @triton.jit(do_not_specialize=["M", "UP_SCALE"])
+    def _silu_mul_fwht16_amax_gu_kernel(
+        GU, OUT, AMAX_I32, M, UP_SCALE,
+        N: tl.constexpr, GROUPS_PER_ROW: tl.constexpr, BLOCK_G: tl.constexpr,
+    ):
+        """Single-pass silu(gate) * (up * UP_SCALE) -> BF16 -> FWHT-16 -> BF16 + global absmax on [M, 2*N]."""
+        g_idx = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
+        n_groups = M * GROUPS_PER_ROW
+        mask = g_idx < n_groups
+        row = (g_idx // GROUPS_PER_ROW).to(tl.int64)
+        col_g = (g_idx % GROUPS_PER_ROW).to(tl.int64)
+        lane = tl.arange(0, 16)[None, :]
+        g_offs = row[:, None] * (2 * N) + col_g[:, None] * 16 + lane
+        u_offs = g_offs + N
+        o_offs = g_idx[:, None].to(tl.int64) * 16 + lane
+        gv = tl.load(GU + g_offs, mask=mask[:, None], other=0.0).to(tl.float32)
+        uv = (tl.load(GU + u_offs, mask=mask[:, None], other=0.0).to(tl.float32) * UP_SCALE).to(tl.bfloat16).to(tl.float32)
+        act_bf16 = ((gv * (1.0 / (1.0 + tl.exp(-gv)))) * uv).to(tl.bfloat16)
+        y_bf16 = _fwht16_groups(act_bf16.to(tl.float32)).to(tl.bfloat16)
+        tl.store(OUT + o_offs, y_bf16, mask=mask[:, None])
+        val = tl.where(mask[:, None], tl.abs(y_bf16.to(tl.float32)), 0.0)
+        blk_max = tl.max(val)
+        tl.atomic_max(AMAX_I32, blk_max.to(tl.int32, bitcast=True))
+
+
     @triton.jit
     def _unpack_e2m1_x8_f16(u, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
         """Hardware SM120 PTX unpack: [BN, BK//8] uint32 (8x E2M1) -> [BN, BK//16, 16] float16."""
@@ -328,9 +353,7 @@ if triton is not None:
                 mask=n_mask[:, None] & (s4_col[None, :] < sg_u32),
                 other=0, eviction_policy="evict_first",
             )
-            w_f16 = _unpack_e2m1_x8_f16(u, BLOCK_N, BLOCK_K)
-            sc_f16 = _unpack_e4m3_x4_f16(s_u32, BLOCK_N, BLOCK_K)
-            w = tl.reshape(w_f16 * sc_f16, (BLOCK_N, BLOCK_K))
+            w = _unpack_w_f16_hmul2(u, s_u32, BLOCK_N, BLOCK_K)
 
             k_offs = k0 + kk
             x = tl.load(
@@ -613,6 +636,80 @@ def fused_silu_mul_fwht16_amax(gate: torch.Tensor, up: torch.Tensor) -> tuple[to
         g_c, u_c, out, amax_i32, n_groups, BLOCK_G=64, num_warps=4,
     )
     return out, amax_i32.view(torch.float32)
+
+
+def fused_silu_mul_fwht16_amax_gu(
+    gu: torch.Tensor, *, up_scale: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass silu(gate) * (up * up_scale) + FWHT-16 + global absmax directly on merged [M, 2*N]."""
+    if triton is None:
+        raise RuntimeError("CUDA fused silu_mul+FWHT-16 requires Triton")
+    gu_c = gu.contiguous()
+    m, two_n = gu_c.shape
+    n = two_n // 2
+    assert two_n == 2 * n and n % 16 == 0
+    amax_i32 = torch.zeros((1,), dtype=torch.int32, device=gu_c.device)
+    if m == 0 or n == 0:
+        return torch.empty((m, n), dtype=gu_c.dtype, device=gu_c.device), amax_i32.view(torch.float32)
+    out = torch.empty((m, n), dtype=gu_c.dtype, device=gu_c.device)
+    groups_per_row = n // 16
+    n_groups = m * groups_per_row
+    _silu_mul_fwht16_amax_gu_kernel[(triton.cdiv(n_groups, 64),)](
+        gu_c, out, amax_i32, m, float(up_scale),
+        N=n, GROUPS_PER_ROW=groups_per_row, BLOCK_G=64, num_warps=4,
+    )
+    return out, amax_i32.view(torch.float32)
+
+
+def merge_gate_up_nvfp4(gate: NVFP4Weight, up: NVFP4Weight) -> tuple[NVFP4Weight, float] | None:
+    """Zero-extra-VRAM merge of SM120 gate/up NVFP4 weights for single-GEMM prefill.
+
+    Requires N % 128 == 0 and K % 64 == 0 so cuBLASLt 128x4 swizzled scale tiles
+    concatenate cleanly. Rebinds gate/up to zero-copy views into the merged tensors
+    so decode_w4a16_gate_up_silu continues to work with 0 bytes of extra VRAM.
+    """
+    from .nvfp4 import NVFP4Weight as _NVFP4Weight
+
+    if (
+        gate.shape != up.shape
+        or gate.hadamard_block != up.hadamard_block
+        or gate.backend_packed is None
+        or up.backend_packed is None
+        or gate.backend_scale is None
+        or up.backend_scale is None
+    ):
+        return None
+    n, k = gate.shape
+    if n % 128 != 0 or k % 64 != 0:
+        return None
+    if gate.backend_packed.shape != gate.packed.shape or up.backend_packed.shape != up.packed.shape:
+        return None
+    g_scale_val = float(gate.global_scale.item())
+    if g_scale_val <= 0.0:
+        return None
+    up_ratio = float(up.global_scale.item()) / g_scale_val
+
+    gu_packed = torch.cat([gate.backend_packed, up.backend_packed], dim=0).contiguous()
+    gu_scale = torch.cat([gate.backend_scale, up.backend_scale], dim=0).contiguous()
+    half_scale = gate.backend_scale.numel()
+
+    # Rebind gate and up to zero-copy slices so total VRAM footprint is unchanged.
+    gate.packed = gu_packed[:n]
+    gate.backend_packed = gate.packed
+    gate.backend_scale = gu_scale[:half_scale]
+    up.packed = gu_packed[n:]
+    up.backend_packed = up.packed
+    up.backend_scale = gu_scale[half_scale:]
+
+    merged = _NVFP4Weight(
+        packed=gu_packed,
+        block_scale=None,
+        global_scale=gate.global_scale,
+        backend_packed=gu_packed,
+        backend_scale=gu_scale,
+        hadamard_block=gate.hadamard_block,
+    )
+    return merged, up_ratio
 
 
 def _absmax_bf16(x: torch.Tensor) -> torch.Tensor:

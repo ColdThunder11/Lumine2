@@ -1965,7 +1965,8 @@ def _run_turn(messages: list[dict], max_tokens: int, parse_ms: float, action_onl
                           if getattr(_state, "_include_reasoning_context", False)
                           and _reasoning else None)
     prepare_ms = (time.perf_counter() - t_prep) * 1000
-    force_thinking = False if action_only else _should_force_thinking()
+    req_force = bool(getattr(_state, "_request_force_thinking", False))
+    force_thinking = False if action_only else (req_force or _should_force_thinking())
     if action_only:
         reply, net_kv, timing = _prefill_and_decode(
             prefill_msgs, images, max_tokens, image_wh,
@@ -2044,6 +2045,7 @@ def _stream_chat_sync(
     predecoded: dict | None = None,
     release_slot: bool = False,
     action_only: bool = False,
+    force_thinking: bool = False,
 ):
     """Sync generator yielding SSE bytes. FastAPI runs this in a thread pool.
 
@@ -2062,6 +2064,7 @@ def _stream_chat_sync(
             _drain_pending_context_compact_locked()
             _predecoded_tls.entry = predecoded
             try:
+                _state._request_force_thinking = bool(force_thinking) and not action_only and _reasoning
                 if action_only:
                     try:
                         validate_clean_history(_state.history)
@@ -2079,6 +2082,7 @@ def _stream_chat_sync(
                 yield b"data: [DONE]\n\n"
             finally:
                 _predecoded_tls.entry = None
+                _state._request_force_thinking = False
                 _executor.set_action_only(False)
     finally:
         if release_slot and _request_slot_lock.locked():
@@ -2117,6 +2121,7 @@ async def chat_completions(request: Request):
     sys_msgs    = client_msgs[:sys_end]
     cur_user    = client_msgs[-1] if client_msgs else {}
     include_ctx = bool(body.get("include_reasoning_context"))
+    req_force_thinking = bool(body.get("force_thinking", False)) and not action_only and _reasoning
     allow_ctx_images = (
         body.get("include_reasoning_context_images") is True
         and config.get_bool("ALLOW_CONTEXT_IMAGE_ECHO")
@@ -2163,7 +2168,7 @@ async def chat_completions(request: Request):
                         lambda: list(_stream_chat_sync(
                             messages, max_tokens, cid, model_name,
                             parse_ms=parse_ms, predecoded=predecoded, release_slot=False,
-                            action_only=action_only,
+                            action_only=action_only, force_thinking=req_force_thinking,
                         ))
                     )
                     for chunk in chunks:
@@ -2204,6 +2209,7 @@ async def chat_completions(request: Request):
                     _predecoded_tls.entry = predecoded
                     _state._include_reasoning_context = include_ctx
                     _state._include_reasoning_context_images = allow_ctx_images
+                    _state._request_force_thinking = req_force_thinking
                     try:
                         reply_local, extras_local = _handle_chat(
                             messages, max_tokens, parse_ms=parse_ms, action_only=action_only
@@ -2212,6 +2218,7 @@ async def chat_completions(request: Request):
                         _predecoded_tls.entry = None
                         _state._include_reasoning_context = False
                         _state._include_reasoning_context_images = False
+                        _state._request_force_thinking = False
                         _executor.set_action_only(False)
                     _record_history(cur_user, reply_local)
                     turn_idx = _state.episode_turns

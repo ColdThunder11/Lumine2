@@ -146,10 +146,13 @@ def paged_append_kv_ptr(ptr_box, kv_seq, k_new, v_new, n_kv_heads, page=PAGE_SIZ
 # ---------------------------------------------------------------------------
 # Decode attention (paged read)
 # ---------------------------------------------------------------------------
+from sash.kernels.decode_dequant import _dq_e4m3_bf16
+
+
 @triton.jit
 def _decode_attn_split_kernel_fp8_paged(
     Q, KC, VC, KVSEQ, OPART, OLSE,
-    sq_m, sq_h, skc_pg, skc_h, skc_t, svc_pg, svc_h, svc_t,
+    sq_t, sq_h, skc_pg, skc_h, skc_t, svc_pg, svc_h, svc_t,
     sp_s, sp_h, sp_m, sl_s, sl_h, SCALE,
     T: tl.constexpr, G: tl.constexpr, M: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr, NSPLIT: tl.constexpr, PAGE: tl.constexpr,
@@ -166,8 +169,11 @@ def _decode_attn_split_kernel_fp8_paged(
     d     = tl.arange(0, D)
     offn  = tl.arange(0, BLOCK_N)
     tpos  = m_idx // G
-    q = tl.load(Q + m_idx[:, None] * sq_m + h * sq_h + d[None, :],
-                mask=(m_idx < M)[:, None], other=0.0)
+    gpos  = m_idx % G
+    q = tl.load(
+        Q + tpos[:, None] * sq_t + (h * G + gpos)[:, None] * sq_h + d[None, :],
+        mask=(m_idx < M)[:, None], other=0.0,
+    )
     acc = tl.zeros([BLOCK_M, D], dtype=tl.float32)
     m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -176,16 +182,20 @@ def _decode_attn_split_kernel_fp8_paged(
         page = key // PAGE
         off  = key % PAGE
         valid = key[None, :] <= (kv + tpos)[:, None]
-        kt = tl.load(KC + page[None, :] * skc_pg + h * skc_h + off[None, :] * skc_t + d[:, None],
-                     mask=(key < total)[None, :], other=0.0).to(tl.bfloat16)
-        s  = tl.dot(q, kt) * SCALE
-        s  = tl.where(valid, s, float("-inf"))
+        k = _dq_e4m3_bf16(tl.load(
+            KC + page[:, None] * skc_pg + h * skc_h + off[:, None] * skc_t + d[None, :],
+            mask=(key < total)[:, None], other=0.0, eviction_policy="evict_first",
+        ))
+        s = tl.dot(q, tl.trans(k)) * SCALE
+        s = tl.where(valid, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
-        p     = tl.exp(s - m_new[:, None])
-        p     = tl.where(valid, p, 0.0)
-        v = tl.load(VC + page[:, None] * svc_pg + h * svc_h + off[:, None] * svc_t + d[None, :],
-                    mask=(key < total)[:, None], other=0.0).to(tl.bfloat16)
+        p = tl.exp(s - m_new[:, None])
+        p = tl.where(valid, p, 0.0)
+        v = _dq_e4m3_bf16(tl.load(
+            VC + page[:, None] * svc_pg + h * svc_h + off[:, None] * svc_t + d[None, :],
+            mask=(key < total)[:, None], other=0.0, eviction_policy="evict_first",
+        ))
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
@@ -204,8 +214,6 @@ def fused_decode_attn_fp8_paged(q, kpool, vpool, kv_seq, n_kv_heads, scale,
     PAGE = kpool.shape[2]
     G = QH // n_kv_heads
     M = T * G
-    qp = (q.view(1, T, n_kv_heads, G, D).permute(0, 1, 3, 2, 4)
-           .reshape(M, n_kv_heads, D).contiguous())
     key = (nsplit, n_kv_heads, M, D, q.device)
     ws = _ws.get(key)
     if ws is None:
@@ -215,12 +223,11 @@ def fused_decode_attn_fp8_paged(q, kpool, vpool, kv_seq, n_kv_heads, scale,
     part, lse = ws
     out = torch.empty_like(q)
     _decode_attn_split_kernel_fp8_paged[(n_kv_heads, nsplit)](
-        qp, kpool, vpool, kv_seq, part, lse,
-        qp.stride(0), qp.stride(1),
+        q, kpool, vpool, kv_seq, part, lse,
+        q.stride(1), q.stride(2),
         kpool.stride(0), kpool.stride(1), kpool.stride(2),
         vpool.stride(0), vpool.stride(1), vpool.stride(2),
         part.stride(0), part.stride(1), part.stride(2), lse.stride(0), lse.stride(1),
-        # Hopper BF16 dot requires at least 16 rows; mask padding for T=1.
         SCALE=scale, T=T, G=G, M=M, D=D, BLOCK_M=max(16, triton.next_power_of_2(M)),
         BLOCK_N=block_n, NSPLIT=nsplit, PAGE=PAGE,
         num_warps=4, num_stages=2)
@@ -235,7 +242,7 @@ def fused_decode_attn_fp8_paged(q, kpool, vpool, kv_seq, n_kv_heads, scale,
 @triton.jit
 def _decode_attn_split_kernel_fp8_paged_ptr(
     Q, PTR_BOX, KVSEQ, OPART, OLSE,
-    sq_m, sq_h, skc_pg, skc_h, skc_t, svc_pg, svc_h, svc_t,
+    sq_t, sq_h, skc_pg, skc_h, skc_t, svc_pg, svc_h, svc_t,
     sp_s, sp_h, sp_m, sl_s, sl_h, SCALE,
     T: tl.constexpr, G: tl.constexpr, M: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr, NSPLIT: tl.constexpr, PAGE: tl.constexpr,
@@ -255,26 +262,33 @@ def _decode_attn_split_kernel_fp8_paged_ptr(
     d     = tl.arange(0, D)
     offn  = tl.arange(0, BLOCK_N)
     tpos  = m_idx // G
-    q = tl.load(Q + m_idx[:, None] * sq_m + h * sq_h + d[None, :],
-                mask=(m_idx < M)[:, None], other=0.0)
+    gpos  = m_idx % G
+    q = tl.load(
+        Q + tpos[:, None] * sq_t + (h * G + gpos)[:, None] * sq_h + d[None, :],
+        mask=(m_idx < M)[:, None], other=0.0,
+    )
     acc = tl.zeros([BLOCK_M, D], dtype=tl.float32)
     m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     for b in range(b0, b1):
         key  = b * BLOCK_N + offn
-        page = (key // PAGE).to(tl.int64)
-        off  = (key % PAGE).to(tl.int64)
+        page = key // PAGE
+        off  = key % PAGE
         valid = key[None, :] <= (kv + tpos)[:, None]
-        kt = tl.load(KC + page[None, :] * skc_pg + h.to(tl.int64) * skc_h + off[None, :] * skc_t + d[:, None].to(tl.int64),
-                     mask=(key < total)[None, :], other=0.0).to(tl.bfloat16)
-        s  = tl.dot(q, kt) * SCALE
-        s  = tl.where(valid, s, float("-inf"))
+        k = _dq_e4m3_bf16(tl.load(
+            KC + page[:, None] * skc_pg + h * skc_h + off[:, None] * skc_t + d[None, :],
+            mask=(key < total)[:, None], other=0.0, eviction_policy="evict_first",
+        ))
+        s = tl.dot(q, tl.trans(k)) * SCALE
+        s = tl.where(valid, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
-        p     = tl.exp(s - m_new[:, None])
-        p     = tl.where(valid, p, 0.0)
-        v = tl.load(VC + page[:, None] * svc_pg + h.to(tl.int64) * svc_h + off[:, None] * svc_t + d[None, :].to(tl.int64),
-                    mask=(key < total)[:, None], other=0.0).to(tl.bfloat16)
+        p = tl.exp(s - m_new[:, None])
+        p = tl.where(valid, p, 0.0)
+        v = _dq_e4m3_bf16(tl.load(
+            VC + page[:, None] * svc_pg + h * svc_h + off[:, None] * svc_t + d[None, :],
+            mask=(key < total)[:, None], other=0.0, eviction_policy="evict_first",
+        ))
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
@@ -292,8 +306,6 @@ def fused_decode_attn_fp8_paged_ptr(q, ptr_box, kv_seq, n_kv_heads, scale,
     _, T, QH, D = q.shape
     G = QH // n_kv_heads
     M = T * G
-    qp = (q.view(1, T, n_kv_heads, G, D).permute(0, 1, 3, 2, 4)
-           .reshape(M, n_kv_heads, D).contiguous())
     key = (nsplit, n_kv_heads, M, D, q.device)
     ws = _ws.get(key)
     if ws is None:
@@ -305,8 +317,8 @@ def fused_decode_attn_fp8_paged_ptr(q, ptr_box, kv_seq, n_kv_heads, scale,
     s_page = n_kv_heads * page * D
     s_head = page * D
     _decode_attn_split_kernel_fp8_paged_ptr[(n_kv_heads, nsplit)](
-        qp, ptr_box, kv_seq, part, lse,
-        qp.stride(0), qp.stride(1),
+        q, ptr_box, kv_seq, part, lse,
+        q.stride(1), q.stride(2),
         s_page, s_head, D,
         s_page, s_head, D,
         part.stride(0), part.stride(1), part.stride(2), lse.stride(0), lse.stride(1),

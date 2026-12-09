@@ -13,6 +13,7 @@ def _gdn_t4_kernel(
     H: tl.constexpr, HV: tl.constexpr,
     K_: tl.constexpr, V: tl.constexpr,
     BK: tl.constexpr, BV: tl.constexpr,
+    N_STEPS: tl.constexpr = 4,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_hv = i_nh % HV
@@ -34,12 +35,12 @@ def _gdn_t4_kernel(
     b_A_log = tl.load(A_log + i_hv).to(tl.float32)
     b_dt    = tl.load(dt_bias + i_hv).to(tl.float32)
 
-    # The state tile stays in registers for all four timesteps.  This is the
+    # The state tile stays in registers for all timesteps.  This is the
     # whole point: the T=2 version reloads it for the second pass.
     st_off = i_hv * K_ * V + o_k[:, None] * V + o_v[None, :]
     b_h = tl.load(h0 + st_off, mask=mask_h, other=0).to(tl.float32)
 
-    for i_t in tl.static_range(4):
+    for i_t in tl.static_range(N_STEPS):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
@@ -62,7 +63,10 @@ def _gdn_t4_kernel(
 
         # Snapshots after tok0/1/2 are rollback sources; after tok3 the state is
         # live and goes straight back into h0, which is what removes both
-        # rec_in.copy_ calls the two-pass chain needed.
+        # rec_in.copy_ calls the two-pass chain needed.  When N_STEPS==3 (r2
+        # reasoning graph, max_acc==2), rollback unconditionally restores
+        # ht0/ht1/ht2 into h0, so skipping tok3 avoids dead compute and a 48 MB
+        # HBM write across the 24 GDN layers.
         if i_t == 0:
             tl.store(ht0 + st_off, b_h, mask=mask_h)
         elif i_t == 1:
@@ -79,24 +83,40 @@ def _gdn_t4_kernel(
         p_a += stride_ab_tok
         p_b += stride_ab_tok
 
+    if N_STEPS == 3:
+        tl.store(p_o, tl.zeros([BV], dtype=p_o.dtype.element_ty), mask=mask_v)
+
 
 from sash.kernels.arch_profile import get_arch_profile
 
 
 def gdn_t4(A_log, a, b, dt_bias, q, k, v, h0, scale=1.0,
-           BV=None, num_warps=1, num_stages=1,
-           rec0=None, rec1=None, rec2=None):
+           BV=None, num_warps=None, num_stages=1,
+           rec0=None, rec1=None, rec2=None, n_steps: int = 4):
     """4-token GDN recurrence.  `h0` is updated IN PLACE to the state after tok-3.
 
     Returns (o [B,4,HV,V], rec0, rec1, rec2) -- the three rollback snapshots.
     When preallocated ``rec0``/``rec1``/``rec2`` buffers are provided, writes
     directly into them so multiple decode CUDA graphs share one snapshot set.
+    When ``n_steps=3`` (used by the 2-hop reasoning decode graph where slot 3 is
+    never accepted and rollback always restores ``rec0``/``rec1``/``rec2``),
+    skips slot-3 recurrence and the dead write to ``h0`` while zeroing ``o[:, 3]``.
 
     BV=8/num_warps=1 is the measured cold-L2 optimum on Hopper SM90 (132 SMs);
-    BV=16/num_warps=1 is retained for SM120 via ArchProfile.gdn_bv.
+    BV=32/num_warps=4 is tuned for <=96-SM SM120 GPUs (e.g. RTX 5070 Ti);
+    BV=16/num_warps=1 is retained for high-SM SM120 (RTX 5090) and generic GPUs.
     """
+    prof = get_arch_profile(v.device)
     if BV is None:
-        BV = get_arch_profile(v.device).gdn_bv
+        if prof.is_sm120 and 0 < prof.sm_count <= 96 and num_warps is None:
+            BV = 32
+            num_warps = 4
+        else:
+            BV = prof.gdn_bv
+    if num_warps is None:
+        num_warps = 1
+    if n_steps not in (3, 4):
+        raise ValueError(f"gdn_t4 supports n_steps in (3, 4), got {n_steps}")
     B, _, H, Kd = k.shape
     V  = v.shape[-1]
     HV = v.shape[2]
@@ -114,7 +134,7 @@ def gdn_t4(A_log, a, b, dt_bias, q, k, v, h0, scale=1.0,
         rec1.view(HV, Kd, V), rec2.view(HV, Kd, V),
         scale,
         stride_qkv_tok=q.stride(1), stride_ab_tok=a.stride(1),
-        H=H, HV=HV, K_=Kd, V=V, BK=BK, BV=BV,
+        H=H, HV=HV, K_=Kd, V=V, BK=BK, BV=BV, N_STEPS=n_steps,
         num_warps=num_warps, num_stages=num_stages,
     )
     return o, rec0, rec1, rec2

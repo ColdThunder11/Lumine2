@@ -1,17 +1,18 @@
 @echo off
 setlocal
 rem ===================================================================
-rem  Lumine 2 Server - extra low-VRAM launcher for native Windows
+rem  Lumine 2 Server - extra low-VRAM + low-temperature launcher
 rem
-rem  Enables PINNED_VIT_OFFLOAD=1 and MIXED_LM_HEAD=1 while keeping the
-rem  full default context window (128K KV cache / 120 frames / 15 rounds).
+rem  Enables PINNED_VIT_OFFLOAD=1 and MIXED_LM_HEAD=1 with lower
+rem  sampling temperatures (keeps default FORCE_THINKING_STEPS=120 and
+rem  full default context window: 128K KV cache / 120 frames / 15 rounds).
 rem
 rem  Double-click this file. Wait for "Uvicorn running on ...", then
 rem  start the client with start_client.bat. Press Ctrl+C to stop.
 rem
 rem  Extra arguments are passed to the server, for example:
-rem      start_server_lowvraw.bat --no-reasoning
-rem      start_server_lowvraw.bat --help
+rem      start_server_lowvram_lowtemperature.bat --no-reasoning
+rem      start_server_lowvram_lowtemperature.bat --help
 rem ===================================================================
 
 rem ---- Settings for this machine: edit these lines ------------------
@@ -21,11 +22,18 @@ set "IDLE_RESET_SECS=3600"
 set "UNIFIED_DECODE_GRAPH=1"
 set "PREFILL_CHUNK=1024"
 set "VIT_FP8_OPT=1"
+set "MTP_LOCAL_MAX_CHUNK=256"
 rem -------------------------------------------------------------------
 
 rem ---- Extra low-VRAM overrides -------------------------------------
 set "PINNED_VIT_OFFLOAD=1"
 set "MIXED_LM_HEAD=1"
+rem -------------------------------------------------------------------
+
+rem ---- Low-temperature sampling overrides ---------------------------
+set "REASONING_TEMPERATURE=0.75"
+set "ACTION_TEMPERATURE=0.80"
+set "MTP_ACTION_TEMPERATURE=0.80"
 rem -------------------------------------------------------------------
 
 if not exist "%MODEL_PATH_FILE%" (
@@ -60,7 +68,7 @@ set "SERVER_DIR=%~dp0server"
 set "PYTHON=%SERVER_DIR%\.venv-windows\Scripts\python.exe"
 if not exist "%SERVER_DIR%\.venv-windows" set "PYTHON=%SERVER_DIR%\.venv\Scripts\python.exe"
 set "LAUNCHER=%SERVER_DIR%\start_nvfp4.ps1"
-title Lumine 2 Server - NVFP4 Low-VRAM (port %PORT%)
+title Lumine 2 Server - NVFP4 Low-VRAM Low-Temp (port %PORT%)
 
 if not exist "%PYTHON%" (
     echo [ERROR] Server environment not found: "%PYTHON%"
@@ -99,11 +107,12 @@ if defined LISTENING (
 )
 
 cd /d "%SERVER_DIR%"
-echo Starting Lumine 2 Server - NVFP4 extra low-VRAM preset
+echo Starting Lumine 2 Server - NVFP4 extra low-VRAM + low-temperature preset
 echo   python      : %PYTHON%
 echo   model       : %MODEL_PATH%
 echo   launcher    : %LAUNCHER%
 echo   preset      : native NVFP4 + PINNED_VIT_OFFLOAD=1 + MIXED_LM_HEAD=1 + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK% + VIT_FP8_OPT=%VIT_FP8_OPT%; full context and history
+echo   sampling    : REASONING_TEMPERATURE=%REASONING_TEMPERATURE% + ACTION_TEMPERATURE=%ACTION_TEMPERATURE% + MTP_ACTION_TEMPERATURE=%MTP_ACTION_TEMPERATURE% (default FORCE_THINKING_STEPS)
 echo   port        : %PORT%
 echo   idle reset  : %IDLE_RESET_SECS% s
 echo.

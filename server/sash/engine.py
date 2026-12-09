@@ -592,13 +592,13 @@ class _Checkpoint:
         self.shards.clear()
 
 
-def _embed(w, ids):
+def _embed(w, ids, *, skip_id: int = -1):
     if getattr(w, "embed_fp8", None) is not None:
-        return embed_lookup_fp8(ids, w.embed_fp8, w.embed_fp8_s)
+        return embed_lookup_fp8(ids, w.embed_fp8, w.embed_fp8_s, skip_id=skip_id)
     if getattr(w, "embed_q8", None) is not None:
         return embed_lookup_int8(ids, w.embed_q8, w.embed_s8)
     if isinstance(w.embed, PinnedBF16Embedding):
-        return embed_lookup_pinned_bf16(ids, w.embed)
+        return embed_lookup_pinned_bf16(ids, w.embed, skip_id=skip_id)
     return F.embedding(ids, w.embed)
 
 
@@ -911,6 +911,11 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 if (lp + "mlp.gate_proj.weight_scale") in sd:
                     lw.gate_nvfp4 = load_nvfp4(lp + "mlp.gate_proj")
                     lw.up_nvfp4 = load_nvfp4(lp + "mlp.up_proj")
+                    if nvfp4_mode == "native" and lw.gate_nvfp4.packed.is_cuda:
+                        from sash.kernels import sm120_nvfp4 as _sm120_nvfp4
+                        merged_gu = _sm120_nvfp4.merge_gate_up_nvfp4(lw.gate_nvfp4, lw.up_nvfp4)
+                        if merged_gu is not None:
+                            lw.gateup_nvfp4, lw.gateup_nvfp4_up_ratio = merged_gu
                 else:
                     gate_fp8, gate_s = load_fp8(lp + "mlp.gate_proj.weight")
                     up_fp8, up_s = load_fp8(lp + "mlp.up_proj.weight")
@@ -1164,31 +1169,43 @@ def dn_prefill(h_in, sa, lw, ex, i, return_scaled: bool = False):
     iqkv, iz, ib = lw.in_split
     qkv, z, b, a = out.split([iqkv, iz, ib, ib], dim=-1)
     conv, rec_in, *_ = ex.dn[i]
-    qkv_t    = qkv.transpose(1, 2)
-    qkv_conv = causal_conv1d_fn(qkv_t, lw.conv_w, bias=None, activation="silu",
-                                initial_states=conv).transpose(1, 2)
-    keep = DN_CONV - 1
-    if T >= keep:
-        conv.copy_(qkv_t[:, :, -keep:])
+    if (
+        config.get_bool("GDN_PREFILL_GVA")
+        and qkv.is_cuda
+        and qkv.dtype == torch.bfloat16
+        and 1 <= DN_CONV <= 8
+    ):
+        from sash.kernels.gdn_prefill_gva import gdn_prefill_gva_fla
+        out, _ = gdn_prefill_gva_fla(
+            qkv, lw.conv_w, conv, b, a, lw.A_log, lw.dt, rec_in,
+            hk=LOCAL_DN_KEY_HEADS, hv=LOCAL_DN_VAL_HEADS, dim=DN_DIM,
+        )
     else:
-        conv.copy_(torch.cat([conv[:, :, T:], qkv_t], dim=-1))
-    q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
-    v = v_raw.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
-    ratio = LOCAL_DN_VAL_HEADS // LOCAL_DN_KEY_HEADS
-    preprocess = gdn_prefill_preprocess
-    if config.get_bool("GDN_PREFILL_GVA"):
-        # FLA natively maps HV value heads onto H key heads; keep Q/K compact
-        # and preserve this path's existing BF16 normalization/gate rounding.
-        from sash.kernels.gdn_prefill_gva import gdn_prefill_preprocess_gva
-        preprocess = gdn_prefill_preprocess_gva
-    q, k, g, beta = preprocess(
-        q_raw.reshape(B, T, LOCAL_DN_KEY_HEADS, DN_DIM),
-        k_raw.reshape(B, T, LOCAL_DN_KEY_HEADS, DN_DIM),
-        b, a, lw.A_log, lw.dt, ratio=ratio)
-    out, state = chunk_gated_delta_rule(q, k, v, g=g, beta=beta,
-                                        use_qk_l2norm_in_kernel=False,
-                                        output_final_state=True, initial_state=rec_in)
-    rec_in.copy_(state)
+        qkv_t    = qkv.transpose(1, 2)
+        qkv_conv = causal_conv1d_fn(qkv_t, lw.conv_w, bias=None, activation="silu",
+                                    initial_states=conv).transpose(1, 2)
+        keep = DN_CONV - 1
+        if T >= keep:
+            conv.copy_(qkv_t[:, :, -keep:])
+        else:
+            conv.copy_(torch.cat([conv[:, :, T:], qkv_t], dim=-1))
+        q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
+        v = v_raw.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+        ratio = LOCAL_DN_VAL_HEADS // LOCAL_DN_KEY_HEADS
+        preprocess = gdn_prefill_preprocess
+        if config.get_bool("GDN_PREFILL_GVA"):
+            # FLA natively maps HV value heads onto H key heads; keep Q/K compact
+            # and preserve this path's existing BF16 normalization/gate rounding.
+            from sash.kernels.gdn_prefill_gva import gdn_prefill_preprocess_gva
+            preprocess = gdn_prefill_preprocess_gva
+        q, k, g, beta = preprocess(
+            q_raw.reshape(B, T, LOCAL_DN_KEY_HEADS, DN_DIM),
+            k_raw.reshape(B, T, LOCAL_DN_KEY_HEADS, DN_DIM),
+            b, a, lw.A_log, lw.dt, ratio=ratio)
+        out, state = chunk_gated_delta_rule(q, k, v, g=g, beta=beta,
+                                            use_qk_l2norm_in_kernel=False,
+                                            output_final_state=True, initial_state=rec_in)
+        rec_in.copy_(state)
     z4d   = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
     if ampere:
         gated = fused_rms_norm_gated_bf16(out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
@@ -1198,7 +1215,12 @@ def dn_prefill(h_in, sa, lw, ex, i, return_scaled: bool = False):
                                                z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
     return _fp8_linear_or_raw(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s, raw_ok=return_scaled)
 
-def _nvfp4_mlp(x, lw, mode, *, pre_rotated_amax=None, return_scaled_down: bool = False):
+def _nvfp4_mlp(
+    x, lw, mode, *,
+    pre_rotated_amax=None,
+    return_scaled_down: bool = False,
+    input_already_fwht16: bool = False,
+):
     """Mixed NVFP4 / Per-Row FP8 MLP layer execution; packed weights stay compressed."""
     from sash.kernels.nvfp4 import fwht16, nvfp4_gate_up_split, nvfp4_linear
     m = x.numel() // x.shape[-1]
@@ -1213,7 +1235,7 @@ def _nvfp4_mlp(x, lw, mode, *, pre_rotated_amax=None, return_scaled_down: bool =
         and gate_nvfp4.shape[1] % 64 == 0
     ):
         from sash.kernels import sm120_nvfp4
-        x_in = fwht16(x) if gate_nvfp4.hadamard_block == 16 else x
+        x_in = x if input_already_fwht16 else (fwht16(x) if gate_nvfp4.hadamard_block == 16 else x)
         down_needs_fwht = bool(down_nvfp4 is not None and down_nvfp4.hadamard_block == 16)
         act = sm120_nvfp4.decode_w4a16_gate_up_silu(
             x_in.reshape(m, -1), gate_nvfp4, lw.up_nvfp4, apply_fwht16=down_needs_fwht,
@@ -1226,9 +1248,28 @@ def _nvfp4_mlp(x, lw, mode, *, pre_rotated_amax=None, return_scaled_down: bool =
             from sash.kernels import sm120_nvfp4
             x_rot, amax = pre_rotated_amax
             activation = sm120_nvfp4.quantize_activation(x_rot.reshape(m, -1), amax=amax)
-            out_shape = (*x.shape[:-1], gate_nvfp4.shape[0])
-            gate = sm120_nvfp4.linear_quantized(activation, gate_nvfp4).reshape(out_shape)
-            up = sm120_nvfp4.linear_quantized(activation, lw.up_nvfp4).reshape(out_shape)
+            gateup_nvfp4 = getattr(lw, "gateup_nvfp4", None)
+            if gateup_nvfp4 is not None:
+                gu = sm120_nvfp4.linear_quantized(activation, gateup_nvfp4)
+                up_ratio = float(getattr(lw, "gateup_nvfp4_up_ratio", 1.0))
+                if down_nvfp4 is not None and down_nvfp4.hadamard_block == 16:
+                    act_h, down_amax = sm120_nvfp4.fused_silu_mul_fwht16_amax_gu(gu, up_scale=up_ratio)
+                    down_act = sm120_nvfp4.quantize_activation(act_h, amax=down_amax)
+                    return sm120_nvfp4.linear_quantized(down_act, down_nvfp4).reshape(*x.shape[:-1], down_nvfp4.shape[0])
+                n_inter = gate_nvfp4.shape[0]
+                if down_nvfp4 is None and m > 8:
+                    from sash.kernels.kernels import fused_silu_mul_fp8 as _fused_silu_mul_fp8
+                    a_fp8, sa = _fused_silu_mul_fp8(gu[:, :n_inter], gu[:, n_inter:])
+                    if up_ratio != 1.0:
+                        sa = sa * up_ratio
+                    return _fp8_linear_or_raw(a_fp8, sa, lw.down_fp8, lw.down_s, raw_ok=return_scaled_down)
+                out_shape = (*x.shape[:-1], n_inter)
+                gate = gu[:, :n_inter].reshape(out_shape)
+                up = (gu[:, n_inter:] * up_ratio if up_ratio != 1.0 else gu[:, n_inter:]).reshape(out_shape)
+            else:
+                out_shape = (*x.shape[:-1], gate_nvfp4.shape[0])
+                gate = sm120_nvfp4.linear_quantized(activation, gate_nvfp4).reshape(out_shape)
+                up = sm120_nvfp4.linear_quantized(activation, lw.up_nvfp4).reshape(out_shape)
         else:
             gate, up = nvfp4_gate_up_split(x, gate_nvfp4, lw.up_nvfp4, mode=mode)
     elif m <= 8:
@@ -1407,7 +1448,6 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
 
 def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     T = input_ids.shape[1]
-    x = _embed(ex.w, input_ids)
     vis_override = getattr(ex, "_next_prefill_vision_embeds", None)
     skip_lm_head = bool(getattr(ex, "_next_prefill_skip_lm_head", False))
     p2p_vis_rows = int(getattr(ex, "_next_prefill_p2p_vis_rows", 0))
@@ -1415,6 +1455,12 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     ex._next_prefill_skip_lm_head = False
     ex._next_prefill_p2p_vis_rows = 0
     tp_ctx = getattr(ex, "tp_ctx", None)
+    has_vis = (
+        (p2p_vis_rows > 0 and tp_ctx is not None and tp_ctx.rank == 1)
+        or (vis_override is not None)
+        or (pixel_values is not None and ex.w.vit is not None)
+    )
+    x = _embed(ex.w, input_ids, skip_id=st.IMAGE_PAD_ID if has_vis else -1)
     if p2p_vis_rows > 0 and tp_ctx is not None and tp_ctx.rank == 1:
         vis = torch.empty((p2p_vis_rows, HIDDEN), dtype=DTYPE, device=DEVICE)
         tp_ctx.bcast_bf16_(vis)
@@ -1551,9 +1597,13 @@ def dn_decode_spec_t4(h, lw, ex, i):
     q = qkv_all[..., :qk_inner].view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
     k = qkv_all[..., qk_inner:2*qk_inner].view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
     v = qkv_all[..., 2*qk_inner:].view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
+    gdn_steps = getattr(ex, "_gdn_decode_steps", 4)
+    if getattr(ex.w, "use_nvfp4", False) and getattr(ex.w, "nvfp4_decode_mode", getattr(ex.w, "nvfp4_mode", "native")) == "native":
+        gdn_steps = 4
     out4, rec0, rec1, rec2 = gdn_t4(lw.A_log, a, b, lw.dt, q, k, v,
                                   rec_in, scale=DN_DIM ** -0.5,
-                                  rec0=rec0_buf, rec1=rec1_buf, rec2=rec2_buf)
+                                  rec0=rec0_buf, rec1=rec1_buf, rec2=rec2_buf,
+                                  n_steps=gdn_steps)
     if ex.capturing or getattr(ex, "_record_dn_snaps", False):
         ex.dn[i][2] = rec0
         ex.dn[i][3] = rec1
@@ -1613,9 +1663,19 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     record_snaps = ex.capturing or getattr(ex, "_record_dn_snaps", False)
     use_nvfp4 = getattr(w, "use_nvfp4", False)
+    nvfp4_dec_mode = getattr(w, "nvfp4_decode_mode", getattr(w, "nvfp4_mode", "native")) if use_nvfp4 else None
     norm2_epilogue = splitk_add_gemma_rms_norm_bf16 if use_nvfp4 else splitk_add_rms_norm_fp8
     h_fp8, h_sc = gemma_rms_norm_fp8_row(x, w.layers[0].norm1)
     for i, lw in enumerate(w.layers):
+        gate_nvfp4 = getattr(lw, "gate_nvfp4", None) if use_nvfp4 else None
+        fuse_norm2_fwht16 = bool(
+            use_nvfp4
+            and gate_nvfp4 is not None
+            and gate_nvfp4.hadamard_block == 16
+            and nvfp4_dec_mode == "decode_w4a16"
+            and gate_nvfp4.shape[0] % 16 == 0
+            and gate_nvfp4.shape[1] % 64 == 0
+        )
         if i in ATTN_LAYERS:
             qkv = fp8a_decode_gemm(h_fp8, h_sc, lw.qkv_fp8, lw.qkv_s).view(B, T, -1)
             gate = qkv[..., :LOCAL_Q_HEADS*2*HEAD_DIM].view(B*T, LOCAL_Q_HEADS, 2*HEAD_DIM)[..., HEAD_DIM:].reshape(B, T, -1)
@@ -1627,7 +1687,11 @@ def decode_trunk_forward(x, w, ex, cos, sin):
             out = ex.kv_backend.decode_attn(ex, i, q4, k4, v, ex.kv_seq)
             go_fp8, go_sc = sigmoid_mul_fp8_row(out.reshape(B, T, -1), gate)
             o_part, o_sk = fp8a_decode_gemm_part(go_fp8, go_sc, lw.o_fp8, lw.o_s)
-            h2_result = norm2_epilogue(o_part, lw.o_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
+            if use_nvfp4:
+                h2_result = splitk_add_gemma_rms_norm_bf16(
+                    o_part, lw.o_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx, apply_fwht16=fuse_norm2_fwht16)
+            else:
+                h2_result = norm2_epilogue(o_part, lw.o_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
         else:
             conv, rec_in, rec0_buf, rec1_buf, rec2_buf, _, mid0, mid1, mid2 = ex.dn[i]
             in_out = fp8a_decode_gemm(h_fp8, h_sc, lw.in_fp8, lw.in_s).view(B, T, -1)
@@ -1637,19 +1701,25 @@ def decode_trunk_forward(x, w, ex, cos, sin):
             q = qkv_all[..., :qk_inner].view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
             k = qkv_all[..., qk_inner:2*qk_inner].view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
             v = qkv_all[..., 2*qk_inner:].view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
+            gdn_steps = 4 if (use_nvfp4 and nvfp4_dec_mode == "native") else getattr(ex, "_gdn_decode_steps", 4)
             out4, rec0, rec1, rec2 = gdn_t4(lw.A_log, a, b, lw.dt, q, k, v,
                                             rec_in, scale=DN_DIM ** -0.5,
-                                            rec0=rec0_buf, rec1=rec1_buf, rec2=rec2_buf)
+                                            rec0=rec0_buf, rec1=rec1_buf, rec2=rec2_buf,
+                                            n_steps=gdn_steps)
             if record_snaps:
                 ex.dn[i][2] = rec0
                 ex.dn[i][3] = rec1
                 ex.dn[i][4] = rec2
             g_fp8, g_sc = gdn_norm4_fp8_row(out4, z, lw.normw)
             o_part, o_sk = fp8a_decode_gemm_part(g_fp8, g_sc, lw.out_fp8, lw.out_s)
-            h2_result = norm2_epilogue(o_part, lw.out_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
+            if use_nvfp4:
+                h2_result = splitk_add_gemma_rms_norm_bf16(
+                    o_part, lw.out_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx, apply_fwht16=fuse_norm2_fwht16)
+            else:
+                h2_result = norm2_epilogue(o_part, lw.out_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
 
         if use_nvfp4:
-            down = _nvfp4_mlp(h2_result, lw, getattr(w, "nvfp4_decode_mode", w.nvfp4_mode))
+            down = _nvfp4_mlp(h2_result, lw, nvfp4_dec_mode, input_already_fwht16=fuse_norm2_fwht16)
             if i + 1 == N_LAYERS:
                 return fused_add_gemma_rms_norm(x, down, w.norm)
             h_fp8, h_sc = fused_add_rms_norm_fp8(x, down, w.layers[i + 1].norm1)

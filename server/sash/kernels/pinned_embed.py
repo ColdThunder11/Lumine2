@@ -84,10 +84,14 @@ def _embed_lookup_bf16_pinned_kernel(
     Out_ptr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
+    SKIP_ID: tl.constexpr = -1,
 ):
     tok = tl.program_id(0)
     blk = tl.program_id(1)
     idx = tl.load(Ids_ptr + tok).to(tl.int64)
+    if SKIP_ID >= 0:
+        if idx == SKIP_ID:
+            return
     cols = blk * BLOCK + tl.arange(0, BLOCK)
     mask = cols < D
     w_base = tl.cast(W_ptr, tl.pointer_type(tl.bfloat16))
@@ -98,6 +102,8 @@ def _embed_lookup_bf16_pinned_kernel(
 def embed_lookup_pinned_bf16(
     input_ids: torch.Tensor,
     pinned_embed: PinnedBF16Embedding,
+    *,
+    skip_id: int = -1,
 ) -> torch.Tensor:
     """CUDA-graph-safe zero-copy BF16 embedding gather from pinned host RAM."""
     orig_shape = input_ids.shape
@@ -113,6 +119,7 @@ def embed_lookup_pinned_bf16(
             out,
             D=d,
             BLOCK=block,
+            SKIP_ID=int(skip_id),
             num_warps=4,
         )
     return out.reshape(*orig_shape, d)

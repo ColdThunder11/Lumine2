@@ -51,8 +51,8 @@ class ArchProfileTests(unittest.TestCase):
         self.assertEqual(prof.kv_backend_kind, "paged_fp8")
         self.assertEqual(prof.decode_nsplit, 32)
         self.assertEqual(prof.gdn_bv, 16)
-        self.assertEqual(prof.draft_block_h, 128)
-        self.assertFalse(prof.draft_use_fp16)
+        self.assertEqual(prof.draft_block_h, 256)
+        self.assertTrue(prof.draft_use_fp16)
         self.assertEqual(prof.vit_attn_mode, "fa_varlen")
         self.assertFalse(prof.unified_decode_graph)
         self.assertFalse(prof.fused_fp8_decode)
@@ -116,8 +116,8 @@ class ArchProfileTests(unittest.TestCase):
         self.assertEqual(prof.kv_backend_kind, "paged_fp8")
         self.assertEqual(prof.vit_attn_mode, "fa_varlen")
         self.assertEqual(prof.gdn_bv, 16)
-        self.assertEqual(prof.draft_block_h, 128)
-        self.assertFalse(prof.draft_use_fp16)
+        self.assertEqual(prof.draft_block_h, 256)
+        self.assertTrue(prof.draft_use_fp16)
 
     def test_sm120_tp2_enables_unified_decode_graph_by_default(self):
         prof = ap.resolve_arch_profile((12, 0), sm_count=36, kv_heads=2, env={"TP_SIZE": "2"})

@@ -395,8 +395,15 @@ def install(ex):
         if not is_rank1:
             q = _pack_q([q0, q1, q2])
             acc_rand = torch.rand(3, device=dev).log_()
+            sparse_ids = (
+                getattr(ex.action_grammar, "non_thought_ids", None)
+                if (ex.action_grammar is not None and getattr(ex, "mtp_action_grammar", False))
+                else None
+            )
             accepts, sampled = spec_sample_t4(
-                p, q, drafts, acc_rand, seed=ex.spec_seed, counter=ex.spec_counter)
+                p, q, drafts, acc_rand, seed=ex.spec_seed, counter=ex.spec_counter,
+                phases=phases, sparse_action_ids=sparse_ids,
+            )
             commit_verified_phase(ex.temperature_phase, phases, accepts)
             if ex.action_grammar is not None:
                 ex.action_grammar.commit(grammar_states, accepts)
@@ -505,16 +512,23 @@ def install(ex):
 
         ex._reset_local() if hasattr(ex, "_reset_local") else ex.reset()
         ex.temperature_phase.zero_()
-        with torch.cuda.stream(stream):
-            for _ in range(3):
+        # In r2 (max_acc=2), rollback unconditionally restores rec0/rec1/rec2
+        # into h0 and slot 3 is discarded, so GDN skips slot 3 + dead h0 write.
+        ex._gdn_decode_steps = 3
+        try:
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    preamble_r2()
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.synchronize()
+            graph_r2 = torch.cuda.CUDAGraph()
+            ex.capturing = True
+            with torch.cuda.graph(graph_r2, pool=graph_pool):
                 preamble_r2()
-        torch.cuda.current_stream().wait_stream(stream)
-        torch.cuda.synchronize()
-        graph_r2 = torch.cuda.CUDAGraph()
-        ex.capturing = True
-        with torch.cuda.graph(graph_r2, pool=graph_pool):
-            preamble_r2()
-        ex.capturing = False
+            ex.capturing = False
+        finally:
+            ex._gdn_decode_steps = 4
+            ex.capturing = False
         dn_r2 = list(ex.dn.values())
         ex._rec_srcs_r2 = [[d[2] for d in dn_r2], [d[3] for d in dn_r2], [d[4] for d in dn_r2]]
         ex.spec_preamble_graph_r2 = graph_r2

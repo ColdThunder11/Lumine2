@@ -33,10 +33,14 @@ class PinnedFP8Embedding:
 def _embed_lookup_fp8_kernel(
     Ids_ptr, Q_ptr, S_ptr, Out_ptr,
     D: tl.constexpr, ROW_SCALE: tl.constexpr, BLOCK: tl.constexpr,
+    SKIP_ID: tl.constexpr = -1,
 ):
     tok = tl.program_id(0)
     blk = tl.program_id(1)
     idx = tl.load(Ids_ptr + tok).to(tl.int64)
+    if SKIP_ID >= 0:
+        if idx == SKIP_ID:
+            return
     cols = blk * BLOCK + tl.arange(0, BLOCK)
     mask = cols < D
     q_base = tl.cast(Q_ptr, tl.pointer_type(tl.uint8))
@@ -52,6 +56,8 @@ def embed_lookup_fp8(
     input_ids: torch.Tensor,
     embed_q: torch.Tensor | PinnedFP8Embedding,
     embed_scale: torch.Tensor | None = None,
+    *,
+    skip_id: int = -1,
 ) -> torch.Tensor:
     """Gather only requested rows and dequantize in FP32 before BF16 storage."""
     if isinstance(embed_q, PinnedFP8Embedding):
@@ -71,6 +77,6 @@ def embed_lookup_fp8(
         block = 1024
         _embed_lookup_fp8_kernel[(flat_ids.numel(), triton.cdiv(d, block))](
             flat_ids, q_ptr, s_ptr, out,
-            D=d, ROW_SCALE=row_scale, BLOCK=block, num_warps=4,
+            D=d, ROW_SCALE=row_scale, BLOCK=block, SKIP_ID=int(skip_id), num_warps=4,
         )
     return out.reshape(*input_ids.shape, d)
