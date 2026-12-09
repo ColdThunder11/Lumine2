@@ -253,6 +253,8 @@ models/
 checkpoints/
 logs/
 execution_data/
+datasets/
+training/
 *.log
 
 # Operating system files
