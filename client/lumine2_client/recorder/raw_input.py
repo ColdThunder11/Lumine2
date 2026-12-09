@@ -9,6 +9,11 @@ import threading
 import time
 from typing import Callable
 
+from lumine2_client.env.mouse_mapping import (
+    REFERENCE_MOUSE_SIZE,
+    query_cursor_state,
+    query_system_mouse_settings,
+)
 from lumine2_client.model.action_protocol import (
     MAX_MOUSE_DELTA,
     MAX_WHEEL_DELTA,
@@ -125,11 +130,17 @@ class KeyStatePoller:
 WM_INPUT = 0x00FF
 WM_QUIT = 0x0012
 RID_INPUT = 0x10000003
+RIDEV_REMOVE = 0x00000001
 RIDEV_INPUTSINK = 0x00000100
 RIM_TYPEMOUSE = 0
+RI_MOUSE_LEFT_BUTTON_DOWN = 0x0001
+RI_MOUSE_RIGHT_BUTTON_DOWN = 0x0004
+RI_MOUSE_MIDDLE_BUTTON_DOWN = 0x0010
 RI_MOUSE_WHEEL = 0x0400
 MOUSE_MOVE_RELATIVE = 0x00
 WHEEL_DELTA = 120
+_EDGE_PIN_MARGIN_PX = 4
+_WARP_MIN_RAW_DELTA = 4
 
 if sys.platform == "win32":
     LRESULT = ctypes.c_ssize_t
@@ -198,38 +209,63 @@ if sys.platform == "win32":
 
 
 class RawMouseAccumulator:
-    """Background Win32 Raw Input listener accumulating relative mouse dx, dy, and wheel."""
+    """Background Win32 Raw Input listener accumulating relative mouse dx, dy, wheel, and clicks."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._dx = 0
         self._dy = 0
         self._wheel_raw = 0
+        self._buttons_down: set[str] = set()
         self._ready = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._error: Exception | None = None
 
-    def add_delta(self, dx: int, dy: int, wheel_ticks: int = 0) -> None:
+    def add_delta(
+        self,
+        dx: int,
+        dy: int,
+        wheel_ticks: int = 0,
+        *,
+        wheel_raw: int | None = None,
+        buttons_down: list[str] | set[str] | None = None,
+    ) -> None:
         with self._lock:
             self._dx += int(dx)
             self._dy += int(dy)
-            self._wheel_raw += int(wheel_ticks) * WHEEL_DELTA
+            if wheel_raw is not None:
+                self._wheel_raw += int(wheel_raw)
+            else:
+                self._wheel_raw += int(wheel_ticks) * WHEEL_DELTA
+            if buttons_down:
+                self._buttons_down.update(b for b in buttons_down if b in PROTOCOL_VK_MAP)
 
-    def drain(self) -> tuple[int, int, int]:
-        """Atomically read and reset accumulated (dx, dy, wheel_clicks)."""
+    def drain_slice(self) -> tuple[int, int, int, set[str]]:
+        """Atomically drain (dx, dy, wheel_clicks, latched_buttons_down) preserving sub-click wheel remainder."""
         with self._lock:
             dx = self._dx
             dy = self._dy
-            wheel_clicks = int(round(self._wheel_raw / WHEEL_DELTA)) if self._wheel_raw else 0
+            wheel_clicks = int(self._wheel_raw / WHEEL_DELTA) if self._wheel_raw else 0
+            self._wheel_raw -= wheel_clicks * WHEEL_DELTA
+            buttons = set(self._buttons_down)
+            self._dx = 0
+            self._dy = 0
+            self._buttons_down.clear()
+            return dx, dy, wheel_clicks, buttons
+
+    def drain(self) -> tuple[int, int, int]:
+        """Atomically read and reset accumulated (dx, dy, wheel_clicks)."""
+        dx, dy, wheel_clicks, _ = self.drain_slice()
+        return dx, dy, wheel_clicks
+
+    def reset(self) -> None:
+        with self._lock:
             self._dx = 0
             self._dy = 0
             self._wheel_raw = 0
-            return dx, dy, wheel_clicks
-
-    def reset(self) -> None:
-        self.drain()
+            self._buttons_down.clear()
 
     def __enter__(self) -> RawMouseAccumulator:
         self.start()
@@ -257,7 +293,12 @@ class RawMouseAccumulator:
         self._stop.set()
         if sys.platform == "win32" and self._thread_id is not None:
             try:
-                ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.PostThreadMessageW.argtypes = [
+                    wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                ]
+                user32.PostThreadMessageW.restype = wintypes.BOOL
+                user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
             except Exception:
                 pass
         if self._thread is not None:
@@ -266,8 +307,36 @@ class RawMouseAccumulator:
     def _run_win32(self) -> None:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         user32.DefWindowProcW.restype = LRESULT
+        user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        user32.RegisterClassExW.restype = wintypes.ATOM
+        user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        user32.UnregisterClassW.restype = wintypes.BOOL
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.restype = wintypes.BOOL
+        user32.RegisterRawInputDevices.argtypes = [
+            ctypes.POINTER(_RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT,
+        ]
+        user32.RegisterRawInputDevices.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
+        ]
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = LRESULT
         user32.GetRawInputData.argtypes = [
             wintypes.HANDLE,
             wintypes.UINT,
@@ -295,14 +364,22 @@ class RawMouseAccumulator:
                     m = raw_buf.mouse
                     dx = int(m.lLastX) if (m.usFlags & 0x01) == MOUSE_MOVE_RELATIVE else 0
                     dy = int(m.lLastY) if (m.usFlags & 0x01) == MOUSE_MOVE_RELATIVE else 0
-                    wheel_delta = 0
-                    if m.u.buttons.usButtonFlags & RI_MOUSE_WHEEL:
-                        wheel_delta = ctypes.c_short(m.u.buttons.usButtonData).value
-                    if dx or dy or wheel_delta:
+                    bflags = int(m.u.buttons.usButtonFlags)
+                    wheel_delta = ctypes.c_short(m.u.buttons.usButtonData).value if (bflags & RI_MOUSE_WHEEL) else 0
+                    lb_down = bool(bflags & RI_MOUSE_LEFT_BUTTON_DOWN)
+                    rb_down = bool(bflags & RI_MOUSE_RIGHT_BUTTON_DOWN)
+                    mb_down = bool(bflags & RI_MOUSE_MIDDLE_BUTTON_DOWN)
+                    if dx or dy or wheel_delta or lb_down or rb_down or mb_down:
                         with self._lock:
                             self._dx += dx
                             self._dy += dy
                             self._wheel_raw += wheel_delta
+                            if lb_down:
+                                self._buttons_down.add("LB")
+                            if rb_down:
+                                self._buttons_down.add("RB")
+                            if mb_down:
+                                self._buttons_down.add("MB")
                 return 0
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -349,5 +426,202 @@ class RawMouseAccumulator:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
+        try:
+            rid_remove = _RAWINPUTDEVICE(0x01, 0x02, RIDEV_REMOVE, None)
+            user32.RegisterRawInputDevices(ctypes.byref(rid_remove), 1, ctypes.sizeof(rid_remove))
+        except Exception:
+            pass
         user32.DestroyWindow(hwnd)
         user32.UnregisterClassW(class_name, hinst)
+
+
+class RecordedMouseCalibrator:
+    """Inverse of ``MouseMapper``: map recorded human mouse motion into 1920x1080 Lumine 2 action deltas.
+
+    In free-cursor UI mode (visible cursor, not clipped to a lock box), measures actual
+    physical cursor pixel displacement and rescales by ``1920 / client_w`` and
+    ``1080 / client_h`` (or ``1 / scale_override`` when explicitly set). This makes
+    recorded UI actions invariant to Windows display DPI scaling (100%-200%+),
+    Windows pointer speed, pointer acceleration, hardware mouse DPI, and absolute input
+    devices, and produces the exact inverse of ``MouseMapper.plan_move``.
+
+    In 3D locked-camera mode (cursor hidden, clipped to a tiny box, or warped back to
+    center by the game while moving), records raw relative deltas scaled by
+    ``camera_scale / scale_override`` so camera sensitivity aligns cleanly with inference.
+    """
+
+    def __init__(
+        self,
+        *,
+        reference_size: tuple[int, int] = REFERENCE_MOUSE_SIZE,
+        scale_override: float | None = None,
+        camera_scale: float = 1.0,
+        cursor_state_fn=query_cursor_state,
+        mouse_settings_fn=query_system_mouse_settings,
+    ):
+        self.reference_size = reference_size
+        self.scale_override = scale_override
+        self.camera_scale = float(camera_scale)
+        self._cursor_state_fn = cursor_state_fn
+        self._mouse_settings_fn = mouse_settings_fn
+        self._rem_x = 0.0
+        self._rem_y = 0.0
+        self._prev_cursor_state: tuple[bool, tuple[int, int] | None, bool] | None = None
+        self._last_effective_mode: str | None = None
+
+    def reset(self) -> None:
+        self._rem_x = 0.0
+        self._rem_y = 0.0
+        self._prev_cursor_state = None
+        self._last_effective_mode = None
+
+    def prime(self) -> tuple[bool, tuple[int, int] | None, bool]:
+        """Snapshot the initial cursor state at the start of a recording window."""
+        state = self._cursor_state_fn()
+        self._prev_cursor_state = state
+        return state
+
+    def _ui_inv_scale(self, client_rect: tuple[int, int, int, int] | None) -> tuple[float, float]:
+        if self.scale_override is not None:
+            inv = 1.0 / self.scale_override
+            return inv, inv
+        if client_rect is None:
+            return 1.0, 1.0
+        _, _, cw, ch = client_rect
+        if cw < 64 or ch < 64:
+            return 1.0, 1.0
+        ref_w, ref_h = self.reference_size
+        return ref_w / cw, ref_h / ch
+
+    def _camera_factor(self) -> float:
+        base = (1.0 / self.scale_override) if self.scale_override is not None else 1.0
+        return base * self.camera_scale
+
+    def _consume(self, raw_x: float, raw_y: float) -> tuple[int, int]:
+        total_x = raw_x + self._rem_x
+        total_y = raw_y + self._rem_y
+        out_x = int(round(total_x))
+        out_y = int(round(total_y))
+        self._rem_x = total_x - out_x
+        self._rem_y = total_y - out_y
+        return out_x, out_y
+
+    @staticmethod
+    def _is_edge_pinned(
+        pos: tuple[int, int],
+        raw_dx: int,
+        raw_dy: int,
+        client_rect: tuple[int, int, int, int] | None,
+        virtual_rect: tuple[int, int, int, int] | None,
+    ) -> bool:
+        cx, cy = pos
+        rects = [r for r in (client_rect, virtual_rect) if r is not None and r[2] > 0 and r[3] > 0]
+        if not rects:
+            return False
+        pinned_x = raw_dx == 0
+        pinned_y = raw_dy == 0
+        for left, top, width, height in rects:
+            right = left + width - 1
+            bottom = top + height - 1
+            if raw_dx < 0 and cx <= left + _EDGE_PIN_MARGIN_PX:
+                pinned_x = True
+            elif raw_dx > 0 and cx >= right - _EDGE_PIN_MARGIN_PX:
+                pinned_x = True
+            if raw_dy < 0 and cy <= top + _EDGE_PIN_MARGIN_PX:
+                pinned_y = True
+            elif raw_dy > 0 and cy >= bottom - _EDGE_PIN_MARGIN_PX:
+                pinned_y = True
+        return pinned_x and pinned_y
+
+    def map_slice(
+        self,
+        raw_dx: int,
+        raw_dy: int,
+        client_rect: tuple[int, int, int, int] | None,
+        *,
+        dpi_scale: float = 1.0,
+        virtual_rect: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int, str]:
+        """Map one 33ms slice into Lumine 2 reference (dx, dy, mode).
+
+        ``mode`` is ``"ui"``, ``"3d"``, or ``"transition"``.
+        """
+        curr = self._cursor_state_fn()
+        prev = self._prev_cursor_state
+        self._prev_cursor_state = curr
+
+        curr_vis, curr_pos, curr_clipped = curr
+        curr_ui = bool(curr_vis and not curr_clipped and client_rect is not None)
+        if prev is None:
+            prev_vis, prev_pos, prev_clipped = curr
+            prev_ui = curr_ui
+        else:
+            prev_vis, prev_pos, prev_clipped = prev
+            prev_ui = bool(prev_vis and not prev_clipped and client_rect is not None)
+
+        # Mode switch (3D <-> UI) inside this 33ms slice: never diff cursor positions across
+        # a cursor lock/unlock warp; reset residuals and fall back to scaled raw counts.
+        if prev is not None and prev_ui != curr_ui:
+            self._rem_x = 0.0
+            self._rem_y = 0.0
+            self._last_effective_mode = "transition"
+            if raw_dx == 0 and raw_dy == 0:
+                return 0, 0, "transition"
+            cf = self._camera_factor()
+            dx, dy = self._consume(raw_dx * cf, raw_dy * cf)
+            return dx, dy, "transition"
+
+        if curr_ui:
+            inv_sx, inv_sy = self._ui_inv_scale(client_rect)
+            if prev_pos is not None and curr_pos is not None:
+                px_dx = curr_pos[0] - prev_pos[0]
+                px_dy = curr_pos[1] - prev_pos[1]
+                # Detect software cursor-warp 3D camera drag (e.g. RMB drag where the game keeps
+                # the cursor visible but SetCursorPos-recenters it every frame).
+                if (
+                    px_dx == 0
+                    and px_dy == 0
+                    and (abs(raw_dx) + abs(raw_dy)) >= _WARP_MIN_RAW_DELTA
+                    and not self._is_edge_pinned(curr_pos, raw_dx, raw_dy, client_rect, virtual_rect)
+                ):
+                    if self._last_effective_mode not in (None, "3d"):
+                        self._rem_x = 0.0
+                        self._rem_y = 0.0
+                    self._last_effective_mode = "3d"
+                    cf = self._camera_factor()
+                    dx, dy = self._consume(raw_dx * cf, raw_dy * cf)
+                    return dx, dy, "3d"
+                if self._last_effective_mode not in (None, "ui"):
+                    self._rem_x = 0.0
+                    self._rem_y = 0.0
+                self._last_effective_mode = "ui"
+                if px_dx == 0 and px_dy == 0:
+                    return 0, 0, "ui"
+                dx, dy = self._consume(px_dx * inv_sx, px_dy * inv_sy)
+                return dx, dy, "ui"
+
+            # Fallback when cursor position is unavailable in UI mode: invert Windows pointer
+            # speed * DPI scaling to estimate physical pixels, then normalize to 1920x1080.
+            if self._last_effective_mode not in (None, "ui"):
+                self._rem_x = 0.0
+                self._rem_y = 0.0
+            self._last_effective_mode = "ui"
+            if raw_dx == 0 and raw_dy == 0:
+                return 0, 0, "ui"
+            _, speed_factor, _ = self._mouse_settings_fn()
+            eff_dpi = dpi_scale if dpi_scale > 0 else 1.0
+            px_dx_f = raw_dx * speed_factor * eff_dpi
+            px_dy_f = raw_dy * speed_factor * eff_dpi
+            dx, dy = self._consume(px_dx_f * inv_sx, px_dy_f * inv_sy)
+            return dx, dy, "ui"
+
+        # 3D locked-camera mode: raw HID counts scaled by camera factor.
+        if self._last_effective_mode not in (None, "3d"):
+            self._rem_x = 0.0
+            self._rem_y = 0.0
+        self._last_effective_mode = "3d"
+        if raw_dx == 0 and raw_dy == 0:
+            return 0, 0, "3d"
+        cf = self._camera_factor()
+        dx, dy = self._consume(raw_dx * cf, raw_dy * cf)
+        return dx, dy, "3d"

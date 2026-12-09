@@ -12,12 +12,15 @@ import unittest
 import cv2
 import numpy as np
 
+from lumine2_client.env.mouse_mapping import MouseMapper
 from lumine2_client.model.action_protocol import parse_output
+from lumine2_client.recorder import cli as recorder_cli
 from lumine2_client.recorder.capture_session import verify_session
 from lumine2_client.recorder.raw_input import (
     PROTOCOL_VK_MAP,
     KeyStatePoller,
     RawMouseAccumulator,
+    RecordedMouseCalibrator,
     format_action_string,
 )
 
@@ -27,6 +30,7 @@ if str(TRAINING_DIR) not in sys.path:
     sys.path.insert(0, str(TRAINING_DIR))
 
 import merge_lora
+import pack_upload_bundle
 import prepare_dataset
 import train_lora
 
@@ -60,6 +64,125 @@ class TestRecorderComponents(unittest.TestCase):
         mouse.add_delta(5, 2, 1)
         self.assertEqual(mouse.drain(), (20, -8, 2))
         self.assertEqual(mouse.drain(), (0, 0, 0))
+
+        # High-precision scroll wheel (<120 per event) preserves sub-click remainder across slices,
+        # and fast mouse button clicks are latched even if released before the next poll.
+        mouse.add_delta(0, 0, wheel_raw=60, buttons_down=["LB"])
+        self.assertEqual(mouse.drain_slice(), (0, 0, 0, {"LB"}))
+        mouse.add_delta(0, 0, wheel_raw=60)
+        self.assertEqual(mouse.drain_slice(), (0, 0, 1, set()))
+        mouse.add_delta(0, 0, wheel_raw=-40)
+        self.assertEqual(mouse.drain_slice(), (0, 0, 0, set()))
+        mouse.add_delta(0, 0, wheel_raw=-80, buttons_down=["RB"])
+        self.assertEqual(mouse.drain_slice(), (0, 0, -1, {"RB"}))
+
+    def test_recorded_mouse_calibrator_ui_roundtrips_mouse_mapper_across_dpis(self):
+        # Verify exact recorder <-> inference MouseMapper roundtrip on 4K@175%, 2K@150%, 720p@100%
+        # even when Windows MouseSpeed != 10 and pointer acceleration is enabled.
+        scenarios = [
+            ((0, 0, 3840, 2160), 1.75, (12, 1.5, True), (1920, 1080), [(66, -130), (67, -130), (67, -130)]),
+            ((320, 180, 2560, 1440), 1.50, (14, 2.0, False), (1000, 700), [(40, 30), (40, 30), (40, 30)]),
+            ((100, 100, 1280, 720), 1.00, (6, 0.5, False), (400, 300), [(30, -20), (30, -20), (40, -20)]),
+        ]
+        for client_rect, dpi, mouse_cfg, start_pos, phys_steps in scenarios:
+            with self.subTest(client_rect=client_rect, dpi=dpi):
+                pos = [start_pos[0], start_pos[1]]
+                cal = RecordedMouseCalibrator(
+                    cursor_state_fn=lambda: (True, tuple(pos), False),
+                    mouse_settings_fn=lambda c=mouse_cfg: c,
+                )
+                cal.prime()
+                recorded_dx = 0
+                recorded_dy = 0
+                for step_px_x, step_px_y in phys_steps:
+                    pos[0] += step_px_x
+                    pos[1] += step_px_y
+                    # Raw HID counts differ wildly due to DPI/speed/accel, yet UI mode uses exact physical pos.
+                    dx, dy, mode = cal.map_slice(
+                        int(round(step_px_x / (dpi * mouse_cfg[1]))),
+                        int(round(step_px_y / (dpi * mouse_cfg[1]))),
+                        client_rect,
+                        dpi_scale=dpi,
+                    )
+                    self.assertEqual(mode, "ui")
+                    recorded_dx += dx
+                    recorded_dy += dy
+
+                # Replay recorded (recorded_dx, recorded_dy) through MouseMapper from start_pos.
+                replay_pos = [start_pos[0], start_pos[1]]
+                mapper = MouseMapper(
+                    clamp_to_client=True,
+                    cursor_state_fn=lambda: (True, tuple(replay_pos), False),
+                    mouse_settings_fn=lambda c=mouse_cfg: c,
+                )
+                plan = mapper.plan_move(recorded_dx, recorded_dy, client_rect, dpi_scale=dpi)
+                self.assertEqual(plan.mode, "absolute")
+                expected_end = (
+                    start_pos[0] + sum(s[0] for s in phys_steps),
+                    start_pos[1] + sum(s[1] for s in phys_steps),
+                )
+                self.assertAlmostEqual(plan.x, expected_end[0], delta=2)
+                self.assertAlmostEqual(plan.y, expected_end[1], delta=2)
+
+    def test_recorded_mouse_calibrator_3d_warp_transition_and_fallback(self):
+        client = (0, 0, 3840, 2160)
+        vrect = (0, 0, 3840, 2160)
+
+        # 1) 3D locked-camera mode (hidden cursor) applies camera_scale / scale_override.
+        cal_3d = RecordedMouseCalibrator(
+            camera_scale=0.5,
+            cursor_state_fn=lambda: (False, (1920, 1080), False),
+            mouse_settings_fn=lambda: (12, 1.5, False),
+        )
+        cal_3d.prime()
+        self.assertEqual(cal_3d.map_slice(40, -10, client, dpi_scale=1.75), (20, -5, "3d"))
+
+        # 2) Software cursor-warp drag (visible cursor pinned at center while raw counts flow) -> 3D mode.
+        cal_warp = RecordedMouseCalibrator(
+            cursor_state_fn=lambda: (True, (1920, 1080), False),
+            mouse_settings_fn=lambda: (10, 1.0, False),
+        )
+        cal_warp.prime()
+        self.assertEqual(
+            cal_warp.map_slice(45, -12, client, dpi_scale=1.75, virtual_rect=vrect),
+            (45, -12, "3d"),
+        )
+
+        # 3) Edge-pinned UI cursor against right border stays UI (0, 0) instead of false 3D warp.
+        cal_edge = RecordedMouseCalibrator(
+            cursor_state_fn=lambda: (True, (3839, 1080), False),
+            mouse_settings_fn=lambda: (10, 1.0, False),
+        )
+        cal_edge.prime()
+        self.assertEqual(
+            cal_edge.map_slice(40, 0, client, dpi_scale=1.75, virtual_rect=vrect),
+            (0, 0, "ui"),
+        )
+
+        # 4) Transition 3D -> UI suppresses fake cursor-unlock teleport jump.
+        states = iter([(False, (1920, 1080), False), (True, (2600, 1400), False)])
+        cal_tr = RecordedMouseCalibrator(
+            cursor_state_fn=lambda: next(states),
+            mouse_settings_fn=lambda: (10, 1.0, False),
+        )
+        cal_tr.prime()
+        dx, dy, mode = cal_tr.map_slice(0, 0, client, dpi_scale=1.75)
+        self.assertEqual((dx, dy, mode), (0, 0, "transition"))
+
+        # 5) UI fallback when cursor_pos is None inverts MouseMapper's speed * dpi_scale compensation.
+        cal_fb = RecordedMouseCalibrator(
+            cursor_state_fn=lambda: (True, None, False),
+            mouse_settings_fn=lambda: (12, 1.5, False),
+        )
+        cal_fb.prime()
+        # raw=100 * 1.5 * 1.75 = 262.5 physical px on 3840x2160 -> 262.5 * (1920/3840) = 131.25 -> 131
+        dx, dy, mode = cal_fb.map_slice(100, 0, client, dpi_scale=1.75)
+        self.assertEqual((dx, dy, mode), (131, 0, "ui"))
+
+    def test_recorder_cli_mouse_and_camera_scale_parsing(self):
+        args = recorder_cli.parse_args(["--game", "arknights_endfield_cn", "--mouse-scale", "auto", "--camera-scale", "0.5"])
+        self.assertIsNone(args._mouse_scale_parsed)
+        self.assertEqual(args.camera_scale, 0.5)
 
     def test_verify_session(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,6 +292,72 @@ class TestTrainingPipeline(unittest.TestCase):
             calib = json.loads((out_dir / "calib_frames.json").read_text(encoding="utf-8"))
             self.assertEqual(len(calib), 45)
 
+    def test_prepare_dataset_filters_black_and_static_loading_keeps_dark_map_ui(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdir = root / "neverness_to_everness_cn" / "sess_load"
+            (sdir / "frames").mkdir(parents=True)
+
+            # Frame types: normal gameplay, dark-loading (solid dark top strip), dark-map UI (bright top HUD),
+            # and static tip-card loading screen.
+            normal_img = np.full((90, 160, 3), 120, dtype=np.uint8)
+            normal_img[:, :80] = 80
+            dark_load = np.full((90, 160, 3), 8, dtype=np.uint8)
+            dark_load[70:, 130:] = 200  # spinning mascot in bottom-right, solid dark top strip
+            dark_map = np.full((90, 160, 3), 6, dtype=np.uint8)
+            dark_map[4:16, 10:150] = 220  # bright HUD icons in top strip -> must be KEPT!
+            tip_load = np.full((90, 160, 3), 30, dtype=np.uint8)
+            tip_load[5:20, 10:140] = 180
+
+            def _enc(arr):
+                ok, buf = cv2.imencode(".jpg", arr)
+                self.assertTrue(ok)
+                return buf.tobytes()
+
+            b_norm, b_dload, b_dmap, b_tip = _enc(normal_img), _enc(dark_load), _enc(dark_map), _enc(tip_load)
+            events = []
+            step = 0
+
+            def add_step(img_bytes, dx=10, keys=None):
+                nonlocal step
+                frel = f"frames/{step:06d}.jpg"
+                (sdir / frel).write_bytes(img_bytes)
+                slices = [keys or []] * 6
+                events.append({
+                    "step": step, "ts": 100.0 + step * 0.2, "frame": frel,
+                    "instruction": "推进游戏主线剧情", "dx": dx, "dy": 0, "wheel": 0,
+                    "mouse_mode": "3d", "slices": slices,
+                    "action_text": format_action_string(dx, 0, 0, slices), "bookmark": False,
+                })
+                step += 1
+
+            for _ in range(6):
+                add_step(b_norm, dx=15, keys=["W"])
+            for _ in range(5):  # dark map UI -> MUST be kept!
+                add_step(b_dmap, dx=20, keys=[])
+            for _ in range(8):  # black loading screen -> MUST be dropped & split episode!
+                add_step(b_dload, dx=0, keys=[])
+            for _ in range(6):
+                add_step(b_norm, dx=12, keys=["W"])
+            for _ in range(18):  # static-idle loading screen -> MUST be dropped & split episode!
+                add_step(b_tip, dx=0, keys=[])
+            for _ in range(6):
+                add_step(b_norm, dx=10, keys=["D"])
+            for _ in range(4):  # trailing stop-idle jitter -> MUST be trimmed!
+                add_step(b_norm, dx=1, keys=[])
+
+            (sdir / "meta.json").write_text(json.dumps({"game": "neverness_to_everness_cn"}), encoding="utf-8")
+            (sdir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+            from collections import Counter
+            cstats: Counter[str] = Counter()
+            _, eps = prepare_dataset.load_recorded_episodes(sdir, cleaning_stats=cstats)
+            self.assertEqual(len(eps), 3)
+            self.assertEqual([len(ep) for ep in eps], [11, 6, 6])
+            self.assertEqual(cstats["dropped_black_loading"], 8)
+            self.assertGreaterEqual(cstats["dropped_static_loading"], 17)
+            self.assertEqual(cstats["dropped_trailing_idle"], 4)
+
     def test_lora_target_discovery_and_action_eval(self):
         fake_paths = [
             "model.visual.blocks.0.attn.qkv",
@@ -205,6 +394,236 @@ class TestTrainingPipeline(unittest.TestCase):
         self.assertEqual(merge_lora.parse_adapter_spec(r"D:\models\lora_endfield:0.75"), (r"D:\models\lora_endfield", 0.75))
         self.assertEqual(merge_lora.parse_adapter_spec(r"D:\models\lora_endfield"), (r"D:\models\lora_endfield", 1.0))
         self.assertEqual(merge_lora.parse_adapter_spec("./lora_a:0.5"), ("./lora_a", 0.5))
+
+    def test_merge_preserve_extra_base_assets_keeps_mtp_and_template(self):
+        try:
+            import torch
+            from safetensors import safe_open
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("torch/safetensors not installed in this venv")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp) / "base"
+            out_dir = Path(tmp) / "merged"
+            base_dir.mkdir()
+            out_dir.mkdir()
+
+            save_file(
+                {
+                    "model.layers.0.weight": torch.ones((4, 4), dtype=torch.bfloat16),
+                    "mtp.fc.weight": torch.full((4, 4), 2.0, dtype=torch.bfloat16),
+                    "mtp.layers.0.input_layernorm.weight": torch.ones((4,), dtype=torch.bfloat16),
+                },
+                str(base_dir / "model-00001-of-00001.safetensors"),
+            )
+            (base_dir / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+
+            # Simulate HF save_pretrained omitting mtp.* and chat_template.jinja
+            save_file(
+                {"model.layers.0.weight": torch.full((4, 4), 3.0, dtype=torch.bfloat16)},
+                str(out_dir / "model-00001-of-00001.safetensors"),
+            )
+            (out_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {"total_size": 32}, "weight_map": {"model.layers.0.weight": "model-00001-of-00001.safetensors"}}),
+                encoding="utf-8",
+            )
+
+            preserved = merge_lora.preserve_extra_base_assets(base_dir, out_dir)
+            self.assertEqual(preserved, ["mtp.fc.weight", "mtp.layers.0.input_layernorm.weight"])
+            self.assertTrue((out_dir / "chat_template.jinja").is_file())
+            idx = json.loads((out_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+            self.assertEqual(idx["weight_map"]["mtp.fc.weight"], "model-extra-preserved.safetensors")
+            with safe_open(str(out_dir / "model-extra-preserved.safetensors"), framework="pt", device="cpu") as f:
+                self.assertTrue(torch.equal(f.get_tensor("mtp.fc.weight"), torch.full((4, 4), 2.0, dtype=torch.bfloat16)))
+
+    def test_resolve_frame_path_and_portable_bundle_roundtrip(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1 = root / "datasets" / "game_a" / "sess_a" / "frames"
+            s2 = root / "datasets" / "game_b" / "sess_b" / "frames"
+            s1.mkdir(parents=True)
+            s2.mkdir(parents=True)
+
+            # Two kept frames (same basename 000000.jpg in two sessions!) and one discarded frame
+            f1 = s1 / "000000.jpg"
+            f2 = s2 / "000000.jpg"
+            f_discard = s1 / "000001.jpg"
+            f1.write_bytes(b"\xff\xd8\xff\xe0keep_a")
+            f2.write_bytes(b"\xff\xd8\xff\xe0keep_b")
+            f_discard.write_bytes(b"\xff\xd8\xff\xe0discard")
+
+            prep = root / "prepared"
+            prep.mkdir()
+            train_row = {
+                "id": "ep0_s0",
+                "game": "game_a",
+                "system_prompt": "sys",
+                "history": [{"frame_path": str(f1), "assistant": "<|action_start|>0 0 0<|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_end|>"}],
+                "current_frame": str(f2),
+                "target": "<|action_start|>0 0 0<|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_end|>",
+            }
+            val_row = dict(train_row, id="ep1_s0", history=[], current_frame=str(f1))
+            (prep / "train.jsonl").write_text(json.dumps(train_row) + "\n", encoding="utf-8")
+            (prep / "val.jsonl").write_text(json.dumps(val_row) + "\n", encoding="utf-8")
+            (prep / "calib_frames.json").write_text(json.dumps([str(f1), str(f2)]), encoding="utf-8")
+            (prep / "stats.json").write_text(json.dumps({"kept": 2}), encoding="utf-8")
+
+            bundle_zip = root / "bundle.zip"
+            summary = pack_upload_bundle.pack_bundle(prep, bundle_zip)
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["unique_frames_verified"], 2)
+            self.assertEqual(summary["embedded_code_files"], 6)
+
+            # Extract into a brand-new simulated Linux/Colab directory and verify path resolution
+            extracted = root / "colab_ssd"
+            with zipfile.ZipFile(bundle_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("frames/sess_a/000000.jpg", names)
+                self.assertIn("frames/sess_b/000000.jpg", names)
+                self.assertNotIn("frames/sess_a/000001.jpg", names)
+                self.assertIn("repo/training/train_lora.py", names)
+                self.assertIn("repo/training/merge_lora.py", names)
+                self.assertIn("repo/client/lumine2_client/model/action_protocol.py", names)
+                zf.extractall(extracted)
+
+            # Verify embedded train_lora.py runs cleanly standalone from extracted/repo
+            import subprocess
+            proc = subprocess.run(
+                [sys.executable, str(extracted / "repo" / "training" / "train_lora.py"), "--help"],
+                capture_output=True,
+                text=True,
+                env={"PATH": "", "SYSTEMROOT": r"C:\Windows"},
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("--data-root", proc.stdout)
+
+            # Delete original datasets dir to prove zero fallback to original Windows paths!
+            f1.unlink()
+            f2.unlink()
+
+            ext_train = json.loads((extracted / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(ext_train["history"][0]["frame_path"], "frames/sess_a/000000.jpg")
+            self.assertEqual(ext_train["current_frame"], "frames/sess_b/000000.jpg")
+            resolved_a = train_lora.resolve_frame_path(ext_train["history"][0]["frame_path"], data_root=extracted)
+            resolved_b = train_lora.resolve_frame_path(ext_train["current_frame"], data_root=extracted)
+            self.assertEqual(resolved_a.read_bytes(), b"\xff\xd8\xff\xe0keep_a")
+            self.assertEqual(resolved_b.read_bytes(), b"\xff\xd8\xff\xe0keep_b")
+
+            # Also verify Windows absolute path remapping via --data-root onto the extracted directory!
+            win_abs = r"D:\Code\Lumine2\datasets\game_a\sess_a\frames\000000.jpg"
+            resolved_win = train_lora.resolve_frame_path(win_abs, data_root=extracted)
+            self.assertEqual(resolved_win.read_bytes(), b"\xff\xd8\xff\xe0keep_a")
+
+    def test_distillation_context_sampling_keybindings_and_quality_filter(self):
+        # 1) Multi-scale teacher frame sampling (-6s, -3s, -1s, -0.2s, 0s) + +1.2s future frame.
+        ep = [
+            {
+                "step": i,
+                "ts": 100.0 + i * 0.2,
+                "frame_abs": f"/frames/{i:06d}.jpg",
+                "dx": 10,
+                "dy": 0,
+                "wheel": 0,
+                "slices": [["RB", "W"]] * 6,
+            }
+            for i in range(45)
+        ]
+        past, future = prepare_dataset.select_teacher_context_frames(ep, 35)
+        self.assertEqual([p for p, _ in past], [
+            "/frames/000005.jpg",
+            "/frames/000020.jpg",
+            "/frames/000030.jpg",
+            "/frames/000034.jpg",
+            "/frames/000035.jpg",
+        ])
+        self.assertEqual([dt for _, dt in past], [-6.0, -3.0, -1.0, -0.2, 0.0])
+        self.assertEqual(future, ("/frames/000041.jpg", 1.2))
+
+        # Near end of episode -> no future frame.
+        past_end, future_end = prepare_dataset.select_teacher_context_frames(ep, 44)
+        self.assertIsNone(future_end)
+        self.assertEqual(past_end[-1], ("/frames/000044.jpg", 0.0))
+
+        # 2) Action summary annotates RB/LB as PC mouse buttons so teacher never hallucinates gamepad.
+        summary_zh = prepare_dataset._summarize_upcoming_actions(ep, 0, horizon=5, language="zh")
+        self.assertIn("RB(鼠标右键)", summary_zh)
+
+        # 3) Keybinding extractor reads PC keybinding section cleanly.
+        guide = prepare_dataset.extract_keybinding_guide("arknights_endfield_cn")
+        self.assertIn("向前移动: W", guide)
+        self.assertNotIn("严禁寻访", guide)
+
+        # 4) Quality filter accepts clean thoughts and rejects gamepad/loading hallucinations & SKIP.
+        good, err = prepare_dataset.validate_synthesized_thought(
+            "<|thought_start|>前方平台右侧有楼梯，我按右键冲刺并调整视角上楼继续推进主线。<|thought_end|>"
+        )
+        self.assertIsNone(err)
+        self.assertTrue(good and good.startswith("前方平台"))
+
+        for bad_text, expected_prefix in [
+            ("SKIP", "skipped_by_teacher"),
+            ("我准备按住肩键并把光标移向左侧查看路线。", "forbidden:肩键"),
+            ("当前仍是加载界面，底部进度条还没走完，我先不操作。", "forbidden:加载界面"),
+            ("太短了", "too_short"),
+        ]:
+            cleaned, reject = prepare_dataset.validate_synthesized_thought(bad_text)
+            self.assertIsNone(cleaned, msg=f"Expected rejection for {bad_text!r}")
+            self.assertEqual(reject, expected_prefix)
+
+    def test_train_lora_thought_weighting_and_oversampling(self):
+        # Build 6 contiguous episode rows where row 2 has a distilled thought.
+        rows = []
+        act = format_action_string(10, 0, 0, [["W"]] * 6)
+        ep_targets = [
+            (f"<|thought_start|>前方有缺口先绕行<|thought_end|>{act}" if i == 2 else act)
+            for i in range(6)
+        ]
+        for i in range(6):
+            hist = [
+                {"frame_path": f"frames/{j:06d}.jpg", "assistant": ep_targets[j], "has_thought": (j == 2)}
+                for j in range(i)
+            ]
+            rows.append({
+                "id": f"ep0_s{i}",
+                "episode_key": "ep0",
+                "history": hist,
+                "current_frame": f"frames/{i:06d}.jpg",
+                "target": ep_targets[i],
+                "has_thought": (i == 2),
+            })
+
+        packed = train_lora.pack_episode_rows(rows, pack_turns=3)
+        self.assertEqual(len(packed), 2)
+        self.assertEqual(packed[0]["supervised_thought_count"], 1)
+        self.assertEqual(packed[1]["supervised_thought_count"], 0)
+
+        oversampled = train_lora.oversample_thought_rows(packed, factor=2)
+        self.assertEqual(len(oversampled), 3)
+        self.assertEqual(sum(1 for r in oversampled if r["supervised_thought_count"] > 0), 2)
+
+        # Span token weights assign thought_loss_weight to <|thought_start|>.. before <|action_start|>,
+        # and action_loss_weight to <|action_start|>..<|im_end|>.
+        # Sequence: [prompt..., TH_START=900, 10, 11, ACT_START=901, 20, 21, IM_END=999,
+        #            ..., ACT_START=901, 30, IM_END=999]
+        seq = [1, 2, 900, 10, 11, 901, 20, 21, 999, 5, 901, 30, 999]
+        spans = [(2, 8), (10, 12)]
+        segs = train_lora.compute_span_token_weights(
+            seq,
+            spans,
+            action_start_ids=[901],
+            thought_start_ids=[900],
+            action_loss_weight=1.25,
+            thought_loss_weight=1.5,
+        )
+        self.assertEqual(segs, [
+            (2, 4, 1.5),   # thought tokens
+            (5, 8, 1.25),  # action tokens after thought
+            (10, 12, 1.25),  # action-only turn
+        ])
 
 
 if __name__ == "__main__":
