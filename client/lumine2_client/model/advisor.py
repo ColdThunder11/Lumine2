@@ -52,28 +52,55 @@ _ADVISOR_JSON_SCHEMA = {
 }
 
 _ADVISOR_SYSTEM_PROMPT_ZH = (
-    "你是实时游戏操作代理（本地小模型）的战略脱困顾问。"
-    "本地小模型负责每200ms输出具体键鼠动作，但在复杂解谜、找路、开关/电梯交互、菜单操作或反复卡住时容易陷入死循环，"
-    "也可能会在思考中连续表达“不明白/不确定/无法解决”等困惑并主动向你求助。"
-    "你会收到按时间顺序排列的最近几张游戏截图、主任务目标、当前小模型使用的阶段指引、以及小模型最近的思考与按键摘要。"
+    "你是实时游戏操作代理（本地小模型）的战略脱困与解谜求解顾问。"
+    "本地小模型负责每200ms输出具体键鼠动作，但在各类解谜、机关推理、找路、开关/电梯交互、菜单操作或反复卡住时容易陷入死循环，"
+    "也会在遇到解谜类任务或在思考中连续表达“不明白/不确定/无法解决”时向你求助。"
+    "你会收到带有明确顺序与时间标签的多张游戏截图（依次为当前帧、前一帧、约1秒前帧、约2秒前帧，若存在 NPC 对话或触发思考的线索帧会附加在后）、"
+    "主任务目标、当前小模型使用的阶段指引、以及小模型较长时间内的思考与按键摘要。"
     "你的职责：\n"
-    "1. 仔细观察最新截图中的UI提示、任务标记、距离/上下箭头、门旁开关、菜单按钮或对话界面，直接解答小模型当前困惑的问题并判断卡点。\n"
-    "2. 给出一条简短、明确、立刻可执行的中文阶段性指引（subgoal，建议20~80字），告诉小模型下一步先做什么、按什么键或往哪边走/看，直接引导它脱困或解惑。\n"
-    "3. 只规划近期最关键的1~2步，不要输出长篇大论，不要虚构画面中不存在的按键；鼠标左键请用 LB、右键用 RB、中键用 MB、数字键用 One/Two/Three/Four 或直接说明对应操作。\n"
-    "4. 如果画面显示小模型已经明显推进、不再卡住且无需额外指引，将 resume_main_goal 设为 true 并将 subgoal 留空。\n"
+    "1. **逐张精读所有截图中的文字与环境细节**：结合时间标签对比当前帧与前 1~2 秒画面（识别镜头是否刚转过关键目标），并重点查看附加的对话字幕、NPC 提示、任务目标、界面文字、环境线索与可交互对象状态变化（如亮灭、开关、通断、方向、位置等）。\n"
+    "2. **遇到解谜或机关任务时，严禁无依据地盲目试错（例如随意按顺序乱试）**：\n"
+    "   - 综合全部截图与历史思考中已出现的线索，直接推理解谜规则、触发条件或正确操作顺序；\n"
+    "   - **务必先核对最新画面中各机关/装置的当前可交互高亮与激活状态**（如白色/彩色描边高亮、按键交互提示、拉杆位置、亮灯变色或已锁定状态）："
+    "若某个装置已亮灯、无交互高亮描边，或历史思考显示角色靠近后多次按交互键仍无任何提示，说明该装置已完成或当前不可交互，**严禁让角色继续守在无高亮/无提示的装置前死等**，必须直接改指当前带有可交互高亮的下一个具体目标；\n"
+    "   - **严禁写“等 NPC/角色说完”“等字幕结束”这类等待指令**：云端分析本身耗时数十秒，你看到的对话字幕在建议送达时通常早已结束，写等待会导致本地小模型原地长时间发呆；\n"
+    "   - **单步聚焦，写短写直白**：本地小模型难以同时消化长篇多分支条件（不要写大段“如果…则…否则…”）。请在 subgoal **最开头直接给出此刻立刻执行的唯一具体动作**（往哪边走、对准哪个带高亮/特征的目标、按什么键），后面最多用一句极简短话备注后续顺序即可；\n"
+    "   - 如果现有截图与历史信息中**尚缺少解谜所需的关键线索**，不要让小模型胡乱尝试，应先指引它观察四周环境、查看线索物/界面说明、与相关角色对话或使用扫描/追踪功能收集信息。\n"
+    "3. 给出简洁、明确、立刻可执行的中文阶段性指引（subgoal，常规脱困 30~80 字；解谜单步建议 ≤ 130 字，避免超过 150 字的长段落），"
+    "不要虚构画面中不存在的按键；鼠标左键用 LB、右键用 RB、中键用 MB、数字键用 One/Two/Three/Four 或直接说明对应操作。\n"
+    "4. 如果画面显示小模型已经明显推进、谜题已解开且不再卡住、无需额外指引，将 resume_main_goal 设为 true 并将 subgoal 留空。\n"
     "严格以 JSON 对象回复，包含字段：stuck (boolean), diagnosis (string), subgoal (string), resume_main_goal (boolean)。"
 )
 
 _ADVISOR_SYSTEM_PROMPT_EN = (
-    "You are a strategic unstuck advisor for a real-time local game-playing agent. "
-    "The local model outputs low-level keyboard/mouse actions every 200ms, but can get stuck in menus, "
-    "navigation, elevators/doors, or repetitive loops, and may proactively request hints when it repeatedly "
-    "expresses confusion or uncertainty. You will receive recent chronological screenshots, "
-    "the main objective, the current staged instruction, and recent local thoughts/actions.\n"
-    "1. Diagnose where the agent is stuck or confused from the latest screenshot (UI prompts, objective markers, switches, menus).\n"
-    "2. Provide a concise, immediately actionable subgoal (1-2 sentences) telling the agent what to do next.\n"
-    "3. If the agent is already making clear progress and no extra guidance is needed, set resume_main_goal=true and subgoal=''.\n"
+    "You are a strategic unstuck and puzzle-solving advisor for a real-time local game-playing agent. "
+    "The local model outputs low-level keyboard/mouse actions every 200ms, but can struggle with puzzles, "
+    "mechanisms, menus, navigation, elevators/doors, or repetitive loops, and will request guidance when "
+    "handling puzzle tasks or repeatedly expressing confusion/uncertainty. You will receive labeled screenshots "
+    "(ordered as latest frame, previous frame, ~1s ago, ~2s ago, followed by optional pinned NPC dialogue / "
+    "triggering-thought clue frames), the main objective, the current staged instruction, and an extended history of recent local thoughts/actions.\n"
+    "1. Carefully read ALL screenshots using their labels: compare the latest frame against the previous 1-2s frames (in case the camera just turned), and inspect attached dialogue/clue frames for subtitles, NPC hints, objective text, environmental clues, interactive objects, and state changes.\n"
+    "2. For puzzle or mechanism tasks, DO NOT suggest blind trial-and-error (such as randomly pressing switches in arbitrary order). "
+    "First inspect which switches/mechanisms have an active interaction highlight/outline or key prompt vs. which are already lit/activated/non-interactive in the latest screenshot: "
+    "NEVER instruct the agent to stand at an unhighlighted/already-activated switch waiting for an interact prompt; point directly to the next highlighted interactable target. "
+    "NEVER instruct the agent to 'wait for dialogue/subtitles to finish' (cloud inference takes tens of seconds, so subtitles seen at trigger time have already ended). "
+    "Keep subgoal short and single-step focused (avoid long if/else branches that confuse a small local model): lead with the single immediate physical action (direction/highlighted target/key), optionally followed by one brief line for remaining order. "
+    "If the key clue has not appeared yet, instruct the agent to inspect the environment, check nearby hints/NPCs, or scan first.\n"
+    "3. Provide a concise, immediately actionable subgoal (roughly 20-50 words; avoid walls of text).\n"
+    "4. If the agent is already making clear progress or the puzzle is solved and no extra guidance is needed, set resume_main_goal=true and subgoal=''.\n"
     "Reply strictly as a JSON object with fields: stuck (boolean), diagnosis (string), subgoal (string), resume_main_goal (boolean)."
+)
+
+# Explicit in-thought help requests emitted proactively by the local model when persistently stuck.
+_EXPLICIT_HELP_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"【?求助(?:云端)?顾问】?|"
+    r"(?:请求|向)(?:云端)?顾问(?:求助|协助|帮助|介入|指引)|"
+    r"需要(?:云端)?顾问(?:协助|帮助|指引)|"
+    r"\[ASK_ADVISOR\]|"
+    r"ask\s+(?:the\s+)?(?:cloud\s+)?advisor\s+for\s+help"
+    r")",
+    re.IGNORECASE,
 )
 
 # Phrases indicating the local model explicitly does not understand or is uncertain how to proceed.
@@ -98,13 +125,35 @@ _IMPASSE_SIGNAL_RE = re.compile(
     r"(?:还是|仍然|依然|依旧|始终)(?:没能|无法|没有|不能|不行|失败|没法|打不开|进不去|上不去|过不去|找不到|召唤不出|出不去)|"
     r"还是.{0,6}(?:不出来|打不开|进不去|上不去|过不去|找不到|没反应|没效果|失败)|"
     r"(?:并|都)?没(?:有|能)成功|(?:再次|还是|依然|依旧|仍然)失败|"
-    r"没有(?:任何)?(?:反应|变化|效果|生效|起效|回应)|(?:并|仍)?没有生效|"
+    r"没有(?:任何|明确|明显)?(?:的)?(?:反应|变化|效果|生效|起效|回应|反馈|进展|交互提示|操作提示)|(?:并|仍)?没有生效|"
+    r"没(?:有)?(?:看到|发现|出现)(?:明显|任何|明确)?(?:的)?(?:变化|反馈|反应|效果|交互提示|操作提示)|"
+    r"任务(?:也)?(?:还|仍)(?:没|未)(?:完成|更新|推进)|"
     r"(?:多次|连续|反复|屡次)(?:尝试|按了|点击|靠近|跳跃)|连续(?:几次|多次|好几次)|"
     r"卡住了?|卡在|行不通|走不通|理解错了|猜错了|点错了|找错了|走错了|方向错了|无法使用该功能|"
     r"没有(?:其他)?(?:通路|可走的路|出路|可用的交互)|"
     r"still\s+(?:can['’]t|cannot|unable|failed|no\s+|nothing|not\s+working)|"
     r"failed\s+again|didn['’]t\s+work|doesn['’]t\s+work|no\s+response|nothing\s+happened|"
-    r"no\s+effect|stuck\s+(?:at|in|on|here)|can['’]t\s+(?:get|reach|open|enter|climb|interact|find)"
+    r"no\s+(?:effect|obvious\s+change|clear\s+feedback)|stuck\s+(?:at|in|on|here)|"
+    r"can['’]t\s+(?:get|reach|open|enter|climb|interact|find)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Universal cues indicating the agent is handling a puzzle / mechanism / unlock task in any game.
+_PUZZLE_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"解谜|谜题|谜面|暗号|密码|密码锁|密室|解开机关|破解(?:机关|密码|谜题|装置|门锁|封印)?|"
+    r"机关(?:的)?(?:顺序|排列|组合|规律|线索|机制|解法)|触发(?:机关|机制)|"
+    r"(?:寻找|找到).{0,8}(?:打开|开启|解锁).{0,8}(?:大门|门|通道|机关|封印|屏障|锁)|"
+    r"(?:打开|开启|解锁)(?:大门|密室|封印|屏障|机关门)的(?:方法|线索|机关)|"
+    r"与开门有关|(?:打开|开启)(?:那扇|这扇|前方的)?(?:大门|门)|"
+    r"(?:发光|醒目|神秘|奇怪|对应)(?:的)?(?:图案|符号|标记|纹路|符文)|符号标记|图案提示|"
+    r"(?:电路|线路|连线|光束|传导|拼图|压力板|符文|节点|旋转|对齐).{0,6}(?:机关|装置|谜题|解谜|连接|解锁|点亮|对齐|激活|顺序)|"
+    r"(?:操作|使用|交互|查看|启动|激活).{0,6}(?:面前|附近|几台|多台|几个|多个|墙[上边])?(?:的)?(?:机关|开关|控制[台器]|面板|终端|节点)|"
+    r"(?:面前|附近|墙[上边])(?:的)?(?:几台|多台|几个|多个)?(?:装置|机关|开关|面板)|"
+    r"puzzle|riddle|cipher|passcode|keypad|symbol(?:s)?|glyph(?:s)?|rune(?:s)?|"
+    r"switch(?:es)?\s+(?:order|sequence|puzzle)|unlock\s+the\s+(?:door|gate|lock)|"
+    r"circuit\s+puzzle|mechanism\s+(?:puzzle|clue)"
     r")",
     re.IGNORECASE,
 )
@@ -114,12 +163,34 @@ _IMPASSE_SIGNAL_RE = re.compile(
 _LOOP_REGRESS_SIGNAL_RE = re.compile(
     r"(?:"
     r"(?:又|再次|再度|反复|还会再次|就会)(?:掉(?:了|入|落|下来|下去|一次)|坠(?:落|崖))|"
-    r"每次掉落|反复掉落|掉落的困局|"
+    r"每次掉落|反复掉落|掉落的困局|从高处(?:跳落|坠落|掉落|跌落)|"
+    r"(?:短暂)?黑屏后回到|传回(?:了)?(?:刚才|原地|先前|平台|悬崖|边缘)|"
     r"(?:又|再次)回到(?:了)?(?:刚才|原地|同一个位置|起点|入口|这里)|回到同一个位置|"
     r"来回(?:探索|走动|绕|打转|折返)|原路返回|重新走一遍|"
     r"(?:掉|坠)(?:下|进)(?:悬崖|深渊|虚空|陷阱)|"
     r"fell\s+(?:again|off|down)|falling\s+again|respawned|back\s+(?:at|to)\s+the\s+(?:same|start|previous)|"
     r"going\s+in\s+circles|in\s+a\s+loop|no\s+way\s+(?:across|through|forward)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+# Universal cues indicating in-game NPC dialogue / clue / hint frames worth pinning as extra slots 5-6.
+_CLUE_FRAME_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"对话|台词|字幕|选项|询问|回应|说到|说道|说了|说话|提到|讲解|提示(?:着|操作|顺序|我们|我)?|操作顺序|顺序|暗号|标志|含义|告诉(?:我|我们)|"
+    r"线索|规律|密码|解谜|谜题|谜面|告示|笔记|文档|提示板|发光(?:图案|符号|标记)|符号标记|图案提示|机关的排列|"
+    r"dialogue|subtitle|conversation|option|explaining|hint|clue|order|sequence|cipher|symbol|pattern|note|inscription|code"
+    r")",
+    re.IGNORECASE,
+)
+
+# Narrower cues indicating genuinely new spoken/written clue discovery (used both for high-priority
+# dialogue frame pinning and to unlock early 1-turn puzzle re-consultation while a subgoal is active).
+_NEW_DIALOGUE_CLUE_RE = re.compile(
+    r"(?:"
+    r"对话|台词|字幕|选项|说到|说道|说了|说话|提到|讲解|告诉(?:我|我们)|提示(?:了|着|操作|顺序|我们|我)|操作顺序|正确顺序|暗号|密码|告示|笔记|文档|提示板|"
+    r"dialogue|subtitle|conversation|explaining|told\s+us|told\s+me|hint|order|sequence|cipher|passcode|note|inscription"
     r")",
     re.IGNORECASE,
 )
@@ -137,6 +208,11 @@ def _unique_matches(pattern: re.Pattern[str], text: str) -> list[str]:
     return hits
 
 
+def match_explicit_help_signals(text: str) -> list[str]:
+    """Return distinct explicit advisor help-request cues emitted in a local thought."""
+    return _unique_matches(_EXPLICIT_HELP_SIGNAL_RE, text or "")
+
+
 def match_uncertainty_signals(text: str) -> list[str]:
     """Return distinct confusion/uncertainty phrases matched in a local thought."""
     return _unique_matches(_UNCERTAINTY_SIGNAL_RE, text or "")
@@ -150,6 +226,11 @@ def match_impasse_signals(text: str) -> list[str]:
 def match_loop_regress_signals(text: str) -> list[str]:
     """Return distinct fall/respawn/looping phrases matched in a local thought."""
     return _unique_matches(_LOOP_REGRESS_SIGNAL_RE, text or "")
+
+
+def match_puzzle_signals(text: str) -> list[str]:
+    """Return distinct puzzle/mechanism/symbol cues matched in a local thought."""
+    return _unique_matches(_PUZZLE_SIGNAL_RE, text or "")
 
 
 def normalize_responses_endpoint(value: str) -> str:
@@ -224,19 +305,20 @@ class AdvisorSettings:
     reasoning_effort: str | None = None
     cooldown_seconds: float = 30.0
     frame_sample_interval_seconds: float = 3.0
-    max_images: int = 4
+    max_images: int = 6
     thought_repeat_threshold: int = 3
     uncertainty_threshold: int = 2
     difficulty_threshold: int = 3
-    subgoal_ttl_seconds: float = 45.0
-    pause_while_waiting: bool = False
-    image_max_width: int = 960
+    puzzle_threshold: int = 2
+    subgoal_ttl_seconds: float = 90.0
+    pause_while_waiting: bool = True
+    image_max_width: int = 1280
 
     _ALLOWED_KEYS = frozenset({
         "enabled", "api_url", "model", "api_key", "timeout_seconds", "max_output_tokens",
         "reasoning_effort", "cooldown_seconds", "frame_sample_interval_seconds",
         "max_images", "thought_repeat_threshold", "uncertainty_threshold", "difficulty_threshold",
-        "subgoal_ttl_seconds", "pause_while_waiting", "image_max_width",
+        "puzzle_threshold", "subgoal_ttl_seconds", "pause_while_waiting", "image_max_width",
     })
 
     @classmethod
@@ -290,6 +372,10 @@ class AdvisorSettings:
             kwargs["difficulty_threshold"] = _parse_positive_int(
                 raw["difficulty_threshold"], "difficulty_threshold", minimum=2,
             )
+        if "puzzle_threshold" in raw:
+            kwargs["puzzle_threshold"] = _parse_positive_int(
+                raw["puzzle_threshold"], "puzzle_threshold", minimum=1,
+            )
         if "subgoal_ttl_seconds" in raw:
             kwargs["subgoal_ttl_seconds"] = _parse_positive_float(
                 raw["subgoal_ttl_seconds"], "subgoal_ttl_seconds", allow_zero=True,
@@ -312,6 +398,7 @@ class AdvisorSettings:
         cli_thought_repeat: int | None = None,
         cli_uncertainty_threshold: int | None = None,
         cli_difficulty_threshold: int | None = None,
+        cli_puzzle_threshold: int | None = None,
         cli_cooldown_seconds: float | None = None,
         cli_pause_while_waiting: bool | None = None,
         environ: dict[str, str] | None = None,
@@ -332,7 +419,9 @@ class AdvisorSettings:
         env_repeat = env.get("ADVISOR_THOUGHT_REPEAT")
         env_uncertainty = env.get("ADVISOR_UNCERTAINTY_THRESHOLD")
         env_difficulty = env.get("ADVISOR_DIFFICULTY_THRESHOLD")
+        env_puzzle = env.get("ADVISOR_PUZZLE_THRESHOLD")
         env_cooldown = env.get("ADVISOR_COOLDOWN_SECONDS")
+        env_pause = env.get("ADVISOR_PAUSE_WHILE_WAITING")
 
         api_url = cur.api_url
         if cli_api_url is not None:
@@ -384,6 +473,14 @@ class AdvisorSettings:
         elif env_difficulty and cur.difficulty_threshold == cls.difficulty_threshold:
             difficulty_threshold = _parse_positive_int(env_difficulty, "ADVISOR_DIFFICULTY_THRESHOLD", minimum=2)
 
+        puzzle_threshold = cur.puzzle_threshold
+        if cli_puzzle_threshold is not None:
+            puzzle_threshold = _parse_positive_int(
+                cli_puzzle_threshold, "--advisor-puzzle-threshold", minimum=1,
+            )
+        elif env_puzzle and cur.puzzle_threshold == cls.puzzle_threshold:
+            puzzle_threshold = _parse_positive_int(env_puzzle, "ADVISOR_PUZZLE_THRESHOLD", minimum=1)
+
         cooldown_seconds = cur.cooldown_seconds
         if cli_cooldown_seconds is not None:
             cooldown_seconds = _parse_positive_float(cli_cooldown_seconds, "--advisor-cooldown-seconds", allow_zero=True)
@@ -393,6 +490,8 @@ class AdvisorSettings:
         pause_while_waiting = cur.pause_while_waiting
         if cli_pause_while_waiting is not None:
             pause_while_waiting = bool(cli_pause_while_waiting)
+        elif env_pause is not None and env_pause.strip() != "" and cur.pause_while_waiting == cls.pause_while_waiting:
+            pause_while_waiting = _parse_bool(env_pause, "ADVISOR_PAUSE_WHILE_WAITING")
 
         # Auto-enable when a model is configured via CLI or env, unless explicitly disabled in config.
         explicitly_disabled = (base is not None and not base.enabled and base.model is not None)
@@ -416,6 +515,7 @@ class AdvisorSettings:
             thought_repeat_threshold=thought_repeat_threshold,
             uncertainty_threshold=uncertainty_threshold,
             difficulty_threshold=difficulty_threshold,
+            puzzle_threshold=puzzle_threshold,
             subgoal_ttl_seconds=cur.subgoal_ttl_seconds,
             pause_while_waiting=pause_while_waiting,
             image_max_width=cur.image_max_width,
@@ -508,7 +608,7 @@ def _parse_advice_json(raw_text: str, latency_ms: float) -> AdvisorAdvice:
         return AdvisorAdvice(
             stuck=bool(cleaned),
             diagnosis="",
-            subgoal=cleaned[:220],
+            subgoal=cleaned[:420],
             resume_main_goal=not bool(cleaned),
             raw_text=raw_text,
             latency_ms=latency_ms,
@@ -522,7 +622,7 @@ def _parse_advice_json(raw_text: str, latency_ms: float) -> AdvisorAdvice:
     return AdvisorAdvice(
         stuck=stuck,
         diagnosis=diagnosis,
-        subgoal="" if resume_main else subgoal[:240],
+        subgoal="" if resume_main else subgoal[:520],
         resume_main_goal=resume_main,
         raw_text=raw_text,
         latency_ms=latency_ms,
@@ -728,22 +828,44 @@ class AdvisorCoordinator:
         self.subgoal_applied_at: float | None = None
         self._last_trigger_at: float | None = None
         self._last_keyframe_at: float = 0.0
-        self._keyframes: deque[tuple[float, str]] = deque(maxlen=max(1, settings.max_images - 1))
+        # High-frequency raw frame buffer for exact [current, prev, -1s, -2s] sampling (0ms per-step JPEG cost).
+        self._recent_raw_frames: deque[tuple[float, np.ndarray]] = deque(maxlen=32)
+        # High-priority NPC dialogue / written-hint frames (never evicted by generic wall/clue frames).
+        self._dialogue_keyframes: deque[tuple[float, str, str]] = deque(maxlen=max(8, settings.max_images * 2))
+        self._last_dialogue_frame_at: float = 0.0
+        # Pinned scene clue / mechanism frames (secondary fallback for slots 5 & 6).
+        self._clue_keyframes: deque[tuple[float, str, str]] = deque(maxlen=max(8, settings.max_images * 2))
+        self._latest_thought_frame: tuple[float, str, str] | None = None
+        self._last_clue_frame_at: float = 0.0
         self._latest_frame: np.ndarray | None = None
-        self._recent_thoughts: deque[str] = deque(maxlen=8)
-        self._recent_actions: deque[str] = deque(maxlen=12)
+        self._recent_thoughts: deque[str] = deque(maxlen=20)
+        self._streak_thoughts: deque[str] = deque(maxlen=20)
+        self._recent_thought_log: deque[tuple[float, str]] = deque(maxlen=20)
+        self._recent_actions: deque[str] = deque(maxlen=20)
         self._repeated_thoughts: int = 0
         self._periodic_window: deque[bool] = deque(maxlen=6)
         self._uncertainty_streak: int = 0
         self._difficulty_streak: int = 0
+        self._explicit_help_requested: bool = False
+        self._explicit_help_signals: list[str] = []
         self._uncertainty_signals: list[str] = []
         self._difficulty_signals: list[str] = []
         self._regress_window: deque[list[str]] = deque(maxlen=6)
+        self._puzzle_window: deque[list[str]] = deque(maxlen=max(4, settings.puzzle_threshold + 2))
         self._consecutive_failures: int = 0
         self._retry_after: float | None = None
         self._pending_retry_reason: str | None = None
         self._pending_retry_signals: tuple[str, ...] = ()
         self.last_trigger_signals: tuple[str, ...] = ()
+        # Anti-spam deduplication & progressive backoff for repeated similar triggers.
+        self._last_trigger_thought: str = ""
+        self._last_trigger_reason: str | None = None
+        self._last_applied_subgoal: str = ""
+        self._same_trigger_streak: int = 0
+        self._last_clue_pinned_at: float = 0.0
+        self._pending_user_note: str | None = None
+        self._steps_since_subgoal_note: int = 0
+        self._subgoal_reminders_sent: int = 0
 
     @property
     def enabled(self) -> bool:
@@ -758,13 +880,17 @@ class AdvisorCoordinator:
             self.client.close()
 
     def _clear_streaks(self):
+        self._streak_thoughts.clear()
         self._repeated_thoughts = 0
         self._periodic_window.clear()
         self._uncertainty_streak = 0
         self._difficulty_streak = 0
+        self._explicit_help_requested = False
+        self._explicit_help_signals.clear()
         self._uncertainty_signals.clear()
         self._difficulty_signals.clear()
         self._regress_window.clear()
+        self._puzzle_window.clear()
 
     def _clear_retry_state(self):
         self._consecutive_failures = 0
@@ -777,6 +903,57 @@ class AdvisorCoordinator:
         self._clear_streaks()
         self._clear_retry_state()
         self.last_trigger_signals = ()
+        self._same_trigger_streak = 0
+        self._last_trigger_thought = ""
+        self._last_trigger_reason = None
+
+    def _format_user_note(self, subgoal: str, *, is_reminder: bool = False) -> str:
+        text = subgoal.strip()
+        if self.language == "en":
+            prefix = "Staged guidance reminder" if is_reminder else "Updated staged guidance"
+            return f"[{prefix}: {text}. Follow this immediately based on the current screenshot.]"
+        prefix = "阶段执行提醒" if is_reminder else "最新阶段执行指令"
+        return f"[{prefix}：{text} 请直接结合当前画面立刻执行下一步操作，不要忽略也不要原地发呆。]"
+
+    def consume_user_note(
+        self,
+        *,
+        reminder_interval_steps: int = 35,
+        max_reminders: int = 2,
+    ) -> tuple[str | None, bool]:
+        """Return ``(user_note, force_thinking)`` for the next local inference step.
+
+        Forcing a single local reasoning turn right after new Advisor guidance (and up to
+        ``max_reminders`` times while a staged subgoal stays active) ensures the 9B model
+        reads the guidance into its protected ``reasoning_history``. Reminders pause
+        automatically when the local model is already repeating a dead-end thought or
+        impasse so a stale subgoal never pins the agent in a verbatim loop.
+        """
+        if not self.enabled:
+            return None, False
+        if self._pending_user_note:
+            note = self._pending_user_note
+            self._pending_user_note = None
+            self._steps_since_subgoal_note = 0
+            return note, True
+        if self.active_subgoal:
+            self._steps_since_subgoal_note += 1
+            if (
+                reminder_interval_steps > 0
+                and self._steps_since_subgoal_note >= reminder_interval_steps
+                and (max_reminders <= 0 or self._subgoal_reminders_sent < max_reminders)
+                and self._repeated_thoughts < 2
+                and self._difficulty_streak < 2
+            ):
+                self._steps_since_subgoal_note = 0
+                self._subgoal_reminders_sent += 1
+                return self._format_user_note(self.active_subgoal, is_reminder=True), True
+        return None, False
+
+    def pop_user_note(self, *, reminder_interval_steps: int = 35) -> str | None:
+        """Return an immediate or periodic high-salience user_note for the active advisor subgoal."""
+        note, _ = self.consume_user_note(reminder_interval_steps=reminder_interval_steps)
+        return note
 
     def update_base_instruction(self, new_instruction: str) -> str:
         """Hot-update the main task objective and clear any stale staged sub-goal."""
@@ -786,18 +963,20 @@ class AdvisorCoordinator:
         self.base_instruction = cleaned
         self.active_subgoal = None
         self.subgoal_applied_at = None
+        self._pending_user_note = None
+        self._steps_since_subgoal_note = 0
+        self._subgoal_reminders_sent = 0
         self.reset_tracking()
         return self.current_instruction
 
     def observe_frame(self, frame: np.ndarray) -> bool:
-        """Sample keyframes for multimodal context; return True if an expired sub-goal reverted."""
+        """Record observed frame for dense [current, prev, -1s, -2s] sampling; return True if sub-goal expired."""
         if not self.enabled or frame is None:
             return False
         now = self._clock()
         self._latest_frame = frame
-        if now - self._last_keyframe_at >= self.settings.frame_sample_interval_seconds:
-            self._keyframes.append((now, encode_advisor_frame(frame, max_width=self.settings.image_max_width)))
-            self._last_keyframe_at = now
+        self._recent_raw_frames.append((now, frame))
+        self._last_keyframe_at = now
 
         if (
             self.active_subgoal
@@ -807,31 +986,41 @@ class AdvisorCoordinator:
         ):
             self.active_subgoal = None
             self.subgoal_applied_at = None
+            self._pending_user_note = None
+            self._steps_since_subgoal_note = 0
+            self._subgoal_reminders_sent = 0
             return True
         return False
 
-    def observe_step_result(self, thought: str, action: list | None):
-        """Track local model thoughts, uncertainty/impasse cues, and compact action summaries."""
+    def observe_step_result(self, thought: str, action: list | None, *, frame: np.ndarray | None = None):
+        """Track local model thoughts, uncertainty/impasse/puzzle cues, and pin dialogue/thought frames."""
         if not self.enabled:
             return
         cleaned = (thought or "").strip()
         if cleaned:
-            recent_window = list(self._recent_thoughts)[-3:]
+            recent_window = list(self._streak_thoughts)[-3:]
             if recent_window and any(_text_similarity(cleaned, prev) >= 0.72 for prev in recent_window):
                 self._repeated_thoughts += 1
             else:
                 self._repeated_thoughts = 1
 
             # Detect longer A->B->C->A->B->C periodic loops over a 6-turn sliding window (>= 0.52).
-            periodic_window = list(self._recent_thoughts)[-6:]
+            periodic_window = list(self._streak_thoughts)[-6:]
             is_periodic_hit = bool(
                 periodic_window and any(_text_similarity(cleaned, prev) >= 0.52 for prev in periodic_window)
             )
             self._periodic_window.append(is_periodic_hit)
 
+            explicit_help_hits = match_explicit_help_signals(cleaned)
             uncertainty_hits = match_uncertainty_signals(cleaned)
             impasse_hits = match_impasse_signals(cleaned)
             regress_hits = match_loop_regress_signals(cleaned)
+            puzzle_hits = match_puzzle_signals(cleaned)
+            if explicit_help_hits:
+                self._explicit_help_requested = True
+                for hit in explicit_help_hits:
+                    if hit not in self._explicit_help_signals:
+                        self._explicit_help_signals.append(hit)
             if uncertainty_hits:
                 self._uncertainty_streak += 1
                 for hit in uncertainty_hits:
@@ -854,13 +1043,74 @@ class AdvisorCoordinator:
                 self._difficulty_signals.clear()
 
             self._regress_window.append(regress_hits)
+            self._puzzle_window.append(puzzle_hits)
+            now = self._clock()
             self._recent_thoughts.append(cleaned)
+            self._streak_thoughts.append(cleaned)
+            self._recent_thought_log.append((now, cleaned))
+
+            # If the agent clearly moved on to an unrelated topic after finishing staged guidance, reset backoff.
+            if (
+                not self.active_subgoal
+                and self._last_trigger_thought
+                and _text_similarity(cleaned, self._last_trigger_thought) < 0.25
+            ):
+                self._same_trigger_streak = 0
+
+            ref_frame = frame if frame is not None else self._latest_frame
+            if ref_frame is not None:
+                encoded_thought = encode_advisor_frame(ref_frame, max_width=self.settings.image_max_width)
+                self._latest_thought_frame = (now, encoded_thought, cleaned[:48])
+                # High-priority NPC dialogue / written-hint frames get their own protected buffer.
+                if _NEW_DIALOGUE_CLUE_RE.search(cleaned):
+                    if (now - self._last_dialogue_frame_at) >= 1.5:
+                        self._dialogue_keyframes.append((now, encoded_thought, cleaned[:48]))
+                        self._last_dialogue_frame_at = now
+                    if not self._last_trigger_thought or _text_similarity(cleaned, self._last_trigger_thought) < 0.65:
+                        self._last_clue_pinned_at = now
+                # Secondary generic clue / mechanism frames for slots 5 & 6 when no dialogue frame exists.
+                if _CLUE_FRAME_SIGNAL_RE.search(cleaned) and (now - self._last_clue_frame_at) >= 1.5:
+                    self._clue_keyframes.append((now, encoded_thought, cleaned[:48]))
+                    self._last_clue_frame_at = now
         if action:
             keys = sorted({k for _, ks in action for k in ks})
             dx = sum(m[0] for m, _ in action)
             dy = sum(m[1] for m, _ in action)
             summary = f"keys={keys or '[]'} mouse=({dx},{dy})"
             self._recent_actions.append(summary)
+
+    def _has_new_clue_since(self, since_ts: float | None) -> bool:
+        return bool(since_ts is not None and self._last_clue_pinned_at > since_ts)
+
+    def _effective_cooldown_seconds(self, candidate_reason: str) -> float:
+        base = self.settings.cooldown_seconds
+        if base <= 0 or self._same_trigger_streak <= 0:
+            return base
+        latest_thought = self._recent_thoughts[-1] if self._recent_thoughts else ""
+        similar_to_last = bool(
+            latest_thought
+            and self._last_trigger_thought
+            and _text_similarity(latest_thought, self._last_trigger_thought) >= 0.40
+        )
+        same_reason = (candidate_reason == self._last_trigger_reason)
+        if not (similar_to_last or same_reason or self.active_subgoal):
+            return base
+        # If the agent followed an active subgoal into a brand-new explicit impasse (e.g. "no interact prompt"),
+        # allow re-consulting at base cooldown so a dead-end directive is corrected quickly instead of backing off.
+        if (
+            self.active_subgoal
+            and not similar_to_last
+            and not same_reason
+            and (
+                candidate_reason in {"thought_difficulty", "loop_regression"}
+                or self._difficulty_streak >= 2
+            )
+        ):
+            return base
+        if self._has_new_clue_since(self._last_trigger_at):
+            return base
+        max_backoff = max(base * 4.0, 180.0)
+        return min(base * (2 ** min(self._same_trigger_streak, 3)), max_backoff)
 
     def should_trigger(self, *, manual_requested: bool = False) -> str | None:
         """Return a trigger reason string if the advisor should be consulted now, else None."""
@@ -875,32 +1125,89 @@ class AdvisorCoordinator:
             return self._pending_retry_reason
         if self._last_trigger_at is not None and (now - self._last_trigger_at) < self.settings.cooldown_seconds:
             return None
-        if self._uncertainty_streak >= self.settings.uncertainty_threshold:
-            return "thought_uncertainty"
-        if self._repeated_thoughts >= self.settings.thought_repeat_threshold:
-            return "repeated_thought"
-        if self._difficulty_streak >= self.settings.difficulty_threshold:
-            return "thought_difficulty"
-        regress_turns = sum(1 for hits in self._regress_window if hits)
-        if regress_turns >= 3:
-            return "loop_regression"
-        periodic_turns = sum(1 for hit in self._periodic_window if hit)
-        if periodic_turns >= 3:
-            return "periodic_loop"
-        return None
+
+        candidate: str | None = None
+        if self._explicit_help_requested:
+            candidate = "explicit_help_request"
+        elif self._uncertainty_streak >= self.settings.uncertainty_threshold:
+            candidate = "thought_uncertainty"
+        else:
+            puzzle_turns = sum(1 for hits in self._puzzle_window if hits)
+            new_dialogue_since_subgoal = self._has_new_clue_since(self.subgoal_applied_at)
+            # While an active staged subgoal is still being executed, do not re-trigger puzzle_task
+            # solely because the local model mentions puzzle keywords, unless a brand-new dialogue/hint
+            # arrived. When a brand-new dialogue/hint DOES arrive during a puzzle session, 1 puzzle
+            # thought suffices so fleeting NPC subtitles are not missed waiting for a 2nd thought.
+            if self.active_subgoal:
+                if new_dialogue_since_subgoal and puzzle_turns >= 1:
+                    candidate = "puzzle_task"
+            elif puzzle_turns >= self.settings.puzzle_threshold:
+                candidate = "puzzle_task"
+            elif (
+                self._last_trigger_reason == "puzzle_task"
+                and self._has_new_clue_since(self._last_trigger_at)
+                and puzzle_turns >= 1
+            ):
+                candidate = "puzzle_task"
+            if candidate is None:
+                if self._repeated_thoughts >= self.settings.thought_repeat_threshold:
+                    candidate = "repeated_thought"
+                elif self._difficulty_streak >= self.settings.difficulty_threshold:
+                    candidate = "thought_difficulty"
+                elif sum(1 for hits in self._regress_window if hits) >= 3:
+                    candidate = "loop_regression"
+                elif sum(1 for hit in self._periodic_window if hit) >= 3:
+                    candidate = "periodic_loop"
+
+        if candidate is None:
+            return None
+
+        if self._last_trigger_at is not None:
+            needed_cooldown = self._effective_cooldown_seconds(candidate)
+            if (now - self._last_trigger_at) < needed_cooldown:
+                return None
+        return candidate
 
     def mark_triggered(self, reason: str | None = None):
-        self._last_trigger_at = self._clock()
+        now = self._clock()
+        self._last_trigger_at = now
         retrying = self._pending_retry_reason is not None and reason == self._pending_retry_reason
         prev_retry_signals = self._pending_retry_signals
         self._retry_after = None
         self._pending_retry_reason = None
         self._pending_retry_signals = ()
 
-        if reason == "thought_uncertainty" and self._uncertainty_signals:
+        latest_thought = self._recent_thoughts[-1] if self._recent_thoughts else ""
+        if reason == "manual_hotkey":
+            self._same_trigger_streak = 0
+        elif not retrying and latest_thought:
+            if (
+                self._last_trigger_thought
+                and _text_similarity(latest_thought, self._last_trigger_thought) >= 0.40
+                and not self._has_new_clue_since(self.subgoal_applied_at)
+            ):
+                self._same_trigger_streak += 1
+            elif reason is not None and reason == self._last_trigger_reason and not self._has_new_clue_since(self.subgoal_applied_at):
+                self._same_trigger_streak += 1
+            else:
+                self._same_trigger_streak = 1
+            self._last_trigger_thought = latest_thought
+        if reason != "manual_hotkey":
+            self._last_trigger_reason = reason
+
+        if reason == "explicit_help_request" and self._explicit_help_signals:
+            self.last_trigger_signals = tuple(self._explicit_help_signals[:8])
+        elif reason == "thought_uncertainty" and self._uncertainty_signals:
             self.last_trigger_signals = tuple(self._uncertainty_signals[:8])
         elif reason == "thought_difficulty" and self._difficulty_signals:
             self.last_trigger_signals = tuple(self._difficulty_signals[:8])
+        elif reason == "puzzle_task" and any(self._puzzle_window):
+            uniq_p: list[str] = []
+            for hits in self._puzzle_window:
+                for h in hits:
+                    if h not in uniq_p:
+                        uniq_p.append(h)
+            self.last_trigger_signals = tuple(uniq_p[:8])
         elif reason == "loop_regression" and any(self._regress_window):
             uniq: list[str] = []
             for hits in self._regress_window:
@@ -928,49 +1235,203 @@ class AdvisorCoordinator:
         return backoff
 
     def prepare_request(self, reason: str) -> tuple[list[str], str]:
-        """Snapshot recent keyframes + context text on the coordinator thread before calling the API."""
-        images: list[str] = [b64 for _, b64 in self._keyframes]
-        if self._latest_frame is not None:
-            images.append(encode_advisor_frame(self._latest_frame, max_width=self.settings.image_max_width))
-        images = images[-self.settings.max_images :]
+        """Build up to max_images screenshots: [current, prev, ~1s ago, ~2s ago, dialogue/thought clue frames]."""
+        now = self._clock()
+        max_imgs = max(1, self.settings.max_images)
+        raw_list = list(self._recent_raw_frames)
+        selected: list[tuple[float, str, str]] = []  # (ts, b64, label)
+        picked_raw_idxs: set[int] = set()
 
-        thoughts_block = "\n".join(f"- {t}" for t in list(self._recent_thoughts)[-5:]) or "- (无)"
-        actions_block = ", ".join(list(self._recent_actions)[-6:]) or "(无)"
+        def pick_raw(idx: int, label: str) -> None:
+            if idx < 0 or idx >= len(raw_list) or idx in picked_raw_idxs or len(selected) >= max_imgs:
+                return
+            picked_raw_idxs.add(idx)
+            ts, img = raw_list[idx]
+            selected.append((ts, encode_advisor_frame(img, max_width=self.settings.image_max_width), label))
+
+        # Slot 1: current frame; Slot 2: previous frame; Slot 3: ~1s ago; Slot 4: ~2s ago.
+        if raw_list:
+            cur_idx = len(raw_list) - 1
+            cur_ts = raw_list[cur_idx][0]
+            pick_raw(cur_idx, "当前帧" if self.language != "en" else "current")
+            if cur_idx - 1 >= 0:
+                pick_raw(cur_idx - 1, "前一帧" if self.language != "en" else "prev")
+
+            def pick_nearest_offset(offset_s: float, label_zh: str, label_en: str) -> None:
+                if len(selected) >= max_imgs:
+                    return
+                target_ts = cur_ts - offset_s
+                best_idx = None
+                best_err = float("inf")
+                for i in range(len(raw_list)):
+                    if i in picked_raw_idxs:
+                        continue
+                    err = abs(raw_list[i][0] - target_ts)
+                    if err < best_err:
+                        best_err = err
+                        best_idx = i
+                if best_idx is not None:
+                    pick_raw(best_idx, label_zh if self.language != "en" else label_en)
+
+            pick_nearest_offset(1.0, "约1秒前", "~1s ago")
+            pick_nearest_offset(2.0, "约2秒前", "~2s ago")
+        elif self._latest_frame is not None:
+            selected.append((
+                now,
+                encode_advisor_frame(self._latest_frame, max_width=self.settings.image_max_width),
+                "当前帧" if self.language != "en" else "current",
+            ))
+
+        # Slots 5 & 6 (up to remaining max_imgs): prioritize protected NPC dialogue / hint frames FIRST
+        # so generic scene/wall thoughts never evict spoken puzzle subtitles, then fall back to clue frames.
+        extra_slots = max(0, max_imgs - len(selected))
+        if extra_slots > 0:
+            used_ts = [ts for ts, _, _ in selected]
+            clue_candidates: list[tuple[float, str, str]] = []
+            recent_dialogues = [
+                c for c in self._dialogue_keyframes
+                if (now - c[0]) <= 180.0 and all(abs(c[0] - u) >= 0.8 for u in used_ts)
+            ]
+            if recent_dialogues:
+                if len(recent_dialogues) == 1:
+                    clue_candidates.append((recent_dialogues[0][0], recent_dialogues[0][1], "对话/线索帧" if self.language != "en" else "dialogue/clue"))
+                else:
+                    # Prefer newest dialogue subtitle first, then earliest distinct dialogue subtitle.
+                    clue_candidates.append((recent_dialogues[-1][0], recent_dialogues[-1][1], "近期对话/线索帧" if self.language != "en" else "recent dialogue/clue"))
+                    clue_candidates.append((recent_dialogues[0][0], recent_dialogues[0][1], "早期对话/线索帧" if self.language != "en" else "earlier dialogue/clue"))
+
+            recent_clues = [
+                c for c in self._clue_keyframes
+                if (now - c[0]) <= 180.0 and all(abs(c[0] - u) >= 0.8 for u in used_ts)
+            ]
+            if recent_clues:
+                if len(recent_clues) == 1:
+                    clue_candidates.append((recent_clues[0][0], recent_clues[0][1], "对话/线索帧" if self.language != "en" else "dialogue/clue"))
+                else:
+                    clue_candidates.append((recent_clues[0][0], recent_clues[0][1], "早期对话/线索帧" if self.language != "en" else "earlier dialogue/clue"))
+                    clue_candidates.append((recent_clues[-1][0], recent_clues[-1][1], "近期对话/线索帧" if self.language != "en" else "recent dialogue/clue"))
+            if self._latest_thought_frame is not None and (now - self._latest_thought_frame[0]) <= 180.0:
+                clue_candidates.append((
+                    self._latest_thought_frame[0],
+                    self._latest_thought_frame[1],
+                    "触发思考帧" if self.language != "en" else "trigger thought frame",
+                ))
+
+            added_extra = 0
+            for ts, b64, lbl in clue_candidates:
+                if added_extra >= extra_slots:
+                    break
+                if any(abs(ts - u) < 0.8 for u in used_ts):
+                    continue
+                used_ts.append(ts)
+                selected.append((ts, b64, lbl))
+                added_extra += 1
+
+        images = [b64 for _, b64, _ in selected]
+        frame_timeline = []
+        for idx_f, (ts, _, lbl) in enumerate(selected, 1):
+            dt = max(0.0, now - ts)
+            dt_str = f"-{dt:.1f}s" if dt < 10.0 else f"-{int(round(dt))}s"
+            if idx_f == 1:
+                frame_timeline.append(f"图{idx_f}({lbl})" if self.language != "en" else f"img{idx_f}({lbl})")
+            else:
+                frame_timeline.append(f"图{idx_f}({lbl} {dt_str})" if self.language != "en" else f"img{idx_f}({lbl} {dt_str})")
+        timeline_str = "、".join(frame_timeline) if self.language != "en" else ", ".join(frame_timeline)
+
+        if self._recent_thought_log:
+            thought_lines = [
+                f"- [-{max(0, int(round(now - ts)))}s] {t}"
+                for ts, t in list(self._recent_thought_log)[-12:]
+            ]
+            thoughts_block = "\n".join(thought_lines)
+        else:
+            thoughts_block = "\n".join(f"- {t}" for t in list(self._recent_thoughts)[-12:]) or "- (无)"
+        actions_block = ", ".join(list(self._recent_actions)[-10:]) or "(无)"
 
         signals = self.last_trigger_signals
         if not signals:
-            if reason == "thought_uncertainty":
+            if reason == "explicit_help_request":
+                signals = tuple(self._explicit_help_signals[:8])
+            elif reason == "thought_uncertainty":
                 signals = tuple(self._uncertainty_signals[:8])
             elif reason == "thought_difficulty":
                 signals = tuple(self._difficulty_signals[:8])
+            elif reason == "puzzle_task":
+                uniq_p: list[str] = []
+                for hits in self._puzzle_window:
+                    for h in hits:
+                        if h not in uniq_p:
+                            uniq_p.append(h)
+                signals = tuple(uniq_p[:8])
 
         if self.language == "en":
             reason_desc = reason
             if signals:
                 reason_desc = f"{reason} (matched cues: {', '.join(signals)})"
+            extra_task_note = (
+                "\nPuzzle task detected: DO NOT suggest blind trial-and-error. Carefully read all subtitles, "
+                "NPC hints, objective text, environmental clues, and mechanism states across all labeled "
+                "screenshots (including earlier dialogue/clue frames). First check which switches/mechanisms "
+                "are already activated or changed in the latest frame to skip completed steps, NEVER tell "
+                "the agent to wait for dialogue/subtitles to finish, and lead subgoal with the single "
+                "immediate physical action to execute right now followed by concise numbered remaining steps. "
+                "If key clues are still missing, first guide the agent to inspect the area, check hints/NPCs, or scan."
+                if reason == "puzzle_task"
+                else ""
+            )
+            subgoal_stalled_note = (
+                "\n[Previous guidance stalled] The local model got stuck/repeated while executing the current "
+                "staged guidance (see recent thoughts below). DO NOT repeat the same target or instruction! "
+                "Check whether the previous target lacks an interaction highlight/prompt or is already activated, "
+                "and direct the agent to a different, visibly interactable next step."
+                if (
+                    self.active_subgoal
+                    and reason in {"repeated_thought", "thought_difficulty", "periodic_loop", "loop_regression", "explicit_help_request"}
+                )
+                else ""
+            )
             context_text = (
                 f"Game: {self.game_name}\n"
                 f"Trigger reason: {reason_desc}\n"
                 f"Main objective: {self.base_instruction}\n"
                 f"Current staged guidance: {self.active_subgoal or '(none)'}\n"
-                f"Recent local model thoughts:\n{thoughts_block}\n"
+                f"Extended recent local thoughts (oldest to latest):\n{thoughts_block}\n"
                 f"Recent local actions: {actions_block}\n"
-                f"Attached are {len(images)} chronological screenshots (oldest to latest). "
-                "Analyze the latest screen and return JSON guidance."
+                f"Attached {len(images)} screenshots in order: {timeline_str}. "
+                f"Analyze all frames and return JSON guidance.{extra_task_note}{subgoal_stalled_note}"
             )
         else:
             reason_desc = reason
             if signals:
                 reason_desc = f"{reason}（连续命中关键词：{'、'.join(signals)}）"
+            extra_task_note = (
+                "\n【解谜求解重点】当前检测到本地模型正在处理解谜/机关类任务，**严禁无依据地盲目试错（如随意按顺序乱试）**！"
+                "请逐张仔细阅读全部截图（结合当前/前1~2秒画面以及附加的对话/线索帧）中的对话字幕、NPC 提示、任务目标、界面说明与环境线索，"
+                "**先核对最新帧中哪些机关/装置有交互高亮描边或按键提示、哪些已亮灯/无高亮描边（已激活或不可交互），严禁让角色守在无高亮/无提示的装置前死等**；"
+                "**严禁写“等 NPC/角色说完”“等字幕结束”等等待指令**（建议送达时对话早已结束）。"
+                "请保持 subgoal 简短聚焦（建议 ≤ 130 字，避免长篇条件分支）：最开头直接写出此刻立刻要做的唯一具体动作（朝哪边走、对准哪个带高亮的目标、按什么键），后面最多用一句极简短话备注剩余顺序。"
+                "若现有截图中尚缺少关键线索，请先指引小模型观察周围环境、查看线索物、与附近角色交互或使用扫描功能获取完整提示，切勿盲目乱按。"
+                if reason == "puzzle_task"
+                else ""
+            )
+            subgoal_stalled_note = (
+                "\n【上条指引执行受阻】本地模型在执行当前阶段指引时连续卡死或复读相同困境（详见下方历史思考），**切勿原样重复旧指引**！"
+                "请立即检查旧指引指向的目标是否已经激活、没有高亮描边、或靠近后根本不弹出交互提示，直接改为指向当前画面中明确可交互/有高亮的下一个具体目标或替代路线。"
+                if (
+                    self.active_subgoal
+                    and reason in {"repeated_thought", "thought_difficulty", "periodic_loop", "loop_regression", "explicit_help_request"}
+                )
+                else ""
+            )
             context_text = (
                 f"游戏：{self.game_name}\n"
                 f"触发原因：{reason_desc}\n"
                 f"主任务目标：{self.base_instruction}\n"
                 f"当前阶段指引：{self.active_subgoal or '（无）'}\n"
-                f"本地小模型最近思考：\n{thoughts_block}\n"
+                f"本地小模型较长历史思考（从旧到新，含时间偏移）：\n{thoughts_block}\n"
                 f"本地小模型最近动作：{actions_block}\n"
-                f"附带按时间从旧到新排列的 {len(images)} 张游戏截图（最后一张为最新画面）。"
-                "请分析最新画面并严格按 JSON 输出阶段性脱困指引。"
+                f"附带 {len(images)} 张游戏截图，顺序为：{timeline_str}。"
+                f"请综合全部截图与历史思考分析，并严格按 JSON 输出阶段性指引。{extra_task_note}{subgoal_stalled_note}"
             )
         return images, context_text
 
@@ -986,12 +1447,26 @@ class AdvisorCoordinator:
         """Apply parsed advice; return (instruction_changed, new_instruction)."""
         prev = self.current_instruction
         now = self._clock()
+        # Anchor cooldown from when the advice is actually applied (not request start),
+        # so long cloud inference latencies (20-70s) never burn up the local execution window.
+        self._last_trigger_at = now
         if advice.resume_main_goal or not advice.subgoal:
             self.active_subgoal = None
             self.subgoal_applied_at = None
+            self._pending_user_note = None
+            self._steps_since_subgoal_note = 0
+            self._subgoal_reminders_sent = 0
+            self._same_trigger_streak = 0
+            self._last_applied_subgoal = ""
         else:
+            if self._last_applied_subgoal and _text_similarity(advice.subgoal, self._last_applied_subgoal) >= 0.65:
+                self._same_trigger_streak = max(self._same_trigger_streak, 1) + 1
             self.active_subgoal = advice.subgoal
             self.subgoal_applied_at = now
+            self._last_applied_subgoal = advice.subgoal
+            self._pending_user_note = self._format_user_note(advice.subgoal, is_reminder=False)
+            self._steps_since_subgoal_note = 0
+            self._subgoal_reminders_sent = 0
         self._clear_streaks()
         self._clear_retry_state()
         new_inst = self.current_instruction

@@ -245,7 +245,7 @@ class ModelClient:
             raise RuntimeError(f"Server reset failed: {exc}") from exc
 
 
-    def complete(self, messages: list, model=None, *, observation_index=None) -> str:
+    def complete(self, messages: list, model=None, *, observation_index=None, force_thinking: bool = False) -> str:
         from time import perf_counter, time as wall_time
 
         self.last_reasoning_context = None
@@ -259,6 +259,8 @@ class ModelClient:
         headers = {"Content-Type": "application/json", **self._authorization()}
         if self.reasoning_history:
             payload["include_reasoning_context"] = True
+            if force_thinking:
+                payload["force_thinking"] = True
             if observation_index is not None:
                 # The server keeps this field in its history, so logged
                 # reasoning rounds can be matched to locally saved frames.

@@ -53,7 +53,7 @@ DEFAULT_JPEG_QUALITY = 90
 
 
 def infer_action(model_client, frame, instruction, system_message,
-                 observation_index, process_frame, parse_output, *, user_note=None):
+                 observation_index, process_frame, parse_output, *, user_note=None, force_thinking=False):
     """Return an action and its log record; only the caller writes the log."""
     started = time.perf_counter()
     record = {"observation_index": observation_index, "instruction": instruction,
@@ -63,6 +63,8 @@ def infer_action(model_client, frame, instruction, system_message,
               "inference_started_at_unix": time.time()}
     if user_note:
         record["user_note"] = user_note
+    if force_thinking:
+        record["force_thinking_requested"] = True
     phase = "preprocess"
     try:
         image_url = None
@@ -87,7 +89,18 @@ def infer_action(model_client, frame, instruction, system_message,
         record.update(request_started_at_unix=time.time(),
                       request_started_monotonic=time.perf_counter())
         try:
-            output = model_client.complete([system_message, {"role": "user", "content": content}], observation_index=observation_index)
+            req_messages = [system_message, {"role": "user", "content": content}]
+            if force_thinking:
+                try:
+                    output = model_client.complete(
+                        req_messages,
+                        observation_index=observation_index,
+                        force_thinking=True,
+                    )
+                except TypeError:
+                    output = model_client.complete(req_messages, observation_index=observation_index)
+            else:
+                output = model_client.complete(req_messages, observation_index=observation_index)
         finally:
             # Stamp in the worker, before history parsing or coordinator waits.
             record.update(response_received_at_unix=time.time(),
