@@ -141,17 +141,24 @@ class _PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
 
 
 class _Win32PdhVramSampler:
-    """Fast persistent Windows PDH sampler for ``\\GPU Process Memory(*)\\Dedicated Usage``.
+    """Fast persistent Windows PDH sampler for per-process GPU Dedicated/Local/Shared memory.
 
     On Windows WDDM, ``nvidia-smi --query-compute-apps`` returns ``[N/A]`` for
-    per-process VRAM; Task Manager reads the PDH ``GPU Process Memory`` counter
-    instead. Keeping the PDH query open makes each sample take only a few ms.
+    per-process VRAM; Task Manager reads the PDH ``GPU Process Memory`` counters
+    instead. Collecting ``Dedicated Usage``, ``Local Usage``, and ``Shared Usage``
+    in one persistent query takes only a few ms and lets us detect real WDDM
+    VRAM eviction (``dedicated > local``) and Shared GPU Memory spillover without
+    false-triggering on constant pinned host allocations (e.g. ``PINNED_EMBED_OFFLOAD``).
     """
 
     def __init__(self) -> None:
         self._pdh = None
         self._query = wintypes.HANDLE()
-        self._counter = wintypes.HANDLE()
+        self._counter_dedicated = wintypes.HANDLE()
+        self._counter_local = wintypes.HANDLE()
+        self._counter_shared = wintypes.HANDLE()
+        self._has_local = False
+        self._has_shared = False
         self._ready = False
         self._failed = False
 
@@ -182,56 +189,77 @@ class _Win32PdhVramSampler:
             pdh.PdhCloseQuery.restype = wintypes.DWORD
 
             q = wintypes.HANDLE()
-            c = wintypes.HANDLE()
+            c_ded = wintypes.HANDLE()
             if pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
                 self._failed = True
                 return False
-            if pdh.PdhAddEnglishCounterW(q, r"\GPU Process Memory(*)\Dedicated Usage", 0, ctypes.byref(c)) != 0:
+            if pdh.PdhAddEnglishCounterW(q, r"\GPU Process Memory(*)\Dedicated Usage", 0, ctypes.byref(c_ded)) != 0:
                 pdh.PdhCloseQuery(q)
                 self._failed = True
                 return False
+            c_loc = wintypes.HANDLE()
+            c_shr = wintypes.HANDLE()
+            has_loc = pdh.PdhAddEnglishCounterW(q, r"\GPU Process Memory(*)\Local Usage", 0, ctypes.byref(c_loc)) == 0
+            has_shr = pdh.PdhAddEnglishCounterW(q, r"\GPU Process Memory(*)\Shared Usage", 0, ctypes.byref(c_shr)) == 0
             self._pdh = pdh
             self._query = q
-            self._counter = c
+            self._counter_dedicated = c_ded
+            self._counter_local = c_loc
+            self._counter_shared = c_shr
+            self._has_local = has_loc
+            self._has_shared = has_shr
             self._ready = True
             return True
         except Exception:
             self._failed = True
             return False
 
-    def sample(self) -> dict[int, float]:
-        if not self._ensure_open() or self._pdh is None:
+    def _read_counter_by_pid(self, counter: wintypes.HANDLE) -> dict[int, float]:
+        if self._pdh is None:
             return {}
+        buf_size = wintypes.DWORD(0)
+        item_count = wintypes.DWORD(0)
+        ret = self._pdh.PdhGetFormattedCounterArrayW(
+            counter, _PDH_FMT_LARGE, ctypes.byref(buf_size), ctypes.byref(item_count), None,
+        )
+        if ret != _PDH_MORE_DATA or buf_size.value == 0:
+            return {}
+        buf = ctypes.create_string_buffer(buf_size.value)
+        ret = self._pdh.PdhGetFormattedCounterArrayW(
+            counter, _PDH_FMT_LARGE, ctypes.byref(buf_size), ctypes.byref(item_count), buf,
+        )
+        if ret != 0:
+            return {}
+        items = ctypes.cast(buf, ctypes.POINTER(_PDH_FMT_COUNTERVALUE_ITEM_W))
+        by_pid: dict[int, float] = {}
+        for i in range(item_count.value):
+            val = items[i].FmtValue.largeValue
+            if val <= 0:
+                continue
+            name = items[i].szName or ""
+            m = _PID_RE.search(name)
+            if m:
+                pid = int(m.group(1))
+                by_pid[pid] = by_pid.get(pid, 0.0) + (val / (1024.0 * 1024.0))
+        return by_pid
+
+    def sample_detailed(self) -> tuple[dict[int, float], dict[int, float], dict[int, float]]:
+        """Return ``(dedicated_mb_by_pid, local_mb_by_pid, shared_mb_by_pid)``."""
+        if not self._ensure_open() or self._pdh is None:
+            return {}, {}, {}
         try:
             if self._pdh.PdhCollectQueryData(self._query) != 0:
-                return {}
-            buf_size = wintypes.DWORD(0)
-            item_count = wintypes.DWORD(0)
-            ret = self._pdh.PdhGetFormattedCounterArrayW(
-                self._counter, _PDH_FMT_LARGE, ctypes.byref(buf_size), ctypes.byref(item_count), None,
-            )
-            if ret != _PDH_MORE_DATA or buf_size.value == 0:
-                return {}
-            buf = ctypes.create_string_buffer(buf_size.value)
-            ret = self._pdh.PdhGetFormattedCounterArrayW(
-                self._counter, _PDH_FMT_LARGE, ctypes.byref(buf_size), ctypes.byref(item_count), buf,
-            )
-            if ret != 0:
-                return {}
-            items = ctypes.cast(buf, ctypes.POINTER(_PDH_FMT_COUNTERVALUE_ITEM_W))
-            by_pid: dict[int, float] = {}
-            for i in range(item_count.value):
-                val = items[i].FmtValue.largeValue
-                if val <= 0:
-                    continue
-                name = items[i].szName or ""
-                m = _PID_RE.search(name)
-                if m:
-                    pid = int(m.group(1))
-                    by_pid[pid] = by_pid.get(pid, 0.0) + (val / (1024.0 * 1024.0))
-            return by_pid
+                return {}, {}, {}
+            dedicated = self._read_counter_by_pid(self._counter_dedicated)
+            local = self._read_counter_by_pid(self._counter_local) if self._has_local else {}
+            shared = self._read_counter_by_pid(self._counter_shared) if self._has_shared else {}
+            return dedicated, local, shared
         except Exception:
-            return {}
+            return {}, {}, {}
+
+    def sample(self) -> dict[int, float]:
+        dedicated, _, _ = self.sample_detailed()
+        return dedicated
 
     def close(self) -> None:
         if self._ready and self._pdh is not None:
@@ -266,8 +294,10 @@ def _aggregate_process_tree(
     root_pids: list[int],
     *,
     vram_by_pid: dict[int, float] | None = None,
+    local_vram_by_pid: dict[int, float] | None = None,
+    shared_vram_by_pid: dict[int, float] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate RSS memory, dedicated VRAM, and process count across ``root_pids`` and their descendants."""
+    """Aggregate RSS memory, dedicated/local/shared VRAM, and process count across ``root_pids`` and their descendants."""
     all_pids: list[int] = []
     seen: set[int] = set()
     root_name: str | None = None
@@ -297,6 +327,12 @@ def _aggregate_process_tree(
     vram_mb: float | None = None
     if vram_by_pid is not None and all_pids:
         vram_mb = round(sum(float(vram_by_pid.get(pid, 0.0)) for pid in all_pids), 1)
+    local_vram_mb: float | None = None
+    if local_vram_by_pid is not None and all_pids and any(pid in local_vram_by_pid for pid in all_pids):
+        local_vram_mb = round(sum(float(local_vram_by_pid.get(pid, 0.0)) for pid in all_pids), 1)
+    shared_vram_mb: float | None = None
+    if shared_vram_by_pid is not None and all_pids:
+        shared_vram_mb = round(sum(float(shared_vram_by_pid.get(pid, 0.0)) for pid in all_pids), 1)
 
     return {
         "running": bool(all_pids),
@@ -306,6 +342,8 @@ def _aggregate_process_tree(
         "count": len(all_pids),
         "memory_mb": round(total_rss / (1024 * 1024), 1),
         "vram_mb": vram_mb,
+        "local_vram_mb": local_vram_mb,
+        "shared_vram_mb": shared_vram_mb,
     }
 
 
@@ -328,6 +366,8 @@ def inspect_game_process(
     *,
     client_elevated: bool | None = None,
     vram_by_pid: dict[int, float] | None = None,
+    local_vram_by_pid: dict[int, float] | None = None,
+    shared_vram_by_pid: dict[int, float] | None = None,
 ) -> dict[str, Any]:
     """Check whether the configured target game executable is running on this machine."""
     self_elev = is_current_process_elevated() if client_elevated is None else bool(client_elevated)
@@ -340,6 +380,8 @@ def inspect_game_process(
             "pids": [],
             "memory_mb": 0.0,
             "vram_mb": None,
+            "local_vram_mb": None,
+            "shared_vram_mb": None,
             "count": 0,
             "elevated": None,
             "privilege_mismatch": False,
@@ -368,6 +410,12 @@ def inspect_game_process(
     vram_mb: float | None = None
     if pids and vram_by_pid is not None:
         vram_mb = round(sum(float(vram_by_pid.get(pid, 0.0)) for pid in pids), 1)
+    local_vram_mb: float | None = None
+    if pids and local_vram_by_pid is not None and any(pid in local_vram_by_pid for pid in pids):
+        local_vram_mb = round(sum(float(local_vram_by_pid.get(pid, 0.0)) for pid in pids), 1)
+    shared_vram_mb: float | None = None
+    if pids and shared_vram_by_pid is not None:
+        shared_vram_mb = round(sum(float(shared_vram_by_pid.get(pid, 0.0)) for pid in pids), 1)
     return {
         "name": name,
         "running": bool(pids),
@@ -375,6 +423,8 @@ def inspect_game_process(
         "pids": pids,
         "memory_mb": round(total_rss / (1024 * 1024), 1),
         "vram_mb": vram_mb,
+        "local_vram_mb": local_vram_mb,
+        "shared_vram_mb": shared_vram_mb,
         "count": len(pids),
         "elevated": game_elevated,
         "privilege_mismatch": bool(game_elevated is True and not self_elev),
@@ -385,9 +435,11 @@ def inspect_server_process(
     model_api_url: str | None,
     *,
     vram_by_pid: dict[int, float] | None = None,
+    local_vram_by_pid: dict[int, float] | None = None,
+    shared_vram_by_pid: dict[int, float] | None = None,
     listening_pids_fn=find_listening_pids,
 ) -> dict[str, Any]:
-    """Inspect local model server RAM and dedicated VRAM by matching its listening TCP port."""
+    """Inspect local model server RAM and dedicated/local/shared VRAM by matching its listening TCP port."""
     host, port = _url_host_port(model_api_url, 8003)
     if not port:
         return {
@@ -400,6 +452,8 @@ def inspect_server_process(
             "count": 0,
             "memory_mb": 0.0,
             "vram_mb": None,
+            "local_vram_mb": None,
+            "shared_vram_mb": None,
         }
     is_local = _is_loopback(host) or host in ("", "0.0.0.0", "::")
     if not is_local:
@@ -413,9 +467,16 @@ def inspect_server_process(
             "count": 0,
             "memory_mb": None,
             "vram_mb": None,
+            "local_vram_mb": None,
+            "shared_vram_mb": None,
         }
     root_pids = listening_pids_fn(port)
-    agg = _aggregate_process_tree(root_pids, vram_by_pid=vram_by_pid)
+    agg = _aggregate_process_tree(
+        root_pids,
+        vram_by_pid=vram_by_pid,
+        local_vram_by_pid=local_vram_by_pid,
+        shared_vram_by_pid=shared_vram_by_pid,
+    )
     return {
         "local": True,
         "port": port,
@@ -496,6 +557,160 @@ def inspect_browser_cdp(
     }
 
 
+_SYSTEM_VRAM_IGNORE = frozenset({"dwm.exe", "csrss.exe", "system", "registry", "idle", "memory compression"})
+
+
+def _resolve_process_name(pid: int) -> str | None:
+    try:
+        return psutil.Process(int(pid)).name()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
+        return None
+
+
+def detect_wddm_vram_paging(
+    *,
+    gpus: list[dict[str, Any]],
+    server_proc: dict[str, Any] | None,
+    game_proc: dict[str, Any] | None,
+    browser_cdp: dict[str, Any] | None = None,
+    dedicated_by_pid: dict[int, float] | None = None,
+    local_by_pid: dict[int, float] | None = None,
+    server_shared_baseline_mb: float | None = None,
+    process_name_fn=_resolve_process_name,
+) -> dict[str, Any]:
+    """Detect Windows WDDM VRAM eviction / shared-memory spillover without false alarms on pinned offload.
+
+    Pinned host tables (``PINNED_EMBED_OFFLOAD`` / ``PINNED_VIT_OFFLOAD``) hold a constant
+    ``Shared Usage`` baseline on the server process. We therefore classify paging via:
+      1. Confirmed eviction: ``dedicated_mb - local_mb >= 128 MiB`` on the server or game.
+      2. Confirmed spillover: while GPU VRAM is tight (>=88% or <=1.5 GiB free), server
+         ``shared_vram_mb`` jumps ``>=256 MiB`` above its per-PID baseline, or game
+         ``shared_vram_mb >= 512 MiB``.
+      3. High pressure (pre-paging): GPU VRAM ``>=92.5%`` or free VRAM ``<=1024 MiB``.
+    """
+    primary_gpu: dict[str, Any] | None = None
+    for g in gpus or []:
+        if primary_gpu is None or (g.get("memory_percent") or 0.0) > (primary_gpu.get("memory_percent") or 0.0):
+            primary_gpu = g
+
+    gpu_used_mb = primary_gpu.get("memory_used_mb") if primary_gpu else None
+    gpu_total_mb = primary_gpu.get("memory_total_mb") if primary_gpu else None
+    gpu_pct = primary_gpu.get("memory_percent") if primary_gpu else None
+    gpu_free_mb = (
+        round(max(0.0, float(gpu_total_mb) - float(gpu_used_mb)), 1)
+        if (gpu_used_mb is not None and gpu_total_mb is not None)
+        else None
+    )
+
+    srv = server_proc or {}
+    game = game_proc or {}
+    srv_ded = srv.get("vram_mb") if srv.get("running") and srv.get("local") is not False else None
+    srv_loc = srv.get("local_vram_mb") if srv.get("running") and srv.get("local") is not False else None
+    srv_shr = srv.get("shared_vram_mb") if srv.get("running") and srv.get("local") is not False else None
+
+    game_ded = game.get("vram_mb") if game.get("running") else None
+    game_loc = game.get("local_vram_mb") if game.get("running") else None
+    game_shr = game.get("shared_vram_mb") if game.get("running") else None
+
+    srv_evicted = (
+        round(max(0.0, float(srv_ded) - float(srv_loc)), 1)
+        if (srv_ded is not None and srv_loc is not None and float(srv_loc) > 0.0)
+        else 0.0
+    )
+    game_evicted = (
+        round(max(0.0, float(game_ded) - float(game_loc)), 1)
+        if (game_ded is not None and game_loc is not None and float(game_loc) > 0.0)
+        else 0.0
+    )
+    srv_shr_delta = (
+        round(max(0.0, float(srv_shr) - float(server_shared_baseline_mb)), 1)
+        if (srv_shr is not None and server_shared_baseline_mb is not None)
+        else 0.0
+    )
+
+    vram_tight = bool(
+        (gpu_pct is not None and float(gpu_pct) >= 88.0)
+        or (gpu_free_mb is not None and float(gpu_free_mb) <= 1536.0)
+    )
+    vram_critical = bool(
+        (gpu_pct is not None and float(gpu_pct) >= 92.5)
+        or (gpu_free_mb is not None and float(gpu_free_mb) <= 1024.0)
+    )
+
+    reasons: list[str] = []
+    paging = False
+    if srv_evicted >= 128.0:
+        paging = True
+        reasons.append(f"推理服务显存换出约 {srv_evicted:.0f} MB")
+    if game_evicted >= 128.0:
+        paging = True
+        reasons.append(f"游戏进程显存换出约 {game_evicted:.0f} MB")
+    if vram_tight and srv_shr_delta >= 256.0:
+        paging = True
+        reasons.append(f"推理服务共享显存突增 +{srv_shr_delta:.0f} MB")
+    if vram_tight and game_shr is not None and float(game_shr) >= 512.0:
+        paging = True
+        reasons.append(f"游戏共享显存已占 {float(game_shr):.0f} MB")
+
+    if paging:
+        level = "paging"
+    elif vram_critical:
+        level = "pressure"
+        if gpu_pct is not None and gpu_free_mb is not None:
+            reasons.append(f"显存占用 {float(gpu_pct):.1f}%（仅剩 {gpu_free_mb:.0f} MB），极易触发 WDDM 换页降速")
+        else:
+            reasons.append("显卡可用显存不足 1 GB，极易触发 WDDM 换页降速")
+    else:
+        level = "ok"
+
+    top_other: list[dict[str, Any]] = []
+    if level != "ok" and dedicated_by_pid:
+        exclude_pids: set[int] = set()
+        for src in (srv, game, browser_cdp or {}):
+            for p in src.get("pids") or []:
+                exclude_pids.add(int(p))
+        cap_mb = float(gpu_total_mb) * 1.05 if (gpu_total_mb is not None and float(gpu_total_mb) > 0) else 65536.0
+        candidates: list[tuple[float, int]] = []
+        for pid, ded_mb in dedicated_by_pid.items():
+            if int(pid) in exclude_pids:
+                continue
+            eff_mb = float(ded_mb)
+            if local_by_pid and pid in local_by_pid and float(local_by_pid[pid]) > 0:
+                eff_mb = min(eff_mb, float(local_by_pid[pid]))
+            if eff_mb < 256.0 or eff_mb > cap_mb:
+                continue
+            candidates.append((eff_mb, int(pid)))
+        candidates.sort(reverse=True)
+        for mb, pid in candidates:
+            pname = process_name_fn(pid)
+            if not pname or pname.strip().lower() in _SYSTEM_VRAM_IGNORE:
+                continue
+            top_other.append({"name": pname, "pid": pid, "vram_mb": round(mb, 1)})
+            if len(top_other) >= 3:
+                break
+
+    return {
+        "active": level != "ok",
+        "level": level,
+        "reasons": reasons,
+        "gpu_used_mb": gpu_used_mb,
+        "gpu_total_mb": gpu_total_mb,
+        "gpu_free_mb": gpu_free_mb,
+        "gpu_percent": gpu_pct,
+        "server_dedicated_mb": srv_ded,
+        "server_local_mb": srv_loc,
+        "server_evicted_mb": srv_evicted,
+        "server_shared_mb": srv_shr,
+        "server_shared_baseline_mb": round(float(server_shared_baseline_mb), 1) if server_shared_baseline_mb is not None else None,
+        "server_shared_delta_mb": srv_shr_delta,
+        "game_dedicated_mb": game_ded,
+        "game_local_mb": game_loc,
+        "game_evicted_mb": game_evicted,
+        "game_shared_mb": game_shr,
+        "top_other_consumers": top_other,
+    }
+
+
 class SystemMonitor:
     """Low-overhead background sampler for local CPU, RAM, NVIDIA GPU, per-process VRAM, and target status."""
 
@@ -525,6 +740,8 @@ class SystemMonitor:
         self._nvidia_disabled = self._nvidia_smi_path is None
         self._pdh_vram = _Win32PdhVramSampler() if sys.platform == "win32" else None
         self._client_elevated = is_current_process_elevated()
+        self._server_shared_baseline_pid: int | None = None
+        self._server_shared_baseline_mb: float | None = None
         # Prime psutil cpu_percent so first real sample is meaningful.
         psutil.cpu_percent(interval=None)
 
@@ -576,16 +793,41 @@ class SystemMonitor:
         """Request an immediate sample without waiting for the next polling interval."""
         self._wake.set()
 
-    def _sample_process_vram(self) -> dict[int, float] | None:
+    def _sample_process_vram_detailed(
+        self,
+    ) -> tuple[dict[int, float] | None, dict[int, float] | None, dict[int, float] | None]:
         if self._pdh_vram is not None:
-            data = self._pdh_vram.sample()
-            if data:
-                return data
+            dedicated, local, shared = self._pdh_vram.sample_detailed()
+            if dedicated or local or shared:
+                return dedicated, local, shared
         if not self._nvidia_disabled:
             data = query_nvidia_process_vram(self._nvidia_smi_path)
             if data:
-                return data
-        return {} if (self._pdh_vram is not None or not self._nvidia_disabled) else None
+                return data, None, None
+        if self._pdh_vram is not None or not self._nvidia_disabled:
+            return {}, None, None
+        return None, None, None
+
+    def _sample_process_vram(self) -> dict[int, float] | None:
+        dedicated, _, _ = self._sample_process_vram_detailed()
+        return dedicated
+
+    def _update_server_shared_baseline(self, server_proc: dict[str, Any]) -> float | None:
+        if not server_proc.get("running") or server_proc.get("local") is False:
+            self._server_shared_baseline_pid = None
+            self._server_shared_baseline_mb = None
+            return None
+        pid = server_proc.get("pid")
+        shr = server_proc.get("shared_vram_mb")
+        ded = server_proc.get("vram_mb")
+        if pid != self._server_shared_baseline_pid:
+            self._server_shared_baseline_pid = pid
+            self._server_shared_baseline_mb = float(shr) if (shr is not None and (ded is None or float(ded) >= 512.0)) else None
+        elif shr is not None and (ded is None or float(ded) >= 512.0):
+            val = float(shr)
+            if self._server_shared_baseline_mb is None or val < self._server_shared_baseline_mb:
+                self._server_shared_baseline_mb = val
+        return self._server_shared_baseline_mb
 
     def sample_once(self) -> dict[str, Any]:
         with self._lock:
@@ -601,9 +843,14 @@ class SystemMonitor:
         gpus: list[dict[str, Any]] = []
         if not self._nvidia_disabled:
             gpu_ok, gpus = query_nvidia_gpus(self._nvidia_smi_path)
-        vram_by_pid = self._sample_process_vram()
+        vram_by_pid, local_vram_by_pid, shared_vram_by_pid = self._sample_process_vram_detailed()
 
-        server_proc = inspect_server_process(model_api_url, vram_by_pid=vram_by_pid)
+        server_proc = inspect_server_process(
+            model_api_url,
+            vram_by_pid=vram_by_pid,
+            local_vram_by_pid=local_vram_by_pid,
+            shared_vram_by_pid=shared_vram_by_pid,
+        )
         if platform == "browser":
             browser_cdp = inspect_browser_cdp(
                 cdp_url,
@@ -617,7 +864,20 @@ class SystemMonitor:
                 target_proc,
                 client_elevated=self._client_elevated,
                 vram_by_pid=vram_by_pid,
+                local_vram_by_pid=local_vram_by_pid,
+                shared_vram_by_pid=shared_vram_by_pid,
             )
+
+        srv_shr_base = self._update_server_shared_baseline(server_proc)
+        wddm_paging = detect_wddm_vram_paging(
+            gpus=gpus,
+            server_proc=server_proc,
+            game_proc=game_proc,
+            browser_cdp=browser_cdp,
+            dedicated_by_pid=vram_by_pid,
+            local_by_pid=local_vram_by_pid,
+            server_shared_baseline_mb=srv_shr_base,
+        )
 
         payload = {
             "platform": platform,
@@ -632,6 +892,7 @@ class SystemMonitor:
             "game_process": game_proc,
             "server_process": server_proc,
             "browser_cdp": browser_cdp,
+            "wddm_paging": wddm_paging,
             "interval_seconds": self._interval,
             "sampled_at": round(time.time(), 3),
         }

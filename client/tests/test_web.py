@@ -25,7 +25,12 @@ from lumine2_client.web.controller import (
     WebSessionController,
     WebSessionError,
 )
-from lumine2_client.web.monitors import ServerHealthMonitor, SystemMonitor, parse_server_health
+from lumine2_client.web.monitors import (
+    ServerHealthMonitor,
+    SystemMonitor,
+    detect_wddm_vram_paging,
+    parse_server_health,
+)
 from lumine2_client.web.server import LumineWebHTTPServer
 from lumine2_client.web.telemetry import TelemetryHub
 
@@ -273,6 +278,72 @@ class TestTelemetryAndMonitors(unittest.TestCase):
         self.assertEqual(sample["interval_seconds"], 5.0)
         self.assertFalse(sample["game_process"]["running"])
         self.assertFalse(sample["game_process"]["privilege_mismatch"])
+        self.assertIn("wddm_paging", sample)
+        self.assertIn(sample["wddm_paging"]["level"], ("ok", "pressure", "paging"))
+
+    def test_detect_wddm_vram_paging_levels_and_background_consumers(self):
+        # 1. Normal operation with PINNED_EMBED_OFFLOAD + PINNED_VIT_OFFLOAD constant shared baseline -> OK (no false alarm)
+        ok_res = detect_wddm_vram_paging(
+            gpus=[{"index": 0, "memory_used_mb": 12200.0, "memory_total_mb": 16303.0, "memory_percent": 74.8}],
+            server_proc={
+                "local": True, "running": True, "pid": 100, "pids": [100],
+                "vram_mb": 7700.0, "local_vram_mb": 7700.0, "shared_vram_mb": 1652.0,
+            },
+            game_proc={
+                "running": True, "pid": 200, "pids": [200],
+                "vram_mb": 4400.0, "local_vram_mb": 4400.0, "shared_vram_mb": 156.0,
+            },
+            server_shared_baseline_mb=1650.0,
+        )
+        self.assertFalse(ok_res["active"])
+        self.assertEqual(ok_res["level"], "ok")
+        self.assertEqual(ok_res["reasons"], [])
+
+        # 2. High VRAM pressure (>=92.5% / <1024 MB free) without confirmed eviction -> pressure + top other consumers
+        fake_names = {100: "python.exe", 200: "Endfield.exe", 300: "GameViewerServer.exe", 1092: "dwm.exe", 400: "chrome.exe"}
+        pres_res = detect_wddm_vram_paging(
+            gpus=[{"index": 0, "memory_used_mb": 15450.0, "memory_total_mb": 16303.0, "memory_percent": 94.8}],
+            server_proc={
+                "local": True, "running": True, "pid": 100, "pids": [100],
+                "vram_mb": 7700.0, "local_vram_mb": 7700.0, "shared_vram_mb": 1660.0,
+            },
+            game_proc={
+                "running": True, "pid": 200, "pids": [200],
+                "vram_mb": 5600.0, "local_vram_mb": 5600.0, "shared_vram_mb": 180.0,
+            },
+            dedicated_by_pid={100: 7700.0, 200: 5600.0, 300: 1780.3, 1092: 69622.7, 400: 420.0},
+            local_by_pid={100: 7700.0, 200: 5600.0, 1092: 1416.8},
+            server_shared_baseline_mb=1650.0,
+            process_name_fn=lambda pid: fake_names.get(pid),
+        )
+        self.assertTrue(pres_res["active"])
+        self.assertEqual(pres_res["level"], "pressure")
+        self.assertEqual([c["name"] for c in pres_res["top_other_consumers"]], ["GameViewerServer.exe", "chrome.exe"])
+
+        # 3. Confirmed WDDM eviction (dedicated - local >= 128 MB) -> paging
+        evict_res = detect_wddm_vram_paging(
+            gpus=[{"index": 0, "memory_used_mb": 15600.0, "memory_total_mb": 16303.0, "memory_percent": 95.7}],
+            server_proc={
+                "local": True, "running": True, "pid": 100, "pids": [100],
+                "vram_mb": 7700.0, "local_vram_mb": 7150.0, "shared_vram_mb": 2150.0,
+            },
+            game_proc={
+                "running": True, "pid": 200, "pids": [200],
+                "vram_mb": 5800.0, "local_vram_mb": 5800.0, "shared_vram_mb": 620.0,
+            },
+            server_shared_baseline_mb=1650.0,
+        )
+        self.assertTrue(evict_res["active"])
+        self.assertEqual(evict_res["level"], "paging")
+        self.assertEqual(evict_res["server_evicted_mb"], 550.0)
+        self.assertEqual(evict_res["server_shared_delta_mb"], 500.0)
+        self.assertGreaterEqual(len(evict_res["reasons"]), 3)
+
+        # 4. UI HTML contains WDDM paging warning banner and handler
+        ui_html = (Path(__file__).resolve().parents[1] / "lumine2_client" / "web" / "ui.html").read_text(encoding="utf-8")
+        self.assertIn('id="wddmPagingBanner"', ui_html)
+        self.assertIn("updateWddmPagingBanner", ui_html)
+        self.assertIn("dismissWddmPagingBanner", ui_html)
 
     def test_monitor_default_intervals_and_wakeup(self):
         hub = TelemetryHub()

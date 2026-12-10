@@ -1150,6 +1150,13 @@
         <span id="privBannerText" class="ef-read"></span>
       </div>
     </div>
+    <div id="wddmPagingBanner" class="ef-notice" role="alert">
+      <div class="notice-main">
+        <span id="wddmPagingFlag" class="flag">WDDM 显存换页</span>
+        <span id="wddmPagingText" class="ef-read"></span>
+      </div>
+      <button class="ef-btn small" type="button" onclick="dismissWddmPagingBanner()">忽略本次</button>
+    </div>
     <div id="errBanner" class="ef-notice" role="alert">
       <div class="notice-main">
         <span class="flag">出错</span>
@@ -2574,6 +2581,53 @@ function renderMetricsChart() {
   $("chartFootRight").textContent = `范围 ${rawMin.toFixed(spec.digits)} ~ ${rawMax.toFixed(spec.digits)} ${spec.unit}`;
 }
 
+function dismissWddmPagingBanner() {
+  const level = app.system?.wddm_paging?.level || "paging";
+  app.wddmDismissedLevel = level;
+  const banner = $("wddmPagingBanner");
+  if (banner) banner.classList.remove("show");
+}
+
+function updateWddmPagingBanner(wddm) {
+  const banner = $("wddmPagingBanner");
+  const flagEl = $("wddmPagingFlag");
+  const textEl = $("wddmPagingText");
+  if (!banner || !flagEl || !textEl) return;
+  if (!wddm || !wddm.active || wddm.level === "ok") {
+    app.wddmDismissedLevel = null;
+    banner.classList.remove("show");
+    return;
+  }
+  const level = wddm.level || "pressure";
+  // If user dismissed "pressure", still re-alert if it escalates to confirmed "paging".
+  if (app.wddmDismissedLevel === level || (app.wddmDismissedLevel === "paging" && level === "pressure")) {
+    banner.classList.remove("show");
+    return;
+  }
+  flagEl.textContent = level === "paging" ? "WDDM 显存换页" : "显存吃紧";
+  const parts = [];
+  if (wddm.gpu_used_mb != null && wddm.gpu_total_mb != null) {
+    const pctStr = wddm.gpu_percent != null ? ` · ${Number(wddm.gpu_percent).toFixed(1)}%` : "";
+    parts.push(`显存 ${(wddm.gpu_used_mb / 1024).toFixed(1)} / ${(wddm.gpu_total_mb / 1024).toFixed(1)} GB${pctStr}`);
+  }
+  if (Array.isArray(wddm.reasons) && wddm.reasons.length > 0) {
+    parts.push(wddm.reasons.join("；"));
+  }
+  if (Array.isArray(wddm.top_other_consumers) && wddm.top_other_consumers.length > 0) {
+    const hogs = wddm.top_other_consumers
+      .map((c) => `${c.name} (${fmtMemMb(c.vram_mb)})`)
+      .join("、");
+    parts.push(`后台高显存占用：${hogs}`);
+  }
+  parts.push(
+    level === "paging"
+      ? "推理延迟可能显著飙升，建议关闭后台占显存软件、降低游戏画质或改用 540p 输入"
+      : "建议关闭后台占显存软件或适当降低游戏画质/帧率以防触发换页"
+  );
+  textEl.textContent = parts.join("；") + "。";
+  banner.classList.add("show");
+}
+
 function renderSystem() {
   if (document.hidden) {
     app._dirtyOnHidden = true;
@@ -2625,6 +2679,9 @@ function renderSystem() {
     }).join("");
   }
 
+  const wddm = sys.wddm_paging || null;
+  updateWddmPagingBanner(wddm);
+
   const srv = sys.server_process || {};
   const srvVramEl = $("serverVramVal");
   if (srvVramEl) {
@@ -2635,8 +2692,12 @@ function renderSystem() {
       const vramPart = srv.vram_mb != null ? fmtMemMb(srv.vram_mb) : "--";
       const ramPart = srv.memory_mb != null ? ` / 内存 ${fmtMemMb(srv.memory_mb)}` : "";
       const pidPart = srv.pid ? ` (PID ${srv.pid})` : "";
-      srvVramEl.textContent = `${vramPart}${ramPart}${pidPart}`;
-      srvVramEl.className = "v";
+      const srvPaging = Boolean(
+        wddm && ((wddm.server_evicted_mb || 0) >= 128 || (wddm.level === "paging" && (wddm.server_shared_delta_mb || 0) >= 256))
+      );
+      const pagingTag = srvPaging ? " [换页]" : "";
+      srvVramEl.textContent = `${vramPart}${ramPart}${pidPart}${pagingTag}`;
+      srvVramEl.className = srvPaging ? "v warn" : "v";
     } else {
       srvVramEl.textContent = "未运行";
       srvVramEl.className = "v warn";
@@ -2706,8 +2767,12 @@ function renderSystem() {
   const proc = sys.game_process || {};
   const gVramEl = $("targetVramVal");
   if (proc.running) {
-    gVramEl.textContent = proc.vram_mb != null ? fmtMemMb(proc.vram_mb) : "--";
-    gVramEl.className = "v";
+    const gamePaging = Boolean(
+      wddm && ((wddm.game_evicted_mb || 0) >= 128 || (wddm.level === "paging" && (wddm.game_shared_mb || 0) >= 512))
+    );
+    const baseText = proc.vram_mb != null ? fmtMemMb(proc.vram_mb) : "--";
+    gVramEl.textContent = gamePaging ? `${baseText} [换页]` : baseText;
+    gVramEl.className = gamePaging ? "v warn" : "v";
   } else {
     gVramEl.textContent = "--";
     gVramEl.className = "v";
