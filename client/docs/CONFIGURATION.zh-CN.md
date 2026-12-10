@@ -1,7 +1,7 @@
 <h1 align="center">客户端配置附录</h1>
 <p align="center">连接、游戏配置、命令行与提示词</p>
 <p align="center"><a href="CONFIGURATION.md">English</a> · <strong>简体中文</strong></p>
-<p align="center"><a href="../README.zh-CN.md">客户端首页</a> · <a href="INSTALL.zh-CN.md">安装指南</a></p>
+<p align="center"><a href="../README.zh-CN.md">客户端首页</a> · <a href="MODES.zh-CN.md">各模式启动与使用</a> · <a href="PLATFORMS.zh-CN.md">多平台后端</a> · <a href="INSTALL.zh-CN.md">安装指南</a></p>
 
 [A. 连接](#connection) · [B. 游戏配置](#games) · [C. 命令行](#command-line) · [D. 运行模式](#modes) · [E. 提示词](#prompts)
 
@@ -105,6 +105,26 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>process_<wbr>name</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">仅 <code>games.&lt;游戏&gt;</code>（可选）</td>
       <td valign="top" style="overflow-wrap: anywhere;">游戏进程名，用于自动聚焦窗口；不写则需手动切回游戏</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>game_<wbr>type</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">仅 <code>games.&lt;游戏&gt;</code>（可选）</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>"3d"</code>（默认）或 <code>"2d"</code>；声明为 <code>"2d"</code> 时始终禁用 UI 光标闭环同步与 3D 点击缓冲，避免 2D 游戏产生额外延迟</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>ui_<wbr>cursor_<wbr>sync</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">顶层或 <code>games.&lt;游戏&gt;</code>（可选）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">布尔值（默认 <code>true</code>）；仅对 3D 游戏处于自由光标 2D 菜单时生效，确保先完成移动/点击并回传新画面再推理</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>platform</code> / <code>platform_<wbr>options</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">顶层或 <code>games.&lt;游戏&gt;</code>（可选）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">执行平台（<code>auto</code> / <code>windows</code> / <code>browser</code> / <code>macos</code> / <code>android</code>）及平台专用参数，详见 <a href="PLATFORMS.zh-CN.md">多平台后端</a></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>input_<wbr>method</code> / <code>capture_<wbr>method</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">顶层或 <code>games.&lt;游戏&gt;</code>（可选）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">输入与抓屏方式（如 <code>sendinput</code> / <code>postmessage</code> / <code>rover_usb</code> / <code>rover_net</code> / <code>cdp</code>，以及 <code>window</code> / <code>monitor</code> / <code>cdp_video</code> / <code>cdp_screenshot</code>）</td>
     </tr>
   </tbody>
 </table>
@@ -217,6 +237,31 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>--config</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">配置文件路径</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>client/<wbr></code> 目录的 <code>config.json</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--platform</code> / <code>--platform-options</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">选择平台（<code>auto</code> / <code>windows</code> / <code>browser</code> / <code>macos</code> / <code>android</code>）及平台 JSON 参数（支持 <code>@文件路径</code>）</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code> / <code>{}</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--input-method</code> / <code>--capture-method</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">指定输入与抓屏方式（如 <code>sendinput</code>、<code>postmessage</code>、<code>rover_usb</code>、<code>rover_net</code>、<code>cdp</code>；<code>window</code>、<code>monitor</code>、<code>cdp_video</code>、<code>cdp_screenshot</code>）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">随所选平台默认</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--ui-cursor-sync</code> / <code>--no-ui-cursor-sync</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">开启或关闭 3D 游戏 2D 界面的 UI 光标闭环同步（<code>game_type="2d"</code> 时强制关闭）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">读取 <code>config.json</code>（默认开启）</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--web</code> / <code>--web-host</code> / <code>--web-port</code> / <code>--no-browser</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">启动 Web 控制台及监听地址/端口；<code>--no-browser</code> 禁止自动打开浏览器</td>
+      <td valign="top" style="overflow-wrap: anywhere;">关闭 / <code>127.0.0.1</code> / <code>8004</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--advisor-api-url</code> / <code>--advisor-model</code> / <code>--advisor-pause-while-waiting</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">配置云端防卡关 Advisor（OpenAI Responses API）；也可直接在 Web 控制台界面配置并持久化</td>
+      <td valign="top" style="overflow-wrap: anywhere;">读取 <code>.env</code> 或 <code>config.json</code></td>
     </tr>
   </tbody>
 </table>

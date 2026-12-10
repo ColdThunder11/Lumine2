@@ -1,7 +1,7 @@
 <h1 align="center">Lumine2 Client</h1>
 <p align="center">Windows 游戏交互与实时评测</p>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
-<p align="center"><a href="../README.zh-CN.md">项目总览</a> · <a href="#quick-start">快速开始</a> · <a href="docs/INSTALL.zh-CN.md">安装指南</a> · <a href="docs/CONFIGURATION.zh-CN.md">配置附录</a> · <a href="../server/README.zh-CN.md">服务端</a></p>
+<p align="center"><a href="../README.zh-CN.md">项目总览</a> · <a href="#quick-start">快速开始</a> · <a href="docs/MODES.zh-CN.md">各模式启动与使用</a> · <a href="docs/PLATFORMS.zh-CN.md">多平台后端</a> · <a href="docs/INSTALL.zh-CN.md">安装指南</a> · <a href="docs/CONFIGURATION.zh-CN.md">配置附录</a> · <a href="../server/README.zh-CN.md">服务端</a></p>
 
 捕获当前游戏画面，向模型服务发送请求，再执行返回的键鼠动作。游戏持续运行，推理与动作执行并行，客户端记录每一步的结果与时间。
 
@@ -43,16 +43,33 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 <a id="step-3"></a>
 
-### 1.3 开始游玩
+### 1.3 开始游玩（Web 控制台 / CLI / 网页云游戏 / RoverInput）
 
-回到同一个 Windows PowerShell 终端，在 `client/` 目录执行：
+推荐直接使用项目根目录的一键脚本启动 **Web 控制台**（`http://127.0.0.1:8004`），也可通过命令行运行：
+
+| 模式 | 一键启动脚本（根目录） | 说明 |
+| --- | --- | --- |
+| **Web 控制台（1280×720，推荐）** | `start_client_web.bat` | 可视化选择游戏/平台/输入/抓屏、热改任务目标、实时画面、性能与显存监控、页面内配置云端 Advisor、自动记忆上次参数 |
+| **Web 控制台（960×540 低延迟）** | `start_client_web_960x540.bat` | 视觉 token 减少约 42%，Prefill 更快 |
+| **CLI 命令行（1280×720 / 960×540）** | `start_client.bat` / `start_client_960x540.bat` | 终端交互选游戏或透传参数启动 |
+| **Browser CDP 网页云游戏** | 先开 `start_chrome_cdp.bat`，再开 `start_client_web.bat` | 后台驱动《云·鸣潮》《云·终末地》等网页云游戏，不抢键鼠、免管理员权限、无闪烁锁 720p |
+| **RoverInput 硬件键鼠** | 插上 ESP32-S3/S2 后在 Web 选 `rover_usb` / `rover_net` | 真 USB HID 硬件注入，支持单线 USB 或 Wi-Fi 自动发现与人工接管暂停 |
+
+> 完整各模式启动步骤、参数说明与使用技巧见 **[各模式启动与使用说明](docs/MODES.zh-CN.md)**。
+
+手动命令行启动示例（在 `client/` 目录的 Windows PowerShell 中执行）：
 
 ```powershell
-$env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
+# 方式 A：启动 Web 控制台（推荐）
+.\.venv\Scripts\python.exe run.py --web --web-host 0.0.0.0 --web-port 8004 --model-api-url "http://127.0.0.1:8003/v1/chat/completions"
+
+# 方式 B：CLI 直接运行本地游戏
+$env:MODEL_API_URL="http://127.0.0.1:8003/v1/chat/completions"
 .\.venv\Scripts\python.exe run.py `
   --process-name "Cyberpunk2077.exe" `
   --game "cyberpunk_2077_cn" `
   --instruction "推进游戏主线剧情" `
+  --capture-method window `
   --start-delay 5 `
   --max-steps 0 `
   --execution-data-path "execution_data/cyberpunk2077_run1.jsonl"
@@ -60,9 +77,9 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 
 API 地址的端口应与第 2 步一致；`--start-delay 5` 表示等待 5 秒后开始控制，`--max-steps 0` 表示持续运行直到手动停止。`--execution-data-path` 指定本次日志文件；每次测试建议更换文件名，使用同名文件会追加记录。
 
-**完成标志：** 终端显示任务与服务配置，游戏开始执行动作。
+**完成标志：** 终端（或 Web 控制台）显示任务与服务配置，游戏开始执行动作。
 
-客户端连接 `MODEL_API_URL` 指定的已启动服务，并加载《赛博朋克 2077》的 system prompt。在倒计时内切到游戏窗口；按 **Ctrl+F12** 或 **Ctrl+C** 停止。任务与进程名可在 [config.json](config.json) 中设置，或使用 `--game`、`--instruction` 和 `--process-name` 参数。
+在倒计时内切到游戏窗口；运行中按 **Ctrl+F12**（全局热键）随时**暂停/恢复**控制，在客户端终端按 **Ctrl+C**（或在 Web 控制台点停止）退出。任务与进程名可在 [config.json](config.json) 中设置，或使用 `--game`、`--instruction` 和 `--process-name` 参数。
 
 ### 可选的推理服务地址
 
@@ -97,9 +114,10 @@ python run.py --game cyberpunk_2077_en --model-api-url http://127.0.0.1:8765
 
 | 需要做什么 | 文档 |
 |---|---|
+| 查看服务端、Web 控制台、CLI、RoverInput、Browser CDP 网页云游戏与云端 Advisor 的启动与使用 | [各模式启动与使用说明](docs/MODES.zh-CN.md) |
 | 安装、连接、启动与停止 | [五步安装指南](docs/INSTALL.zh-CN.md) |
-| 设置服务地址、任务与按键 | [连接设置](docs/CONFIGURATION.zh-CN.md#connection) · [游戏配置](docs/CONFIGURATION.zh-CN.md#games) |
-| 切换多平台（Windows / macOS / 安卓模拟器）与扩展后端 | [平台解耦与多平台后端](docs/PLATFORMS.zh-CN.md) · [输入方式与窗口截图](docs/INPUT_METHODS.zh-CN.md) |
+| 设置服务地址、任务、3D/2D 类型与按键 | [连接设置](docs/CONFIGURATION.zh-CN.md#connection) · [游戏配置](docs/CONFIGURATION.zh-CN.md#games) |
+| 切换多平台（Windows / Browser CDP / macOS / 安卓模拟器）与扩展后端 | [平台解耦与多平台后端](docs/PLATFORMS.zh-CN.md) · [输入方式与窗口截图](docs/INPUT_METHODS.zh-CN.md) |
 | 查询完整启动参数 | [命令行参数](docs/CONFIGURATION.zh-CN.md#command-line) |
 | 理解 Reasoning / Instant 模式，添加游戏 | [模式说明](docs/CONFIGURATION.zh-CN.md#modes) · [提示词](docs/CONFIGURATION.zh-CN.md#prompts) |
 | 查看失焦处理、重试与日志 | [运行备注](docs/INSTALL.zh-CN.md#step-4) · [日志](docs/INSTALL.zh-CN.md#step-5) |
@@ -125,9 +143,13 @@ client/
 │   │   ├── inference.py  截图编码、单步推理、推理结果和中断记录
 │   │   ├── interruptible.py  模型客户端的包装：按 Ctrl+F12 可中断请求，启动时只 reset 一次
 │   │   └── action_protocol.py  模型动作格式：动作解析、鼠标拆分、按键名映射、与提示词一致的时序常量（OBS_FPS、ACTION_FPS、NUM_CHUNK）
+│   ├── web/              Web 控制台后端、遥测聚合、系统/显存监控与前端页面（ui.html）
 │   └── env/
-│       ├── game_env.py   平台无关的 Gymnasium 封装：帧缓冲、30 Hz 动作调度与安全释放
-│       ├── platforms/    平台后端抽象层（base / registry / windows / macos / android）
+│       ├── game_env.py   平台无关的 Gymnasium 封装：帧缓冲、30 Hz 动作调度、安全释放与错误恢复
+│       ├── platforms/    平台后端抽象层（base / registry / windows / browser / macos / android）
+│       ├── cdp_client.py 零依赖 Chrome DevTools Protocol WebSocket 客户端
+│       ├── rover_input.py RoverInput（USB CDC / Wi-Fi UDP）硬件键鼠通信与设备自动发现
+│       ├── mouse_mapping.py / mouse_guard.py  多屏混合 DPI 鼠标校准与物理键鼠接管暂停
 │       ├── windows_input.py  Windows 扫描码按键、鼠标按钮、相对/绝对移动和滚轮输入
 │       └── stop_hotkey.py    Ctrl+F12 暂停/恢复热键，以及各线程共用的停止事件
 ├── prompts/          游戏提示词与模式结尾

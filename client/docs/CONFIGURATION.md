@@ -1,7 +1,7 @@
 <h1 align="center">Client Configuration</h1>
 <p align="center">Connection, game settings, command line and prompts</p>
 <p align="center"><strong>English</strong> · <a href="CONFIGURATION.zh-CN.md">简体中文</a></p>
-<p align="center"><a href="../README.md">Client</a> · <a href="INSTALL.md">Installation</a></p>
+<p align="center"><a href="../README.md">Client</a> · <a href="MODES.md">Launch &amp; Modes Guide</a> · <a href="PLATFORMS.md">Multi-Platform Backends</a> · <a href="INSTALL.md">Installation</a></p>
 
 [A. Connection](#connection) · [B. Game settings](#games) · [C. Command line](#command-line) · [D. Modes](#modes) · [E. Prompts](#prompts)
 
@@ -105,6 +105,26 @@ The configuration file is required. It defaults to `config.json` in `client/`; u
       <td valign="top" style="overflow-wrap: anywhere;"><code>process_<wbr>name</code></td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>games.&lt;game&gt;</code> only, optional</td>
       <td valign="top" style="overflow-wrap: anywhere;">Executable name for automatic window focus; omit to switch manually</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>game_<wbr>type</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>games.&lt;game&gt;</code> only, optional</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>"3d"</code> (default) or <code>"2d"</code>; declaring <code>"2d"</code> always disables UI cursor closed-loop sync and 3D click buffers to avoid latency on 2D games</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>ui_<wbr>cursor_<wbr>sync</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Top level or <code>games.&lt;game&gt;</code>, optional</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Boolean (default <code>true</code>); applies only when a 3D game is in a free-cursor 2D menu so the next observation reflects cursor landing/click</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>platform</code> / <code>platform_<wbr>options</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Top level or <code>games.&lt;game&gt;</code>, optional</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Target backend (<code>auto</code> / <code>windows</code> / <code>browser</code> / <code>macos</code> / <code>android</code>) and backend options; see <a href="PLATFORMS.md">Multi-Platform Backends</a></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>input_<wbr>method</code> / <code>capture_<wbr>method</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Top level or <code>games.&lt;game&gt;</code>, optional</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Input and capture methods (e.g. <code>sendinput</code>, <code>postmessage</code>, <code>rover_usb</code>, <code>rover_net</code>, <code>cdp</code>; <code>window</code>, <code>monitor</code>, <code>cdp_video</code>, <code>cdp_screenshot</code>)</td>
     </tr>
   </tbody>
 </table>
@@ -217,6 +237,31 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
       <td valign="top" style="overflow-wrap: anywhere;"><code>--config</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Configuration file path</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>client/<wbr>config.json</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--platform</code> / <code>--platform-options</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Select backend (<code>auto</code> / <code>windows</code> / <code>browser</code> / <code>macos</code> / <code>android</code>) and JSON options (supports <code>@file.json</code>)</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code> / <code>{}</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--input-method</code> / <code>--capture-method</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Select input and capture method (e.g. <code>sendinput</code>, <code>postmessage</code>, <code>rover_usb</code>, <code>rover_net</code>, <code>cdp</code>; <code>window</code>, <code>monitor</code>, <code>cdp_video</code>, <code>cdp_screenshot</code>)</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Platform default</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--ui-cursor-sync</code> / <code>--no-ui-cursor-sync</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Enable/disable 2D UI closed-loop cursor sync for 3D games (always off for <code>game_type="2d"</code>)</td>
+      <td valign="top" style="overflow-wrap: anywhere;">From <code>config.json</code> (enabled)</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--web</code> / <code>--web-host</code> / <code>--web-port</code> / <code>--no-browser</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Launch the Web Console UI and configure host/port; <code>--no-browser</code> skips auto-opening a tab</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Off / <code>127.0.0.1</code> / <code>8004</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--advisor-api-url</code> / <code>--advisor-model</code> / <code>--advisor-pause-while-waiting</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Configure Cloud Advisor (OpenAI Responses API); also configurable directly in Web Console UI</td>
+      <td valign="top" style="overflow-wrap: anywhere;">From <code>.env</code> / <code>config.json</code></td>
     </tr>
   </tbody>
 </table>

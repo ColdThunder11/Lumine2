@@ -1,7 +1,7 @@
 <h1 align="center">平台解耦与多平台后端</h1>
-<p align="center">无需修改服务端，在 Windows、macOS、安卓模拟器及自定义平台上运行客户端</p>
+<p align="center">无需修改服务端，在 Windows、Browser CDP 网页云游戏、macOS、安卓模拟器及自定义平台上运行客户端</p>
 <p align="center"><a href="PLATFORMS.md">English</a> · <strong>简体中文</strong></p>
-<p align="center"><a href="../README.zh-CN.md">客户端首页</a> · <a href="CONFIGURATION.zh-CN.md">配置附录</a> · <a href="INPUT_METHODS.zh-CN.md">输入方式与窗口截图</a></p>
+<p align="center"><a href="../README.zh-CN.md">客户端首页</a> · <a href="MODES.zh-CN.md">各模式启动与使用</a> · <a href="CONFIGURATION.zh-CN.md">配置附录</a> · <a href="INPUT_METHODS.zh-CN.md">输入方式与窗口截图</a></p>
 
 [A. 架构概览](#overview) · [B. 配置与命令行](#settings) · [C. 内置平台后端](#backends) · [D. 开发自定义后端](#extending) · [E. 问题排查](#troubleshooting)
 
@@ -22,10 +22,11 @@ GeneralGameEnv  (lumine2_client/env/game_env.py)
   │  帧缓冲与新鲜度检查、30 Hz 切片计时、active_keys 状态、暂停/人工接管中断
   ▼
 PlatformBackend 抽象层  (lumine2_client/env/platforms/)
-  ├── windows.py   WindowsPlatformBackend   (SendInput / PostMessage + WGC)
-  ├── macos.py     MacOSPlatformBackend     (Quartz CGEvent + screen/window)
+  ├── windows.py   WindowsPlatformBackend    (SendInput / PostMessage / RoverInput + WGC)
+  ├── browser.py   BrowserCdpPlatformBackend (Chrome/Edge CDP 网页云游戏输入 + 视频/截屏)
+  ├── macos.py     MacOSPlatformBackend      (Quartz CGEvent / RoverInput + screen/window)
   ├── android.py   AndroidAdbPlatformBackend (ADB 触控布局翻译 / KeyEvent + screencap)
-  └── registry.py  插件注册表                (支持 register_platform 动态扩展)
+  └── registry.py  插件注册表                 (支持 register_platform 动态扩展)
 ```
 
 核心设计要点：
@@ -44,7 +45,7 @@ PlatformBackend 抽象层  (lumine2_client/env/platforms/)
 
 | 命令行 | `config.json` | 说明 | 默认值 |
 | --- | --- | --- | --- |
-| `--platform` | `platform` | 目标后端：`auto`、`windows`、`macos`、`android`（或自定义注册名） | `auto`（Windows→`windows`，macOS→`macos`，Linux→`android`） |
+| `--platform` | `platform` | 目标后端：`auto`、`windows`、`browser`、`macos`、`android`（或自定义注册名） | `auto`（Windows→`windows`，macOS→`macos`，Linux→`android`） |
 | `--platform-options` | `platform_options` | 平台专用配置 JSON 对象；CLI 支持内联 JSON 或 `@文件路径.json` | `{}` |
 | `--input-method` | `input_method` | 输入方式，合法值由所选平台决定 | 由平台决定 |
 | `--capture-method` | `capture_method` | 抓屏方式，合法值由所选平台决定 | 由平台及输入方式决定 |
@@ -56,6 +57,7 @@ PlatformBackend 抽象层  (lumine2_client/env/platforms/)
 | 平台 (`platform`) | 支持的 `input_method` | 支持的 `capture_method` | 默认组合 | 是否要求 `process_name` |
 | --- | --- | --- | --- | --- |
 | `windows` | `sendinput`, `postmessage`, `rover_usb`, `rover_net` | `monitor`, `window` | `sendinput` + `monitor`（`postmessage` 默认配 `window`） | 仅 `postmessage` 必需 |
+| `browser` | `cdp` | `cdp_video`, `cdp_screenshot` | `cdp` + `cdp_video` | 不需要 |
 | `macos` | `cgevent`, `rover_usb`, `rover_net` | `screen`, `window` | `cgevent` + `screen` | 可选（`window` 抓屏时推荐） |
 | `android` | `adb_touch`, `adb_key` | `adb_screencap` | `adb_touch` + `adb_screencap` | 不需要 |
 
@@ -93,7 +95,7 @@ python run.py --game arknights_endfield_cn --input-method rover_net
 python run.py --game arknights_endfield_cn --input-method rover_net --platform-options '{"rover": {"host": "192.168.1.200", "port": 9000}}'
 ```
 
-> 使用 `rover_usb` / `rover_net` 时，客户端会自动将 `UserMouseGuard` 配置为忽略 RoverInput 自身的 USB VID/PID（避免 AI 移动硬件鼠标误触发人工接管暂停），并默认采用 `ui_delivery="relative"` 相对精准补偿；同时在 `--web` 控制台内支持点击“自动检测设备”一键扫描。
+> 使用 `rover_usb` / `rover_net` 时，客户端会自动将 `UserMouseGuard` 配置为忽略 RoverInput 自身的 USB VID/PID（避免 AI 移动硬件鼠标误触发人工接管暂停），并默认采用 `ui_delivery="closed_loop"`（结合 `GetCursorPos` 对硬件相对位移做多屏混合 DPI 闭环校验）；同时在 `--web` 控制台内支持点击“自动检测设备”一键扫描。
 
 #### Windows 精准鼠标映射配置（`platform_options.mouse`）
 
@@ -128,7 +130,7 @@ python run.py --game arknights_endfield_cn --input-method rover_net --platform-o
 | 字段 | 可选值 / 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `mode` | `auto` / `ui` / `3d` | `auto` | 自动识别自由光标 UI 与锁视角 3D，或强制固定模式 |
-| `ui_delivery` | `hybrid` / `sendinput` / `setcursorpos` / `relative` | `hybrid` | `hybrid` 在 `SendInput(ABSOLUTE)` 后立即验证 `GetCursorPos`，多屏混合 DPI 偏差超容差时用 `SetCursorPos` 自动精确纠偏 |
+| `ui_delivery` | `hybrid` / `closed_loop` / `sendinput` / `setcursorpos` / `relative` | `hybrid`（RoverInput 为 `closed_loop`） | `hybrid` 在 `SendInput(ABSOLUTE)` 后验证 `GetCursorPos` 并纠偏；`closed_loop` 用于硬件 HID 相对位移闭环校验 |
 | `ui_scale` / `ui_scale_x` / `ui_scale_y` | `"auto"` 或 `(0, 16]` 浮点数 | `auto` | 仅作用于 UI 自由光标的缩放（不干扰 3D 视角灵敏度） |
 | `camera_scale` / `camera_scale_x` / `camera_scale_y` | `(0, 16]` 浮点数 | `1.0` | 仅作用于 3D 锁视角相对移动的灵敏度（支持 X/Y 独立微调） |
 | `aspect_mode` | `stretch` / `uniform` | `stretch` | `uniform` 在 21:9 等超宽屏下按 `min(sx, sy)` 等比映射，避免横向拉伸 |
@@ -140,7 +142,46 @@ python run.py --game arknights_endfield_cn --input-method rover_net --platform-o
 | `postmessage_scale_down` | `true` / `false` | `false` | `postmessage` 模式下对小于 1920×1080 的窗口按比例缩小位移 |
 | `verify_tolerance_px` | 非负整数 | `1` | `hybrid` 模式下允许的最大落点误差（像素），超出即触发纠偏 |
 
-### 2. macOS (`macos`)
+### 2. Browser CDP 网页云游戏 (`browser`)
+
+通过零依赖标准库实现的 Chrome DevTools Protocol（CDP）WebSocket 客户端控制 Chrome / Edge 中的网页云游戏（如《云·鸣潮》《云·终末地》等），**无需管理员权限、完全后台运行、不抢占本机物理键鼠**：
+
+- **前置启动**：双击项目根目录的 `start_chrome_cdp.bat` 启动带 `--remote-debugging-port=9222` 且关闭后台遮挡节流的独立浏览器实例，手动打开云游戏并进入游戏画面。
+- **输入方式 (`cdp`)**：通过 `Input.dispatchKeyEvent` / `Input.dispatchMouseEvent` 发送 `isTrusted === true` 的受信任浏览器事件；启用 `Emulation.setFocusEmulationEnabled(true)` 保持后台激活。
+- **抓屏方式**：
+  - `cdp_video`（默认）：页内直接对主 `<video>` 或 `<canvas>` GPU 缩放编码抓帧，不可读（CORS / WebGL `preserveDrawingBuffer=false`）时自动回退至 `cdp_screenshot`。
+  - `cdp_screenshot`：`Page.captureScreenshot` 抓取完整视口并在本地按视频内容区裁剪（不传 `clip`/`scale` 避免 Chromium 画布闪烁）。
+- **3D 虚拟锁鼠、暂停手操交接与 2D 光标合成**：
+  - 内置页内 shim v5：AI 控制期间以纯虚拟 Pointer Lock 接管 `requestPointerLock()`（自动清理云游戏 SDK 缓存在 `<video>`/`<canvas>` 上的同名自有属性），避免焦点切换触发 `enableReplenishEsc` 误按 ESC 弹菜单，并隐藏残留 CSS 光标；暂停或停止时执行完整 `uninstall()`（还原全部原始原型、删除监听器与样式、解除视口锁定与焦点模拟），使标签页 100% 回到附着前原生状态；恢复时重新安装。
+  - 2D 菜单界面下自动解析页面 CSS 光标图标（支持 PNG 与 ICO/CUR）并合成到观测帧中；3D 视角自动跳过叠绘。
+  - 内置 CDP 超时自动重连、视口/shim 自动恢复与抓屏流自动重启机制。
+
+```powershell
+# CLI 快速附着云游戏标签页
+python run.py `
+  --game wuthering_waves_cn `
+  --platform browser `
+  --platform-options '{"browser": {"cdp_url": "http://127.0.0.1:9222", "title_contains": "云·鸣潮"}}'
+```
+
+#### `platform_options.browser` 配置项
+
+| 字段 | 类型 / 可选值 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `cdp_url` | 字符串 | `http://127.0.0.1:9222` | Chrome / Edge CDP 调试端点地址 |
+| `target_id` / `url_contains` / `title_contains` | 字符串 | 自动选首个 `http(s)` 标签页 | 指定要附着的目标标签页（Web 控制台支持一键扫描选择） |
+| `viewport_mode` | `emulate` / `window` / `none` | `emulate` | `emulate` 使用 `setDeviceMetricsOverride(deviceScaleFactor=0)` 保留原生 DPR 锁定标签页视口（无窗口缩放闪烁，停止自动恢复）；`window` 缩放浏览器窗口；`none` 不调整 |
+| `window_width` / `window_height` | 整数 (`160`–`3840`) | 跟随 `--frame-size`（默认 `1280x720`） | 视口锁定的目标物理像素宽高 |
+| `capture_fps` / `jpeg_quality` | 浮点 / 整数 | `15.0` / `85` | CDP 抓帧频率与 JPEG 质量 |
+| `crop_to_video` / `emulate_focus` | 布尔 | `true` / `true` | 自动裁剪到视频内容区 / 开启后台焦点模拟 |
+| `draw_virtual_cursor` | 布尔 | `true` | 在 2D 界面将云游戏 CSS 光标合成到观测帧与 Web 预览 |
+| `mouse_scale` | `"auto"` 或正浮点 | `auto` | 2D 界面默认按 `视频 CSS 尺寸 / 1920x1080` 自动映射 |
+| `ui_click_pre_delay` | 浮点（秒，`0`–`1.0`） | `0.20` | 3D 游戏的 2D UI 中光标移动后到按下左键前的等待缓冲（2D 游戏自动禁用） |
+| `ui_move_min_wait` / `ui_move_sync_timeout` | 浮点（秒） | `0.20` / `0.30` | UI 移动后的最小 RTT 等待与最大同步超时 |
+| `ui_click_min_wait` / `ui_click_sync_timeout` | 浮点（秒） | `0.24` / `0.55` | UI 点击/滚轮后的最小 RTT 等待与最大画面变化等待超时 |
+| `timeout` | 正浮点（秒） | `4.0` | 单次 CDP RPC 超时上限（输入命令在 2.0s 即触发快速重连恢复） |
+
+### 3. macOS (`macos`)
 
 面向 macOS 原生游戏或窗口应用：
 
@@ -163,7 +204,7 @@ python run.py \
   --capture-method window
 ```
 
-### 3. 安卓模拟器 / ADB (`android`)
+### 4. 安卓模拟器 / ADB (`android`)
 
 无需改动模型或服务端，即可驱动本地安卓模拟器或 USB/Wi-Fi 连接的安卓真机：
 
@@ -330,8 +371,8 @@ env = GeneralGameEnv(backend=backend)
 
 - 契约定义：[base.py](../lumine2_client/env/platforms/base.py)
 - 注册表：[registry.py](../lumine2_client/env/platforms/registry.py)
-- 内置后端：[windows.py](../lumine2_client/env/platforms/windows.py) · [macos.py](../lumine2_client/env/platforms/macos.py) · [android.py](../lumine2_client/env/platforms/android.py)
-- 单元测试参考：[test_platforms.py](../tests/test_platforms.py)
+- 内置后端：[windows.py](../lumine2_client/env/platforms/windows.py) · [browser.py](../lumine2_client/env/platforms/browser.py) · [macos.py](../lumine2_client/env/platforms/macos.py) · [android.py](../lumine2_client/env/platforms/android.py)
+- 单元测试参考：[test_platforms.py](../tests/test_platforms.py) · [test_browser_cdp.py](../tests/test_browser_cdp.py)
 
 <a id="troubleshooting"></a>
 
@@ -344,3 +385,7 @@ env = GeneralGameEnv(backend=backend)
 | `Android device/emulator (...) is not ready` | 模拟器未开启 ADB 调试、未 `adb connect`，或连接了多台设备未指定序列号 | 先运行 `adb devices` 确认状态为 `device`，并在 `platform_options.adb_serial` 指定对应序列号 |
 | 安卓触控点不准或按钮位置偏移 | 不同手游或分辨率的 UI 按钮布局不同 | 在 `config.json` 的 `platform_options.touch_layout.buttons` 中调整归一化坐标 `[x, y]` |
 | macOS 提示缺少 `Quartz` 或无输入响应 | 未安装 `pyobjc-framework-Quartz` 或缺少辅助功能权限 | 运行 `pip install pyobjc-framework-Quartz`，并在系统设置中授予辅助功能与录屏权限 |
+| `Cannot reach Chrome/Edge CDP at http://127.0.0.1:9222` | 未使用 `start_chrome_cdp.bat` 启动浏览器，或端口被占用 | 先双击根目录 `start_chrome_cdp.bat`，确认控制台输出 `[OK] CDP ready` 后再连接 |
+| Browser CDP 预览黑屏或点不到画面 | 附着到了旧的/非游戏标签页 | 关闭多余旧标签页，或在 Web 控制台点击“扫描标签页”重新选择正在运行的云游戏标签页 |
+| Browser CDP 偶发 `Input.dispatchKeyEvent timed out` | 浏览器窗口拖动、GPU/WebRTC 短暂卡顿或 Chromium 输入队列卡死 | 客户端已内置 2s 快速重连与最多 5 次自动恢复；若标签页已关闭请重新打开云游戏再启动 |
+| RoverInput 扫描不到设备 | 未插到开发板 USB/OTG 口（插错 UART 口）或 Wi-Fi 不在同一局域网 | 确认线缆插在 ESP32-S3/S2 的 USB/OTG 口，或在 Web 控制台手动输入串口号 / `IP:9000` |

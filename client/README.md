@@ -1,7 +1,7 @@
 <h1 align="center">Lumine2 Client</h1>
 <p align="center">Windows game interaction and real-time evaluation</p>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
-<p align="center"><a href="../README.md">Overview</a> · <a href="#quick-start">Quick start</a> · <a href="docs/INSTALL.md">Installation</a> · <a href="docs/CONFIGURATION.md">Configuration</a> · <a href="../server/README.md">Server</a></p>
+<p align="center"><a href="../README.md">Overview</a> · <a href="#quick-start">Quick start</a> · <a href="docs/MODES.md">Launch &amp; Modes Guide</a> · <a href="docs/PLATFORMS.md">Multi-Platform Backends</a> · <a href="docs/INSTALL.md">Installation</a> · <a href="docs/CONFIGURATION.md">Configuration</a> · <a href="../server/README.md">Server</a></p>
 
 Capture the current game screen, request the next action from the model server, and execute the returned keyboard and mouse input. The game keeps running while inference and execution overlap; each step is logged with its result and timing.
 
@@ -43,16 +43,33 @@ Start Server using the [root guide](../README.md#server-setup). Open your game a
 
 <a id="step-3"></a>
 
-### 1.3 Start Playing
+### 1.3 Start Playing (Web Console / CLI / Browser Cloud Gaming / RoverInput)
 
-Return to the same Windows PowerShell terminal and run from `client/`:
+The easiest way to run on Windows is via the one-click launchers at the repository root (Web Console at `http://127.0.0.1:8004`):
+
+| Mode | One-Click Launcher (repo root) | Highlights |
+| --- | --- | --- |
+| **Web Console (1280×720, Recommended)** | `start_client_web.bat` | Visual game/platform/input/capture picker, live task hot-updates, live preview, latency & VRAM monitors, in-UI Cloud Advisor setup, auto-restores last session |
+| **Web Console (960×540 Low Latency)** | `start_client_web_960x540.bat` | ~42% fewer visual tokens for faster prefill |
+| **CLI Mode (1280×720 / 960×540)** | `start_client.bat` / `start_client_960x540.bat` | Interactive terminal prompt or pass extra CLI flags directly |
+| **Browser CDP Cloud Gaming** | Launch `start_chrome_cdp.bat`, then `start_client_web.bat` | Background web cloud gaming (e.g. Cloud Wuthering Waves / Endfield), zero host mouse/keyboard stealing, no Administrator rights, flicker-free 720p lock |
+| **RoverInput Hardware HID** | Connect ESP32-S3/S2, select `rover_usb` or `rover_net` | True USB HID hardware input with single-cable USB or Wi-Fi auto-discovery and takeover guard |
+
+> See **[Launch & Operating Modes Guide](docs/MODES.md)** for full step-by-step instructions across every mode.
+
+Manual CLI examples from `client/` in Windows PowerShell:
 
 ```powershell
-$env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
+# Option A: Web Console (recommended)
+.\.venv\Scripts\python.exe run.py --web --web-host 0.0.0.0 --web-port 8004 --model-api-url "http://127.0.0.1:8003/v1/chat/completions"
+
+# Option B: Direct CLI run for a local PC game
+$env:MODEL_API_URL="http://127.0.0.1:8003/v1/chat/completions"
 .\.venv\Scripts\python.exe run.py `
   --process-name "Cyberpunk2077.exe" `
   --game "cyberpunk_2077_en" `
   --instruction "Progress through the main storyline" `
+  --capture-method window `
   --start-delay 5 `
   --max-steps 0 `
   --execution-data-path "execution_data/cyberpunk2077_run1.jsonl"
@@ -60,9 +77,9 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 
 Match the API port to Server in step 2. `--start-delay 5` waits five seconds before control begins; `--max-steps 0` runs until you stop it manually. `--execution-data-path` selects the log file. Use a new filename for each test; reusing one appends records.
 
-**Ready when:** the terminal shows the task and server configuration, and the game starts executing actions.
+**Ready when:** the terminal (or Web Console) shows the task and server configuration, and the game starts executing actions.
 
-Client connects to the already-running service specified by `MODEL_API_URL` and loads the Cyberpunk 2077 prompt. Switch to the game window during the countdown; stop with **Ctrl+F12** or **Ctrl+C**. Set tasks and process names in [config.json](config.json), or use `--game`, `--instruction` and `--process-name`.
+Switch to the game window during the countdown. Press **Ctrl+F12** (global hotkey) anytime to **pause/resume** control, or **Ctrl+C** in the client terminal (or **Stop** in Web UI) to exit cleanly. Set defaults in [config.json](config.json), or override via `--game`, `--instruction`, and `--process-name`.
 
 ### Connect to an alternative inference service
 
@@ -97,9 +114,10 @@ Only explicitly profiled `continuous` movement keys can stay held after the last
 
 | Your task | Documentation |
 |---|---|
+| Launch & use every mode (Server presets, Web Console, CLI, RoverInput, Browser CDP, Cloud Advisor) | [Launch &amp; Operating Modes Guide](docs/MODES.md) |
 | Install, connect, start and stop | [Five-step installation guide](docs/INSTALL.md) |
-| Set the server address, task and keys | [Connection](docs/CONFIGURATION.md#connection) · [Game settings](docs/CONFIGURATION.md#games) |
-| Switch platforms (Windows / macOS / Android emulator) or write a backend | [Platform Abstraction &amp; Backends](docs/PLATFORMS.md) · [Input &amp; Window Capture](docs/INPUT_METHODS.md) |
+| Set the server address, task, 3D/2D game type and keys | [Connection](docs/CONFIGURATION.md#connection) · [Game settings](docs/CONFIGURATION.md#games) |
+| Switch platforms (Windows / Browser CDP / macOS / Android emulator) or write a backend | [Platform Abstraction &amp; Backends](docs/PLATFORMS.md) · [Input &amp; Window Capture](docs/INPUT_METHODS.md) |
 | Look up all startup options | [Command-line arguments](docs/CONFIGURATION.md#command-line) |
 | Understand Reasoning / Instant or add a game | [Modes](docs/CONFIGURATION.md#modes) · [Prompts](docs/CONFIGURATION.md#prompts) |
 | Inspect focus handling, retries and logs | [Runtime notes](docs/INSTALL.md#step-4) · [Logs](docs/INSTALL.md#step-5) |
@@ -125,9 +143,13 @@ client/
 │   │   ├── inference.py      Frame encoding, single-step inference, results and interruptions
 │   │   ├── interruptible.py  Interruptible client wrapper; resets once at startup
 │   │   └── action_protocol.py  Action parsing, mouse splitting, key mapping and timing constants
+│   ├── web/                  Web Console server, telemetry, system/VRAM monitors, and UI (ui.html)
 │   └── env/
-│       ├── game_env.py       Platform-agnostic Gymnasium wrapper: buffering, 30 Hz pacing and safe release
-│       ├── platforms/        Platform backend layer (base / registry / windows / macos / android)
+│       ├── game_env.py       Platform-agnostic Gymnasium wrapper: buffering, 30 Hz pacing, safe release &amp; auto-recovery
+│       ├── platforms/        Platform backend layer (base / registry / windows / browser / macos / android)
+│       ├── cdp_client.py     Zero-dependency Chrome DevTools Protocol WebSocket client
+│       ├── rover_input.py    RoverInput (USB CDC / Wi-Fi UDP) hardware HID transport &amp; auto-discovery
+│       ├── mouse_mapping.py / mouse_guard.py  Mixed-DPI multi-monitor calibration &amp; physical takeover guard
 │       ├── windows_input.py  Windows scan-code keyboard, mouse buttons, relative/absolute move and scrolling
 │       └── stop_hotkey.py    Ctrl+F12 pause/resume hotkey and shared stop/pause events
 ├── prompts/          Game prompts and mode endings

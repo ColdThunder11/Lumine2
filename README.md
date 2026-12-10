@@ -24,6 +24,21 @@ Inspired by [DeSinc's fork](https://github.com/DeSinc/Lumine2) and related proje
 | Lumine2-CN-FP8-NVFP4-GPTQ-V5-Anime | [Google Drive](https://drive.google.com/drive/folders/1e0DKZUla3aGA8JqirgWEkjA6FkFQCGfN?usp=sharing) | For RTX 50-series GPUs, optimized for anime games via LoRA SFT on a small amount of additional anime game data |
 | Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=sharing) | For RTX 30/40-series GPUs |
 
+#### One-Click Launchers & Operating Modes
+
+Put your local quantized model directory path in `model_path.txt` at the repository root, then use the root launcher scripts (full guide in **[Launch & Operating Modes Guide](client/docs/MODES.md)**):
+
+| Script | Mode & Purpose |
+| --- | --- |
+| **`start_server.bat`** | Native Windows NVFP4 inference server (default port `8003`, recommended) |
+| **`start_server_lowvram.bat`** | Extra low-VRAM preset (`PINNED_VIT_OFFLOAD=1`, `MIXED_LM_HEAD=1`, `PINNED_COLD_LM_HEAD=1`, `MTP_KV_LEN=4096`, `PYTORCH_ALLOC_CONF=max_split_size_mb:128`, keeping full 128K context for co-running heavy 3D games on 16 GB GPUs) |
+| **`start_client_web.bat`** | **Web Console** (`http://127.0.0.1:8004`, default `1280x720`): visual game/platform/input/capture picker, live task hot-update, live preview, E2E/Prefill/Decode latency & process VRAM monitors, in-UI Cloud Advisor setup, auto-restores last session |
+| **`start_client_web_960x540.bat`** | `960x540` low-latency Web Console (~42% fewer visual tokens for faster prefill) |
+| **`start_client.bat`** / **`start_client_960x540.bat`** | CLI client (`1280x720` / `960x540`) |
+| **`start_chrome_cdp.bat`** | Dedicated Chrome/Edge with `--remote-debugging-port=9222` and occlusion throttling disabled for **Browser CDP background web cloud gaming** (e.g. Cloud Wuthering Waves / Endfield—no Administrator rights, zero host mouse/keyboard stealing, flicker-free 720p viewport lock) |
+
+Beyond standard Windows `sendinput` / `postmessage`, the client supports **[RoverInput hardware HID](client/docs/MODES.md#rover-modes)** (`rover_usb` / `rover_net` over ESP32-S3/S2 with auto-discovery and takeover guard), **[Browser CDP cloud gaming](client/docs/MODES.md#browser-cdp)** (virtual 3D Pointer Lock, seamless pause/takeover native OS lock handoff, 2D CSS cursor overlay, and automatic error recovery), **macOS**, and **Android ADB**; see [Multi-Platform Backends](client/docs/PLATFORMS.md).
+
 <a id="overview"></a>
 <a id="highlights"></a>
 
@@ -47,7 +62,7 @@ Inspired by [DeSinc's fork](https://github.com/DeSinc/Lumine2) and related proje
     <td width="50%" align="center" valign="top">
       <h3 align="center">Lumine 2 Client</h3>
       <p align="center">Screen capture &amp; OS-level input<br>Editable game prompts<br><sub>Windows · Python 3.10+</sub></p>
-      <p align="center"><a href="client/README.md">Overview</a> · <a href="client/docs/INSTALL.md">Installation</a> · <a href="client/docs/CONFIGURATION.md">Configuration</a></p>
+      <p align="center"><a href="client/README.md">Overview</a> · <a href="client/docs/MODES.md">Modes Guide</a> · <a href="client/docs/INSTALL.md">Installation</a> · <a href="client/docs/CONFIGURATION.md">Configuration</a></p>
     </td>
   </tr>
 </table>
@@ -181,13 +196,13 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
   --execution-data-path "execution_data/cyberpunk2077_run1.jsonl"
 ```
 
-Switch to the game window during the 5-second countdown. Press **Ctrl+F12** (global hotkey) or **Ctrl+C** in the client terminal at any time to stop immediately.
+Switch to the game window during the 5-second countdown. Press **Ctrl+F12** (global hotkey) anytime to **pause/resume** control, or **Ctrl+C** in the client terminal (or **Stop** in Web UI) to stop cleanly.
 
 <details>
 <summary>Notes: parameters, built-in prompts, and logs</summary>
 
 - **Core arguments:** `--game` selects the prompt in [client/prompts/games/](client/prompts/games/), `--instruction` sets the task, and `--process-name` names the game executable for window focusing. `--start-delay` defaults to `5` seconds; `--max-steps 0` runs until stopped manually (set a positive integer to stop after N steps). Use a new `--execution-data-path` per run to avoid appending to an earlier log.
-- **Built-in game prompts:** [client/prompts/games/](client/prompts/games/) includes ready-to-use Chinese and English prompts for *Genshin Impact* (`genshin_impact_cn` / `genshin_impact_en`), *Cyberpunk 2077* (`cyberpunk_2077_cn` / `cyberpunk_2077_en`), and *Marvel’s Spider-Man 2* (`spider_man_2_cn` / `spider_man_2_en`). Filenames ending in `_en` automatically pair with English mode templates. Omit `--game` to choose interactively, or add your own `client/prompts/games/<game>.txt` following [adding a game](client/docs/CONFIGURATION.md#prompts).
+- **Built-in game prompts:** [client/prompts/games/](client/prompts/games/) includes ready-to-use prompts for *Genshin Impact* (`genshin_impact_cn` / `genshin_impact_en`), *Wuthering Waves* (`wuthering_waves_cn`), *Arknights: Endfield* (`arknights_endfield_cn`), *Neverness to Everness* (`neverness_to_everness_cn`), *Cyberpunk 2077* (`cyberpunk_2077_cn` / `cyberpunk_2077_en`), and *Marvel’s Spider-Man 2* (`spider_man_2_cn` / `spider_man_2_en`). Filenames ending in `_en` automatically pair with English mode templates. Omit `--game` to choose interactively, or add your own `client/prompts/games/<game>.txt` following [adding a game](client/docs/CONFIGURATION.md#prompts).
 - **Defaults & modes:** Per-game instructions, process names, and release keys can be stored in [client/config.json](client/config.json) (CLI flags take priority). Client automatically adapts to Server’s Adaptive Thinking or Instant mode.
 - **Stopping & logs:** Stopping Client leaves Server running for your next session; press **Ctrl+C** in the Server terminal to release GPU memory. Execution logs are saved to `client/execution_data/` as JSONL files recording each step’s input frame, reasoning thought, executed keyboard/mouse actions, and timing, making it easy to replay, inspect, and debug runs. Note that long sessions can accumulate large log files; you can safely delete them if they are no longer needed.
 
@@ -276,7 +291,7 @@ The vocabulary has 85 keys:
 | Symbols | `;` `=` `,` `-` `.` `/` `` ` `` `[` `\` `]` `'` |
 
 - **Game key bindings:** What each key does in a game comes from that game's system prompt (the controls section in [client/prompts/games/](client/prompts/games/)). The built-in prompts assume each game's **default key bindings**; if you remap keys in-game, update the prompt to match. When adding a new game, list its controls using the key names above (see [adding a game](client/docs/CONFIGURATION.md#prompts)).
-- **Operator controls:** Press **Ctrl+F12** (global hotkey) or **Ctrl+C** in the client terminal to stop. The model never needs these; if it ever presses Ctrl+F12 itself, the run stops safely.
+- **Operator controls:** Press **Ctrl+F12** (global hotkey) to **pause/resume** control, or **Ctrl+C** in the client terminal (or **Stop** in Web UI) to exit cleanly. The model never needs these hotkeys.
 - **Protocol details:** Key names are case-insensitive and are defined in [action_protocol.py](client/lumine2_client/model/action_protocol.py); an invalid action is never partially executed: that step sends no input, and repeated invalid actions trigger a model context reset.
 
 <a id="documentation"></a>
@@ -288,9 +303,11 @@ The vocabulary has 85 keys:
 | [01 · Server installation](server/docs/INSTALL.md) | Environment, weights, startup, VRAM and verification |
 | [02 · Client installation](client/docs/INSTALL.md) | Connection, gameplay, stopping and logs |
 | [03 · Server configuration](server/docs/CONFIGURATION.md) | Inference parameters, SASH windows and backends |
-| [04 · Client configuration](client/docs/CONFIGURATION.md) | Tasks, keys, modes and adding new game prompts |
-| [05 · Architecture & implementation](server/docs/ARCHITECTURE.md) | SASH diagrams, cache reuse and the inference engine |
-| [06 · API reference](server/docs/API.md) | Request formats, response examples and custom client integration |
+| [04 · Client configuration](client/docs/CONFIGURATION.md) | Tasks, 3D/2D game type, keys, modes and adding new game prompts |
+| [05 · Launch & operating modes](client/docs/MODES.md) | Server presets, Web Console/CLI, RoverInput, Browser CDP cloud gaming & Cloud Advisor |
+| [06 · Multi-platform backends](client/docs/PLATFORMS.md) | Windows, Browser CDP, macOS, Android ADB & custom backends (see also [Input & Capture](client/docs/INPUT_METHODS.md)) |
+| [07 · Architecture & implementation](server/docs/ARCHITECTURE.md) | SASH diagrams, cache reuse and the inference engine |
+| [08 · API reference](server/docs/API.md) | Request formats, response examples and custom client integration |
 
 <details>
 <summary>Directory structure</summary>

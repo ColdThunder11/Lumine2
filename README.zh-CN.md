@@ -23,6 +23,21 @@
 | Lumine2-CN-FP8-NVFP4-GPTQ-V5-Anime | [Google Drive](https://drive.google.com/drive/folders/1e0DKZUla3aGA8JqirgWEkjA6FkFQCGfN?usp=sharing) | 供50系显卡使用，为二游优化，使用了少量其他二游数据进行LoRA SFT |
 | Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=sharing) | 供30-40系显卡使用 |
 
+#### 一键启动脚本与各运行模式速览
+
+将本地量化模型目录写入根目录 `model_path.txt` 后，可直接双击根目录脚本启动（完整步骤与参数见 **[各模式启动与使用说明](client/docs/MODES.zh-CN.md)**）：
+
+| 脚本 | 用途与模式 |
+| --- | --- |
+| **`start_server.bat`** | 启动原生 Windows NVFP4 推理服务（默认端口 `8003`，推荐首选） |
+| **`start_server_lowvram.bat`** | 极限低显存服务端预设（开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`、`PINNED_COLD_LM_HEAD=1`、`MTP_KV_LEN=4096` 与 `PYTORCH_ALLOC_CONF=max_split_size_mb:128`，保留完整 128K 上下文，适合 16 GB 单卡同跑大型 3D 游戏） |
+| **`start_client_web.bat`** | 启动 **Web 控制台**（`http://127.0.0.1:8004`，默认 `1280x720`）：支持可视化选游戏/平台/输入/抓屏、热改任务目标、实时画面、E2E/Prefill/Decode 耗时与进程显存监控、页面内配置云端 Advisor、自动记忆上次参数 |
+| **`start_client_web_960x540.bat`** | 启动 `960x540` 低延迟版 Web 控制台（视觉 token 约少 42%，Prefill 更快） |
+| **`start_client.bat`** / **`start_client_960x540.bat`** | 启动 CLI 命令行客户端（`1280x720` / `960x540`） |
+| **`start_chrome_cdp.bat`** | 启动带 `--remote-debugging-port=9222` 且关闭后台节流的独立 Chrome/Edge，用于 **Browser CDP 网页云游戏后台挂机模式**（如《云·鸣潮》《云·终末地》等，不抢本机键鼠、免管理员权限、无闪烁锁 720p） |
+
+除标准 Windows `sendinput` / `postmessage` 外，客户端现已支持 **[RoverInput 硬件键鼠](client/docs/MODES.zh-CN.md#rover-modes)**（`rover_usb` / `rover_net`，ESP32-S3/S2 真 USB HID + 自动发现 + 人工接管暂停）、**[Browser CDP 网页云游戏](client/docs/MODES.zh-CN.md#browser-cdp)**（3D 虚拟锁鼠 + 暂停手操无缝切原生锁鼠 + 2D 光标合成 + 断连/超时自动恢复）、**macOS** 与 **安卓模拟器/ADB**，详见 [多平台后端指南](client/docs/PLATFORMS.zh-CN.md)。
+
 <a id="overview"></a>
 <a id="highlights"></a>
 
@@ -46,7 +61,7 @@
     <td width="50%" align="center" valign="top">
       <h3 align="center">Lumine 2 Client</h3>
       <p align="center">画面捕获与系统级键鼠执行<br>可编辑游戏提示词<br><sub>Windows · Python 3.10+</sub></p>
-      <p align="center"><a href="client/README.zh-CN.md">了解组件</a> · <a href="client/docs/INSTALL.zh-CN.md">安装指南</a> · <a href="client/docs/CONFIGURATION.zh-CN.md">配置附录</a></p>
+      <p align="center"><a href="client/README.zh-CN.md">了解组件</a> · <a href="client/docs/MODES.zh-CN.md">各模式指南</a> · <a href="client/docs/INSTALL.zh-CN.md">安装指南</a> · <a href="client/docs/CONFIGURATION.zh-CN.md">配置附录</a></p>
     </td>
   </tr>
 </table>
@@ -180,13 +195,13 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
   --execution-data-path "execution_data/cyberpunk2077_run1.jsonl"
 ```
 
-在 5 秒倒计时内切回游戏窗口；运行过程中随时按 **Ctrl+F12**（全局热键）或在客户端终端按 **Ctrl+C** 即可立即停止。
+在 5 秒倒计时内切回游戏窗口；运行过程中随时按 **Ctrl+F12**（全局热键）**暂停/恢复**控制，在客户端终端按 **Ctrl+C**（或在 Web 控制台点停止）即可停止。
 
 <details>
 <summary>备注：参数说明、内置提示词与运行日志</summary>
 
 - **核心参数：** `--game` 选择 [client/prompts/games/](client/prompts/games/) 中的游戏 system prompt，`--instruction` 指定任务，`--process-name` 指定游戏可执行文件名用于自动聚焦窗口。`--start-delay` 默认 5 秒；`--max-steps 0` 表示持续运行直到手动停止（设为正整数可在固定步数后自动结束）。每次测试建议使用新的 `--execution-data-path`，同名文件会追加写入。
-- **内置提示词：** [client/prompts/games/](client/prompts/games/) 内置了《原神》（`genshin_impact_cn` / `genshin_impact_en`）、《赛博朋克 2077》（`cyberpunk_2077_cn` / `cyberpunk_2077_en`）和《漫威蜘蛛侠 2》（`spider_man_2_cn` / `spider_man_2_en`）的中英文 system prompt（`--game` 需与去掉 `.txt` 后的文件名一致；省略 `--game` 可交互选择）。如需游玩其他游戏，可按[新增游戏指南](client/docs/CONFIGURATION.zh-CN.md#prompts)编写 `client/prompts/games/<游戏名>.txt`。
+- **内置提示词：** [client/prompts/games/](client/prompts/games/) 内置了《原神》（`genshin_impact_cn` / `genshin_impact_en`）、《鸣潮》（`wuthering_waves_cn`）、《明日方舟：终末地》（`arknights_endfield_cn`）、《异环》（`neverness_to_everness_cn`）、《赛博朋克 2077》（`cyberpunk_2077_cn` / `cyberpunk_2077_en`）和《漫威蜘蛛侠 2》（`spider_man_2_cn` / `spider_man_2_en`）等 system prompt（`--game` 需与去掉 `.txt` 后的文件名一致；省略 `--game` 可交互选择）。如需游玩其他游戏，可按[新增游戏指南](client/docs/CONFIGURATION.zh-CN.md#prompts)编写 `client/prompts/games/<游戏名>.txt`。
 - **配置文件与模式自动适配：** 默认任务、进程名和交接释放按键可预先保存在 [client/config.json](client/config.json)（命令行参数优先）。客户端会自动匹配服务端的 Adaptive Thinking 或 Instant 模式。
 - **停止与日志：** 停止 Client 后 Server 仍会保持就绪，方便直接开启下一次测试；需释放显存时在 Server 终端按 **Ctrl+C**。运行日志以 JSONL 格式保存在 `client/execution_data/`，完整记录每一步的输入画面、模型思考、键鼠动作及耗时信息，方便后续回看、分析与调试；但长时间运行会累积较大的日志文件，若不需要可直接删除。
 
@@ -275,7 +290,7 @@ Lumine 2 在 Qwen3.5 词表上新增了 5 个特殊 token。图像和对话轮�
 | 符号键 | `;` `=` `,` `-` `.` `/` `` ` `` `[` `\` `]` `'` |
 
 - **游戏键位：** 各键在游戏中的作用由该游戏的 system prompt 给出（[client/prompts/games/](client/prompts/games/) 中的按键说明部分）。内置提示词均基于游戏的**默认键位**；若在游戏中改过键位，请同步修改提示词。新增游戏时，请用上表中的按键名称写明操作方式（见[新增游戏指南](client/docs/CONFIGURATION.zh-CN.md#prompts)）。
-- **操作者按键：** 按 **Ctrl+F12**（全局热键）或在客户端终端按 **Ctrl+C** 即可停止。模型本身不需要这两个组合键；若模型自己按下 Ctrl+F12，运行会安全停止。
+- **操作者按键：** 按 **Ctrl+F12**（全局热键）随时**暂停/恢复**控制，在客户端终端按 **Ctrl+C**（或在 Web 控制台点停止）退出。模型本身不需要这两个组合键。
 - **协议细节：** 按键名不区分大小写，定义见 [action_protocol.py](client/lumine2_client/model/action_protocol.py)；格式不合法的动作不会被部分执行：该步不发送任何输入，连续多次不合法时客户端会重置模型上下文。
 
 <a id="documentation"></a>
@@ -287,9 +302,11 @@ Lumine 2 在 Qwen3.5 词表上新增了 5 个特殊 token。图像和对话轮�
 | [01 · 服务端安装](server/docs/INSTALL.zh-CN.md) | 环境准备、权重配置、显存说明、启动与检查 |
 | [02 · 客户端安装](client/docs/INSTALL.zh-CN.md) | 连接服务、运行游戏、停止与查看日志 |
 | [03 · 服务端配置](server/docs/CONFIGURATION.zh-CN.md) | 推理参数、SASH 窗口与计算后端设置 |
-| [04 · 客户端配置](client/docs/CONFIGURATION.zh-CN.md) | 任务指令、按键、模式与新增游戏提示词 |
-| [05 · 架构与实现](server/docs/ARCHITECTURE.zh-CN.md) | SASH 结构图、缓存复用与推理引擎细节 |
-| [06 · API 接口](server/docs/API.zh-CN.md) | 请求格式、响应示例与自定义客户端接入 |
+| [04 · 客户端配置](client/docs/CONFIGURATION.zh-CN.md) | 任务指令、3D/2D 游戏类型、按键、模式与新增游戏提示词 |
+| [05 · 各模式启动与使用](client/docs/MODES.zh-CN.md) | 服务端预设、Web 控制台/CLI、RoverInput、Browser CDP 网页云游戏与云端 Advisor |
+| [06 · 多平台与输入方式](client/docs/PLATFORMS.zh-CN.md) | Windows / Browser CDP / macOS / 安卓模拟器后端及自定义扩展（另见 [输入与窗口截图](client/docs/INPUT_METHODS.zh-CN.md)） |
+| [07 · 架构与实现](server/docs/ARCHITECTURE.zh-CN.md) | SASH 结构图、缓存复用与推理引擎细节 |
+| [08 · API 接口](server/docs/API.zh-CN.md) | 请求格式、响应示例与自定义客户端接入 |
 
 <details>
 <summary>目录结构</summary>
