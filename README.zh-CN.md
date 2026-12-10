@@ -30,7 +30,7 @@
 | 脚本 | 用途与模式 |
 | --- | --- |
 | **`start_server.bat`** | 启动原生 Windows NVFP4 推理服务（默认端口 `8003`，推荐首选） |
-| **`start_server_lowvram.bat`** | 极限低显存服务端预设（开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`、`PINNED_COLD_LM_HEAD=1`、`MTP_KV_LEN=4096` 与 `PYTORCH_ALLOC_CONF=max_split_size_mb:128`，保留完整 128K 上下文，适合 16 GB 单卡同跑大型 3D 游戏） |
+| **`start_server_lowvram.bat`** | 极限低显存服务端预设（开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`、`MTP_KV_LEN=4096` 与 `PYTORCH_ALLOC_CONF=max_split_size_mb:128`，保留完整 128K 上下文，适合 16 GB 单卡同跑大型 3D 游戏） |
 | **`start_client_web.bat`** | 启动 **Web 控制台**（`http://127.0.0.1:8004`，默认 `1280x720`）：支持可视化选游戏/平台/输入/抓屏、热改任务目标、实时画面、E2E/Prefill/Decode 耗时与进程显存监控、页面内配置云端 Advisor、自动记忆上次参数 |
 | **`start_client_web_960x540.bat`** | 启动 `960x540` 低延迟版 Web 控制台（视觉 token 约少 42%，Prefill 更快） |
 | **`start_client.bat`** / **`start_client_960x540.bat`** | 启动 CLI 命令行客户端（`1280x720` / `960x540`） |

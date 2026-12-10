@@ -32,7 +32,7 @@
 | 启动脚本 | 关键参数 | 适用场景与性能差异 |
 | --- | --- | --- |
 | **`start_server.bat`**（标准 NVFP4） | `UNIFIED_DECODE_GRAPH=1`、`PREFILL_CHUNK=1024`、`VIT_FP8_OPT=1`、`MTP_LOCAL_MAX_CHUNK=256` | **显存充足（≥ 16 GB 且游戏吃显存不高，或 24 GB 卡）时首选**。模型常驻显存，Prefill/Decode 速度最快。 |
-| **`start_server_lowvram.bat`**（极限低显存） | 在标准预设基础上开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`、`PINNED_COLD_LM_HEAD=1`、`MTP_KV_LEN=4096` 与 `PYTORCH_ALLOC_CONF=max_split_size_mb:128`，完整保留 128K 上下文 / 120 帧 / 15 轮思考 | **16 GB 单卡同跑大型 3D 游戏时使用**。将 ViT 与冷词表 `lm_head` 零拷贝卸载到锁页内存（额外再省 ~1.1 GiB+ 显存），纯动作步零 PCIe 开销。 |
+| **`start_server_lowvram.bat`**（极限低显存） | 在标准预设基础上开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`、`MTP_KV_LEN=4096` 与 `PYTORCH_ALLOC_CONF=max_split_size_mb:128`，完整保留 128K 上下文 / 120 帧 / 15 轮思考 | **16 GB 单卡同跑大型 3D 游戏时使用**。将 ViT 卸载到锁页内存并将冷词表 `lm_head` 量化为 GPU 常驻 NVFP4（额外省 ~750+ MiB 显存），不影响思考解码速度。 |
 | **WSL2 / 独立 Linux 服务器** | `server/start.sh --idle-reset-secs 3600`（默认 `8000` 端口） | Linux 主机或 WSL2 标准部署，客户端通过 `--model-api-url` 指向对应 IP 与端口即可。 |
 
 - **测试纯动作模式（Instant）**：可在命令行附加 `--no-reasoning`，例如 `start_server.bat --no-reasoning`（日常游玩推荐保留默认 Adaptive Thinking 模式）。

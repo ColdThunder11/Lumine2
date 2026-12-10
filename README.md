@@ -31,7 +31,7 @@ Put your local quantized model directory path in `model_path.txt` at the reposit
 | Script | Mode & Purpose |
 | --- | --- |
 | **`start_server.bat`** | Native Windows NVFP4 inference server (default port `8003`, recommended) |
-| **`start_server_lowvram.bat`** | Extra low-VRAM preset (`PINNED_VIT_OFFLOAD=1`, `MIXED_LM_HEAD=1`, `PINNED_COLD_LM_HEAD=1`, `MTP_KV_LEN=4096`, `PYTORCH_ALLOC_CONF=max_split_size_mb:128`, keeping full 128K context for co-running heavy 3D games on 16 GB GPUs) |
+| **`start_server_lowvram.bat`** | Extra low-VRAM preset (`PINNED_VIT_OFFLOAD=1`, `MIXED_LM_HEAD=1`, `MTP_KV_LEN=4096`, `PYTORCH_ALLOC_CONF=max_split_size_mb:128`, keeping full 128K context for co-running heavy 3D games on 16 GB GPUs) |
 | **`start_client_web.bat`** | **Web Console** (`http://127.0.0.1:8004`, default `1280x720`): visual game/platform/input/capture picker, live task hot-update, live preview, E2E/Prefill/Decode latency & process VRAM monitors, in-UI Cloud Advisor setup, auto-restores last session |
 | **`start_client_web_960x540.bat`** | `960x540` low-latency Web Console (~42% fewer visual tokens for faster prefill) |
 | **`start_client.bat`** / **`start_client_960x540.bat`** | CLI client (`1280x720` / `960x540`) |

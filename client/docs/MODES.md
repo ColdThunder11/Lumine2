@@ -32,7 +32,7 @@ Put your local quantized model directory path in `model_path.txt` at the reposit
 | Launcher | Key Preset Flags | When to Use |
 | --- | --- | --- |
 | **`start_server.bat`** (Standard NVFP4) | `UNIFIED_DECODE_GRAPH=1`, `PREFILL_CHUNK=1024`, `VIT_FP8_OPT=1`, `MTP_LOCAL_MAX_CHUNK=256` | **Recommended when VRAM headroom is comfortable** (e.g. 24 GB GPU or lighter games on 16 GB). Fastest prefill & decode latency. |
-| **`start_server_lowvram.bat`** (Extra Low-VRAM) | Adds `PINNED_VIT_OFFLOAD=1`, `MIXED_LM_HEAD=1`, `PINNED_COLD_LM_HEAD=1`, `MTP_KV_LEN=4096`, and `PYTORCH_ALLOC_CONF=max_split_size_mb:128` while keeping the full 128K / 120-frame / 15-round context | **Recommended when co-running heavy 3D games on a single 16 GB GPU.** Offloads ViT and cold `lm_head` rows to pinned host RAM (~1.1 GiB+ extra VRAM saved) with zero PCIe overhead on action-only steps. |
+| **`start_server_lowvram.bat`** (Extra Low-VRAM) | Adds `PINNED_VIT_OFFLOAD=1`, `MIXED_LM_HEAD=1`, `MTP_KV_LEN=4096`, and `PYTORCH_ALLOC_CONF=max_split_size_mb:128` while keeping the full 128K / 120-frame / 15-round context | **Recommended when co-running heavy 3D games on a single 16 GB GPU.** Offloads ViT to pinned host RAM and quantizes cold `lm_head` rows to NVFP4 (~750+ MiB extra VRAM saved) without slowing down reasoning decode. |
 | **WSL2 / Dedicated Linux GPU Server** | `server/start.sh --idle-reset-secs 3600` (default port `8000`) | Standard Linux or WSL2 deployment; point client `--model-api-url` to that host and port. |
 
 - **Instant (action-only) testing**: append `--no-reasoning` (e.g. `start_server.bat --no-reasoning`). Keep default Adaptive Thinking for actual gameplay.
