@@ -123,6 +123,19 @@
         "D": "continuous",
         "Shift": "continuous"
       }
+    },
+    "zenless_zone_zero_cn": {
+      "game_type": "3d",
+      "instruction": "推进游戏主线剧情",
+      "handoff_release_keys": ["W", "A", "S", "D"],
+      "process_name": "ZenlessZoneZero.exe",
+      "action_profile": {
+        "W": "continuous",
+        "A": "continuous",
+        "S": "continuous",
+        "D": "continuous",
+        "Shift": "continuous"
+      }
     }
   }
 }
