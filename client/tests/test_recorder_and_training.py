@@ -625,6 +625,17 @@ class TestTrainingPipeline(unittest.TestCase):
             (10, 12, 1.25),  # action-only turn
         ])
 
+        # Selective gradient checkpointing layer selection & VRAM auto-resolution.
+        self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=96.0), 0.625)
+        self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=80.0), 0.75)
+        self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=48.0), 1.0)
+        self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=24.0), 1.0)
+        self.assertEqual(train_lora.resolve_grad_ckpt_ratio("0.0", vram_gib=80.0), 0.0)
+        self.assertEqual(len(train_lora.select_checkpointed_layer_indices(32, 0.75)), 24)
+        self.assertEqual(train_lora.select_checkpointed_layer_indices(32, 0.25), {0, 4, 8, 12, 16, 20, 24, 28})
+        self.assertEqual(train_lora.select_checkpointed_layer_indices(32, 0.0), set())
+        self.assertEqual(len(train_lora.select_checkpointed_layer_indices(32, 1.0)), 32)
+
 
 if __name__ == "__main__":
     unittest.main()

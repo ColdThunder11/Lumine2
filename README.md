@@ -21,7 +21,8 @@ Inspired by [DeSinc's fork](https://github.com/DeSinc/Lumine2) and related proje
 | Model | Download | Notes |
 | :--- | :---: | ---: |
 | Lumine2-CN-FP8-NVFP4-GPTQ-V4 | [Google Drive](https://drive.google.com/drive/folders/18mvKQFdHd_sqJvAwO5dRXpD3kQmbVVzG?usp=sharing) | For RTX 50-series GPUs |
-| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=drive_link) | For RTX 30/40-series GPUs |
+| Lumine2-CN-FP8-NVFP4-GPTQ-V5-Anime | [Google Drive](https://drive.google.com/drive/folders/1e0DKZUla3aGA8JqirgWEkjA6FkFQCGfN?usp=sharing) | For RTX 50-series GPUs, optimized for anime games via LoRA SFT on a small amount of additional anime game data |
+| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=sharing) | For RTX 30/40-series GPUs |
 
 <a id="overview"></a>
 <a id="highlights"></a>

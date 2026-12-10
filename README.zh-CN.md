@@ -20,7 +20,8 @@
 | 模型 | 下载地址 | 备注 |
 | :--- | :---: | ---: |
 | Lumine2-CN-FP8-NVFP4-GPTQ-V4 | [Google Drive](https://drive.google.com/drive/folders/18mvKQFdHd_sqJvAwO5dRXpD3kQmbVVzG?usp=sharing) | 供50系显卡使用 |
-| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=drive_link) | 供30-40系显卡使用 |
+| Lumine2-CN-FP8-NVFP4-GPTQ-V5-Anime | [Google Drive](https://drive.google.com/drive/folders/1e0DKZUla3aGA8JqirgWEkjA6FkFQCGfN?usp=sharing) | 供50系显卡使用，为二游优化，使用了少量其他二游数据进行LoRA SFT |
+| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=sharing) | 供30-40系显卡使用 |
 
 <a id="overview"></a>
 <a id="highlights"></a>
