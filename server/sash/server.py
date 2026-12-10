@@ -519,13 +519,23 @@ def _check_idle_reset():
     return False
 
 
+def _safe_tensor_int(tensor, default: int | None = None) -> int | None:
+    """Read a scalar tensor without letting a poisoned CUDA context mask the original error."""
+    if tensor is None:
+        return default
+    try:
+        return int(tensor.item())
+    except Exception:
+        return default
+
+
 def _do_reset(source: str = "api"):
     _emit({
         "event":        "reset",
         "source":       source,
-        "kv_before":    _executor.kv_seq.item(),
+        "kv_before":    _safe_tensor_int(getattr(_executor, "kv_seq", None), -1),
         "req_pos":      _state.req.pos,
-        "mtp_seq":      _executor.mtp_seq.item(),
+        "mtp_seq":      _safe_tensor_int(getattr(_executor, "mtp_seq", None), -1),
         "cached_turns": len(_state.turn_kv_counts),
         "total_turns":  _state.total_turns,
         "steps_since_thinking": _state.steps_since_thinking,
@@ -548,6 +558,18 @@ def _do_reset(source: str = "api"):
         _state.pending_compact_fn = None
     else:
         _state.reset()
+        # Full session/game reset: drop per-resolution ViT/GDN/Prefill GPU workspaces & graphs so
+        # switching to a game with a different frame size never leaks or collides with old caches.
+        pf_gcache = getattr(_executor, "_prefill_graph_cache", None)
+        if pf_gcache:
+            pf_gcache.clear()
+        pf_failed = getattr(_executor, "_prefill_graph_failed_keys", None)
+        if pf_failed:
+            pf_failed.clear()
+        clear_shape_caches = getattr(engine, "clear_runtime_shape_caches", None)
+        if callable(clear_shape_caches):
+            vit_w = getattr(getattr(_executor, "w", None), "vit", None)
+            clear_shape_caches(vit_w)
     _clear_shm_caches()
 
 
@@ -2350,16 +2372,18 @@ async def chat_completions(request: Request):
                 except HTTPException:
                     raise
                 except Exception as exc:
+                    tb_str = traceback.format_exc()
                     _emit({
                         "event":        "error",
                         "exc_type":     type(exc).__name__,
                         "msg":          str(exc),
-                        "tb":           traceback.format_exc(),
-                        "kv_seq":       _executor.kv_seq.item(),
+                        "tb":           tb_str,
+                        "kv_seq":       _safe_tensor_int(getattr(_executor, "kv_seq", None), -1),
                         "req_pos":      _state.req.pos,
                         "cached_turns": len(_state.turn_kv_counts),
                         "total_turns":  _state.total_turns,
                     })
+                    print(f"[server_error] {type(exc).__name__}: {exc}\n{tb_str}", file=sys.stderr, flush=True)
                     raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
 
         reply, extras, total_ms, bg_task = await asyncio.to_thread(_run_nonstreaming_locked)

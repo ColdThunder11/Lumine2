@@ -1446,6 +1446,193 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
         ex._mtp_seq_cpu += M
     return M
 
+PREFILL_GRAPH_MAX_SHAPES = 3
+
+
+class _PrefillGraphEntry:
+    __slots__ = (
+        "graph",
+        "x_buf",
+        "cos_buf",
+        "sin_buf",
+        "fi_buf",
+        "ranges_buf",
+        "cu_q_buf",
+        "o_scratch",
+        "lse_scratch",
+    )
+
+    def __init__(self, graph, x_buf, cos_buf, sin_buf, fi_buf, ranges_buf, cu_q_buf, o_scratch, lse_scratch):
+        self.graph = graph
+        self.x_buf = x_buf
+        self.cos_buf = cos_buf
+        self.sin_buf = sin_buf
+        self.fi_buf = fi_buf
+        self.ranges_buf = ranges_buf
+        self.cu_q_buf = cu_q_buf
+        self.o_scratch = o_scratch
+        self.lse_scratch = lse_scratch
+
+
+def _is_single_frame_prefill_graph_shape(T: int, has_vis: bool) -> bool:
+    """Match single-frame 540p (~523 tok) and 720p (~893 tok) prefill turns."""
+    if not has_vis:
+        return False
+    return (480 <= T <= 560) or (850 <= T <= 930)
+
+
+def _prefill_layers_maybe_graph(
+    x: torch.Tensor,
+    ex,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    kv_start: int,
+    *,
+    keep_tail: int = 1,
+    has_vis: bool = False,
+) -> torch.Tensor:
+    """Run all 32 prefill layers via a lazy-captured CUDA Graph for single-frame 720p/540p turns."""
+    B, T, D = x.shape
+    can_graph = (
+        B == 1
+        and x.is_cuda
+        and T <= PREFILL_CHUNK
+        and _is_single_frame_prefill_graph_shape(T, has_vis)
+        and config.get_bool("PREFILL_CUDA_GRAPH")
+        and getattr(ex, "tp_ctx", None) is None
+        and not getattr(ex.w, "use_ampere_quant", False)
+        and getattr(ex.kv_backend, "uses_sm120_prefill", False)
+        and hasattr(ex.kv_backend, "prepare_prefill_graph_meta")
+        and not getattr(ex, "_in_warmup", False)
+        and not torch.is_grad_enabled()
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    if not can_graph:
+        return _prefill_layers(x, ex, rope_cos, rope_sin, kv_start, keep_tail=keep_tail)
+
+    fi, ranges, nc = ex.kv_backend.prepare_prefill_graph_meta(ex, kv_start, T, x.device)
+    pool_ver = int(getattr(ex.kv_backend, "_pool_version", 0))
+    key = (T, int(keep_tail), nc, pool_ver, x.dtype, rope_cos.dtype)
+
+    failed = getattr(ex, "_prefill_graph_failed_keys", None)
+    if failed is None:
+        failed = ex._prefill_graph_failed_keys = set()
+    if key in failed:
+        return _prefill_layers(x, ex, rope_cos, rope_sin, kv_start, keep_tail=keep_tail)
+
+    cache = getattr(ex, "_prefill_graph_cache", None)
+    if cache is None:
+        cache = ex._prefill_graph_cache = OrderedDict()
+
+    entry = cache.get(key)
+    if entry is None:
+        # Evict oldest slot before capturing so VRAM stays bounded.
+        while len(cache) >= PREFILL_GRAPH_MAX_SHAPES:
+            _, evicted = cache.popitem(last=False)
+            del evicted
+            torch.cuda.empty_cache()
+
+        dev = x.device
+        dn_snap = {i: (c.clone(), r.clone()) for i, (c, r, *_) in ex.dn.items()}
+        orig_cu_q = ex._pf_cu_q
+        orig_fi = getattr(ex, "_pf_fi", None)
+        orig_ranges = getattr(ex, "_pf_ranges", None)
+        try:
+            with torch.inference_mode(False), torch.no_grad():
+                x_buf = torch.empty((1, T, D), dtype=x.dtype, device=dev)
+                cos_buf = torch.empty(rope_cos.shape, dtype=rope_cos.dtype, device=dev)
+                sin_buf = torch.empty(rope_sin.shape, dtype=rope_sin.dtype, device=dev)
+                fi_buf = torch.empty_like(fi)
+                ranges_buf = torch.empty_like(ranges)
+                cu_q_buf = torch.tensor([0, T], dtype=torch.int32, device=dev)
+                o_scratch = torch.empty((T * nc, LOCAL_Q_HEADS, HEAD_DIM), dtype=x.dtype, device=dev)
+                lse_scratch = torch.empty((T * nc, LOCAL_Q_HEADS), dtype=torch.float32, device=dev)
+
+                x_buf.copy_(x)
+                cos_buf.copy_(rope_cos)
+                sin_buf.copy_(rope_sin)
+                fi_buf.copy_(fi)
+                ranges_buf.copy_(ranges)
+                ex.kv_seqlens.fill_(kv_start + T)
+
+                ex._prefill_graph_active = True
+                ex._pf_cu_q = cu_q_buf
+                ex._pf_fi = fi_buf
+                ex._pf_ranges = ranges_buf
+                ex._pf_graph_o_scratch = o_scratch
+                ex._pf_graph_lse_scratch = lse_scratch
+
+                cap_stream = torch.cuda.Stream(device=dev)
+                cur_stream = torch.cuda.current_stream(device=dev)
+                cap_stream.wait_stream(cur_stream)
+                with torch.cuda.stream(cap_stream):
+                    # 1 warmup pass on cap_stream compiles any uncached kernels (e.g. first 540p turn).
+                    _prefill_layers(x_buf, ex, cos_buf, sin_buf, kv_start, keep_tail=keep_tail)
+                    # Restore pre-request GDN states & x_buf before recording the graph.
+                    x_buf.copy_(x)
+                    for i, (c_s, r_s) in dn_snap.items():
+                        ex.dn[i][0].copy_(c_s)
+                        ex.dn[i][1].copy_(r_s)
+                cur_stream.wait_stream(cap_stream)
+                torch.cuda.synchronize(dev)
+
+                # Use a private graph memory pool (NEVER _shared_graph_pool) so evicting a prefill
+                # graph releases 100% of its VRAM immediately and cannot corrupt ViT/Decode graphs.
+                graph = torch.cuda.CUDAGraph()
+                private_pool = torch.cuda.graphs.graph_pool_handle()
+                with torch.cuda.graph(graph, pool=private_pool, stream=cap_stream):
+                    _prefill_layers(x_buf, ex, cos_buf, sin_buf, kv_start, keep_tail=keep_tail)
+                cur_stream.wait_stream(cap_stream)
+                torch.cuda.synchronize(dev)
+
+            entry = _PrefillGraphEntry(
+                graph=graph,
+                x_buf=x_buf,
+                cos_buf=cos_buf,
+                sin_buf=sin_buf,
+                fi_buf=fi_buf,
+                ranges_buf=ranges_buf,
+                cu_q_buf=cu_q_buf,
+                o_scratch=o_scratch,
+                lse_scratch=lse_scratch,
+            )
+            cache[key] = entry
+            print(
+                f"[Prefill graph] captured T={T} nc={nc} keep_tail={keep_tail} pool_v={pool_ver}, "
+                f"cached_shapes={len(cache)}/{PREFILL_GRAPH_MAX_SHAPES}",
+                flush=True,
+            )
+        except Exception as exc:
+            failed.add(key)
+            print(f"[Prefill graph] capture fallback to eager for T={T} nc={nc}: {type(exc).__name__}: {exc}", flush=True)
+            entry = None
+        finally:
+            ex._prefill_graph_active = False
+            ex._pf_cu_q = orig_cu_q
+            ex._pf_fi = orig_fi
+            ex._pf_ranges = orig_ranges
+            ex._pf_graph_o_scratch = None
+            ex._pf_graph_lse_scratch = None
+            for i, (c_s, r_s) in dn_snap.items():
+                ex.dn[i][0].copy_(c_s)
+                ex.dn[i][1].copy_(r_s)
+            del dn_snap
+
+        if entry is None:
+            return _prefill_layers(x, ex, rope_cos, rope_sin, kv_start, keep_tail=keep_tail)
+    else:
+        cache.move_to_end(key)
+
+    entry.x_buf.copy_(x)
+    entry.cos_buf.copy_(rope_cos)
+    entry.sin_buf.copy_(rope_sin)
+    entry.fi_buf.copy_(fi)
+    entry.ranges_buf.copy_(ranges)
+    ex.kv_seqlens.fill_(kv_start + T)
+    entry.graph.replay()
+    return entry.x_buf
+
+
 def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     T = input_ids.shape[1]
     vis_override = getattr(ex, "_next_prefill_vision_embeds", None)
@@ -1505,7 +1692,9 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
                               else build_rope(T, offset=req.rope_pos))
         m_keep = min(T, mtp_limit + 1) if mtp_limit > 0 and T > 1 else 1
         e_tail = x[:, -m_keep:].clone() if mtp_limit > 0 and T > 1 else None
-        x_last = _prefill_layers(x, ex, rope_cos, rope_sin, req.pos, keep_tail=m_keep)
+        x_last = _prefill_layers_maybe_graph(
+            x, ex, rope_cos, rope_sin, req.pos, keep_tail=m_keep, has_vis=has_vis,
+        )
         rc_last, rs_last = rope_cos, rope_sin
         ex.kv_seq += T
         req.pos   += T
@@ -1956,6 +2145,31 @@ _vit_rope_cache: dict = {}
 _vit_pos_cache:  dict = {}
 
 
+def clear_runtime_shape_caches(vit_w=None) -> None:
+    """Release resolution/shape-keyed GPU workspaces and CUDA graphs across game switches."""
+    _vit_rope_cache.clear()
+    _vit_pos_cache.clear()
+    if vit_w is not None:
+        gcache = getattr(vit_w, "_cuda_graph_cache", None)
+        if gcache is not None:
+            gcache.clear()
+    try:
+        from sash.kernels.vit_fp8 import clear_vit_fp8_ws
+        clear_vit_fp8_ws()
+    except Exception:
+        pass
+    try:
+        from sash.kernels.gdn_prefill_gva import clear_gdn_fla_graph_cache
+        clear_gdn_fla_graph_cache()
+    except Exception:
+        pass
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
 def _vit_cache_put(cache: dict, key, value):
     if len(cache) >= _VIT_CACHE_MAX:
         cache.clear()
@@ -2330,7 +2544,7 @@ class GraphExecutor:
     def mask_action_only_logits(self, logits):
         return mask_reasoning_logits(logits, self.action_only_enabled, self.action_only_forbidden_ids)
 
-    def reset(self, _sync_tp2: bool = True):
+    def reset(self, _sync_tp2: bool = True, *, clear_shape_caches: bool = False):
         """Clear cache state without rewinding the sampling RNG stream."""
         self._decode_start_checkpoint = None
         self._reasoning_checkpoint = None
@@ -2363,6 +2577,15 @@ class GraphExecutor:
         self._mtp_prefill_pending = False
         if _sync_tp2 and getattr(self, "_tp2_coord", None) is not None:
             self._tp2_coord.reset()
+        if clear_shape_caches:
+            pf_gcache = getattr(self, "_prefill_graph_cache", None)
+            if pf_gcache:
+                pf_gcache.clear()
+            pf_failed = getattr(self, "_prefill_graph_failed_keys", None)
+            if pf_failed:
+                pf_failed.clear()
+            vit_w = getattr(getattr(self, "w", None), "vit", None)
+            clear_runtime_shape_caches(vit_w)
 
     def _reset_local(self):
         """Clear local cache state without sending TP2 control commands."""
@@ -2875,6 +3098,7 @@ class GraphExecutor:
         tp2_coord = getattr(self, "_tp2_coord", None)
         if tp2_coord is not None and hasattr(tp2_coord, "begin_warmup"):
             tp2_coord.begin_warmup()
+        self._in_warmup = True
 
         try:
             # 1) ViT target grid (1280x720 -> 44x80 patches, % 16 == 0) + unaligned eager grid (% 16 != 0).
@@ -3017,6 +3241,7 @@ class GraphExecutor:
                     self.decode_step_spec4(req, t_end, bad_draft)
                 self._restore_slot(0)
         finally:
+            self._in_warmup = False
             if tp2_coord is not None and hasattr(tp2_coord, "end_warmup"):
                 tp2_coord.end_warmup()
             self.reset()

@@ -445,12 +445,24 @@ def gdn_prefill_gva_fla(
             rec_in.copy_(entry.state_out)
             return entry.out[:, :length], rec_in
 
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
     q, k, v, g, beta = gdn_conv1d_preprocess_prefill(
         qkv, conv_w, conv_state, b, a, A_log, dt,
         hk=hk, hv=hv, dim=dim, eps=eps,
     )
+    if torch.cuda.is_available() and qkv.is_cuda and torch.cuda.is_current_stream_capturing():
+        from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule_fwd
+
+        _, out, _, state, _, _ = chunk_gated_delta_rule_fwd(
+            q=q, k=k, v=v, g=g, beta=beta,
+            scale=dim ** -0.5,
+            initial_state=rec_in,
+            output_final_state=True,
+        )
+        rec_in.copy_(state)
+        return out, rec_in
+
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
     out, state = chunk_gated_delta_rule(
         q, k, v, g=g, beta=beta,
         use_qk_l2norm_in_kernel=False,

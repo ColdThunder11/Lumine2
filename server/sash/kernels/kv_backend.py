@@ -243,6 +243,7 @@ class PagedFP8Backend(KVCacheBackend):
         self._init_cap_tokens = 0
         self._chunk_tokens = 16384
         self._cur_cap_tokens = 0
+        self._pool_version = 0
 
     @staticmethod
     def _align_cap(tokens: int, max_seq_len: int) -> int:
@@ -334,6 +335,10 @@ class PagedFP8Backend(KVCacheBackend):
         if hasattr(ex, "_paged_slide_ptrs"):
             del ex._paged_slide_ptrs
         self._cur_cap_tokens = target_tokens
+        self._pool_version += 1
+        pf_gcache = getattr(ex, "_prefill_graph_cache", None)
+        if pf_gcache:
+            pf_gcache.clear()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
         cur_mb = sum(kc.numel() + vc.numel() for kc, vc in ex.kv.values()) / (1024 * 1024)
@@ -382,6 +387,27 @@ class PagedFP8Backend(KVCacheBackend):
     def on_reset(self, ex) -> None:
         self.shrink_if_needed(ex, 0, force_init=True)
 
+    def prepare_prefill_graph_meta(
+        self, ex, kv_start: int, T: int, device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Ensure KV capacity and compute per-turn (fi, kv_tile_ranges, nc) outside CUDA Graph replay."""
+        from sash.kernels import paged_kv as _pkv
+
+        end = kv_start + T
+        self.ensure_capacity(ex, end + 64)
+        fi = _pkv._tok_flat(kv_start, T, self.kv_heads, _pkv.PAGE_SIZE, device)
+        b = ex._pkv_split_bounds(
+            [T], [end], self.q_heads, True, _pkv.PAGE_SIZE,
+            ex._sm_count, 0, 1 << 30, ex._pkv_gqa_pack(self.q_heads, self.kv_heads, 128),
+        )
+        nt = (end + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE
+        pts = b[0] if b is not None else [0, nt]
+        ranges = torch.tensor(
+            [[pts[c], pts[c + 1]] for c in range(len(pts) - 1)],
+            dtype=torch.int32, device=device,
+        )
+        return fi, ranges, int(ranges.shape[0])
+
     def prefill_attn(
         self, ex, layer_idx: int, q: torch.Tensor, k_new: torch.Tensor,
         v_new: torch.Tensor, kv_start: int,
@@ -391,7 +417,8 @@ class PagedFP8Backend(KVCacheBackend):
 
         T = q.shape[1]
         end = kv_start + T
-        if layer_idx == ex.kv_first_attn:
+        graph_active = bool(getattr(ex, "_prefill_graph_active", False))
+        if (not graph_active) and layer_idx == ex.kv_first_attn:
             self.ensure_capacity(ex, end + 64)
             ex._pf_fi = _pkv._tok_flat(kv_start, T, self.kv_heads, _pkv.PAGE_SIZE, k_new.device)
             ex._pf_cu_q[1] = T
@@ -414,13 +441,17 @@ class PagedFP8Backend(KVCacheBackend):
             qf = q[0].to(torch.float8_e4m3fn)
             nc = ex._pf_ranges.shape[0]
             need = T * nc
-            if ex._pf_o_scratch is None or ex._pf_o_scratch.shape[0] < need:
-                ex._pf_o_scratch = torch.empty(need, self.q_heads, self.head_dim,
-                                               device=q.device, dtype=self.dtype)
-                ex._pf_lse_scratch = torch.empty(need, self.q_heads,
-                                                 device=q.device, dtype=torch.float32)
-            o = ex._pf_o_scratch[:need]
-            lse = ex._pf_lse_scratch[:need]
+            if graph_active:
+                o = ex._pf_graph_o_scratch
+                lse = ex._pf_graph_lse_scratch
+            else:
+                if ex._pf_o_scratch is None or ex._pf_o_scratch.shape[0] < need:
+                    ex._pf_o_scratch = torch.empty(need, self.q_heads, self.head_dim,
+                                                   device=q.device, dtype=self.dtype)
+                    ex._pf_lse_scratch = torch.empty(need, self.q_heads,
+                                                     device=q.device, dtype=torch.float32)
+                o = ex._pf_o_scratch[:need]
+                lse = ex._pf_lse_scratch[:need]
             ex._sm120_paged_prefill(
                 qf, kc, vc, o, block_tables=ex.kv_block_tables[:, :kc.shape[0]],
                 seqlens_kv=ex.kv_seqlens, cu_seqlens_q=ex._pf_cu_q, is_causal=True,

@@ -416,6 +416,11 @@ def _vit_scale_raw_bf16_inplace(
 _VIT_FP8_WS: dict = {}
 
 
+def clear_vit_fp8_ws() -> None:
+    """Release resolution-keyed FP8 ViT workspaces and their TMA TensorDescriptors."""
+    _VIT_FP8_WS.clear()
+
+
 def _get_vit_ws(
     n: int, h: int, d: int, d_attn: int, d_pad_fc2: int, device: torch.device, use_split96: bool,
     attn_bn: int = 128,

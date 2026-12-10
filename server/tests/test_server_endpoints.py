@@ -335,6 +335,51 @@ class EndpointTests(unittest.TestCase):
         self.assertIsNone(ns_noattr["_inherit_hot_cpu_affinity"](1))
         ns_noattr["_restore_cpu_affinity"]({0, 1})
 
+    def test_full_reset_clears_runtime_shape_caches_while_reasoning_refresh_preserves_them(self):
+        ns = load_server()
+        vit_w = SimpleNamespace(_cuda_graph_cache={"old_shape": object()})
+        ex = SimpleNamespace(
+            kv_seq=Scalar(100), mtp_seq=Scalar(10),
+            w=SimpleNamespace(vit=vit_w),
+            reset=Mock(),
+        )
+        ns["_executor"] = ex
+        ns["_emit"] = Mock()
+        clear_mock = Mock()
+        with patch.object(ns["engine"], "clear_runtime_shape_caches", clear_mock, create=True):
+            ns["_do_reset"](source="reasoning_refresh")
+            clear_mock.assert_not_called()
+            ns["_do_reset"](source="stateless")
+            clear_mock.assert_not_called()
+            ns["_do_reset"](source="api")
+            clear_mock.assert_called_once_with(vit_w)
+            clear_mock.reset_mock()
+            ns["_do_reset"](source="system_prompt_changed")
+            clear_mock.assert_called_once_with(vit_w)
+
+    def test_error_handler_emits_original_exception_even_when_cuda_kv_seq_item_fails(self):
+        ns, state, ex, HTTPException = self._build_http_env()
+
+        class PoisonedScalar:
+            def item(self):
+                raise RuntimeError("CUDA error: device-side assert triggered")
+
+        ex.kv_seq = PoisonedScalar()
+        ns["_handle_chat"] = Mock(side_effect=RuntimeError("root_cause_boom"))
+        req = FakeRequest({"messages": [{"role": "user", "content": "hi"}], "stream": False})
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(ns["chat_completions"](req))
+
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertIn("root_cause_boom", ctx.exception.detail)
+        emitted = [c.args[0] for c in ns["_emit"].call_args_list if c.args and c.args[0].get("event") == "error"]
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0]["exc_type"], "RuntimeError")
+        self.assertEqual(emitted[0]["msg"], "root_cause_boom")
+        self.assertEqual(emitted[0]["kv_seq"], -1)
+
 
 class ImageDecodeTests(unittest.TestCase):
     def test_torchvision_jpeg_decode_matches_pil(self):
