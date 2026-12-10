@@ -303,6 +303,20 @@ class GeneralGameEnv(gym.Env):
             self.capture_closed.set,
         )
 
+    def _restart_target_capture(self) -> None:
+        """Stop and restart target-bound capture during automatic error recovery."""
+        old = self.capture_control
+        self.capture_control = None
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                pass
+        self.capture_closed.clear()
+        self.capture_error = None
+        self._clear_frame_buffer()
+        self._start_window_capture()
+
     def _store_frame(self, frame):
         captured_monotonic, captured_at_unix = time.monotonic(), time.time()
         snapshot = frame.copy()
@@ -536,6 +550,15 @@ class GeneralGameEnv(gym.Env):
             return False
         return bool(backend.refocus_target(self.target, self))
 
+    def on_pause(self):
+        """Notify backend when manual pause or human takeover begins."""
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return
+        hook = getattr(backend, "on_pause", None)
+        if callable(hook):
+            hook(self.target, self)
+
     def on_resume_from_pause(self):
         """Re-initialize cursor & capture alignment after manual pause or human takeover ends."""
         self._check_stop()
@@ -545,6 +568,50 @@ class GeneralGameEnv(gym.Env):
         hook = getattr(backend, "on_resume", None)
         if callable(hook):
             hook(self.target, self)
+        discard_fn = getattr(backend, "should_discard_pre_reset_frame", None)
+        if callable(discard_fn) and discard_fn():
+            # Discard frames captured before hooks/viewport finished re-aligning on resume.
+            self._clear_frame_buffer()
+
+    def recover_from_error(self, exc: BaseException) -> bool:
+        """Attempt backend-assisted recovery after a transient runtime/capture/input error."""
+        if isinstance(exc, KeyboardInterrupt) or self.stop_event.is_set():
+            return False
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return False
+        hook = getattr(backend, "recover_from_error", None)
+        if not callable(hook):
+            return False
+        try:
+            recovered = bool(hook(exc, self.target, self))
+        except KeyboardInterrupt:
+            raise
+        except Exception as rec_exc:
+            print(f"[Recovery] Backend recovery failed: {rec_exc}", flush=True)
+            return False
+        if not recovered:
+            return False
+        try:
+            self._execute_no_op_action()
+        except Exception:
+            self.active_keys.clear()
+        if self.capture_error is not None or self.capture_closed.is_set():
+            if self.backend.uses_deferred_target_capture():
+                self._restart_target_capture()
+            else:
+                old = self.capture_control
+                self.capture_control = None
+                if old is not None:
+                    try:
+                        old.stop()
+                    except Exception:
+                        pass
+                self.capture_error = None
+                self.capture_closed.clear()
+                self._clear_frame_buffer()
+                self._init_capture()
+        return True
 
     def _assert_game_focus(self):
         self._check_stop()

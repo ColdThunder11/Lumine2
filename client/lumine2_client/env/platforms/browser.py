@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import math
 import re
 import struct
 import sys
@@ -35,6 +36,7 @@ from lumine2_client.env.cdp_client import (
     CdpClient,
     CdpError,
     CdpTarget,
+    CdpTimeoutError,
     discover_cdp_targets,
     normalize_cdp_http_url,
     select_cdp_target,
@@ -143,24 +145,51 @@ _MODIFIER_KEY_BITS: dict[str, int] = {
     "shiftright": _CDP_MOD_SHIFT,
 }
 
-# Idempotent in-page shim (v2) for 3D cloud gaming over CDP:
+# Idempotent in-page shim (v6) for 3D & 2D cloud gaming over CDP:
 # 1. Capture-phase silent recenter: drops synthetic recenter mousemove/pointermove/
 #    pointerrawupdate frames so Chromium can reset its internal mouse anchor without
 #    snapping the 3D camera backward.
-# 2. Pure virtual Pointer Lock while CDP automation is enabled: intercepts
+# 2. Pure virtual Pointer Lock while CDP automation is attached: intercepts
 #    requestPointerLock() (including own-property copies cached on <video>/<canvas>
-#    by cloud SDKs like Tencent Welink) without ever requesting OS Pointer Lock.
+#    by cloud SDKs like Tencent Welink, and event-layer targets like Cloud Genshin's
+#    `.game-player__event-layer`) without ever requesting OS Pointer Lock, and hides
+#    stale CSS cursors on the virtual-locked 3D surface.
 #    This prevents Chrome from dropping OS lock on focus changes, which would
-#    otherwise trigger cloud SDK `enableReplenishEsc` / `pointerLockEscResend` and
-#    inject spurious ESC keypresses (opening the in-game menu mid-combat).
+#    otherwise trigger cloud SDK `enableReplenishEsc` / `autoGameEsc` and inject
+#    spurious ESC keypresses (opening the in-game menu mid-combat).
+# 3. Background cloud-gaming UX protection while active: suppresses stray `mouseleave`
+#    events on the game viewport/event layer (preventing physical mouse crossings from
+#    setting `isOutside = true` and blocking keyboard/pointer-lock inputs) and makes
+#    floating cloud-overlay buttons (e.g. `.game-menu-fab`) click-through so top-left
+#    in-game UI clicks are never hijacked.
+# 4. Complete pre-hook restoration on pause or stop (`uninstall()`): removes all
+#    listeners and injected styles, restores original Document/Element Pointer Lock
+#    prototypes, strips shadowed own properties on <video>/<canvas>, deletes global
+#    shim state, and notifies `pointerlockchange` if virtual lock was active so the
+#    page returns 100% to its vanilla pre-hook state for manual human takeover.
 _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
-  const SHIM_VERSION = 3;
+  const SHIM_VERSION = 6;
   if (window.__lumine2MouseShim && window.__lumine2MouseShim.version === SHIM_VERSION) {
     window.__lumine2MouseShim.enable();
     return { ok: true, reused: true, version: SHIM_VERSION };
   }
-  if (window.__lumine2MouseShim && typeof window.__lumine2MouseShim.disable === 'function') {
-    try { window.__lumine2MouseShim.disable(); } catch (_) {}
+  let prevWasLocked = false;
+  if (window.__lumine2MouseShim) {
+    try {
+      const prevStatus = typeof window.__lumine2MouseShim.status === 'function'
+        ? window.__lumine2MouseShim.status()
+        : null;
+      prevWasLocked = Boolean(prevStatus && (prevStatus.virtualLocked || prevStatus.nativeLocked || prevStatus.gameRequestedLock));
+    } catch (_) {}
+    try {
+      if (typeof window.__lumine2MouseShim.uninstall === 'function') {
+        window.__lumine2MouseShim.uninstall();
+      } else if (typeof window.__lumine2MouseShim.teardown === 'function') {
+        window.__lumine2MouseShim.teardown();
+      } else if (typeof window.__lumine2MouseShim.disable === 'function') {
+        window.__lumine2MouseShim.disable();
+      }
+    } catch (_) {}
   }
 
   const state = {
@@ -179,16 +208,90 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
       origDesc: desc,
       origGet: desc && typeof desc.get === 'function' ? desc.get : null,
       origReq: elProto.requestPointerLock,
+      hasWebkitReq: 'webkitRequestPointerLock' in elProto,
+      origWebkitReq: elProto.webkitRequestPointerLock,
+      hasMozReq: 'mozRequestPointerLock' in elProto,
+      origMozReq: elProto.mozRequestPointerLock,
       origExit: docProto.exitPointerLock,
     };
     window.__lumine2MouseShimOrig = obj;
     return obj;
   })();
 
-  const { origDesc, origGet, origReq, origExit } = saved;
+  const { origDesc, origGet, origReq, hasWebkitReq, origWebkitReq, hasMozReq, origMozReq, origExit } = saved;
 
   const nativeLockedEl = () => {
     try { return origGet ? origGet.call(document) : null; } catch (_) { return null; }
+  };
+
+  const STYLE_ID = '__lumine2_mouse_shim_style';
+  const ensureShimStyle = () => {
+    if (document.getElementById(STYLE_ID)) return;
+    try {
+      const style = document.createElement('style');
+      style.id = STYLE_ID;
+      style.textContent =
+        '[data-lumine2-virtual-lock="1"], [data-lumine2-virtual-lock="1"] * { cursor: none !important; }\n' +
+        '.game-menu-fab, .game-menu-fab * { pointer-events: none !important; opacity: 0 !important; }';
+      (document.head || document.documentElement).appendChild(style);
+    } catch (_) {}
+  };
+
+  const removeCursorHideStyle = () => {
+    try {
+      for (const node of document.querySelectorAll('[data-lumine2-virtual-lock]')) {
+        node.removeAttribute('data-lumine2-virtual-lock');
+      }
+      const style = document.getElementById(STYLE_ID);
+      if (style && style.parentNode) {
+        style.parentNode.removeChild(style);
+      }
+    } catch (_) {}
+  };
+
+  const applyCursorHide = (el) => {
+    try {
+      for (const node of document.querySelectorAll('[data-lumine2-virtual-lock]')) {
+        if (node !== el) {
+          node.removeAttribute('data-lumine2-virtual-lock');
+        }
+      }
+      if (el && el.setAttribute) {
+        ensureShimStyle();
+        el.setAttribute('data-lumine2-virtual-lock', '1');
+      }
+    } catch (_) {}
+  };
+
+  const findDedicatedEventLayer = () => {
+    try {
+      return document.querySelector('.game-player__event-layer');
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const notifyEventLayerEntered = () => {
+    const layer = findDedicatedEventLayer();
+    if (!layer || !layer.dispatchEvent) return;
+    try {
+      layer.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: false }));
+    } catch (_) {}
+  };
+
+  const findPrimaryMediaEl = () => {
+    let best = null;
+    let bestArea = 0;
+    for (const el of document.querySelectorAll('video, canvas')) {
+      if (el === window.__lumine2GrabCanvas) continue;
+      const r = el.getBoundingClientRect();
+      const area = Math.max(0, r.width) * Math.max(0, r.height);
+      if (area >= 30000 && area > bestArea) {
+        bestArea = area;
+        best = el;
+      }
+    }
+    return best;
   };
 
   if (origDesc && origDesc.configurable && origGet) {
@@ -214,6 +317,7 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
     state.virtualLockEl = el;
     state.gameRequestedLock = true;
     state.lastLockTarget = el;
+    applyCursorHide(el);
     // Release any pre-existing native OS pointer lock AFTER setting virtualLockEl so
     // document.pointerLockElement never transiently becomes null (which would cause
     // cloud SDKs like Welink enableReplenishEsc to auto-send ESC).
@@ -228,6 +332,7 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
   const clearVirtualLock = (emitEvent) => {
     const had = Boolean(state.virtualLockEl);
     state.virtualLockEl = null;
+    applyCursorHide(null);
     if (had && emitEvent) {
       emitPointerLockChange();
     }
@@ -249,19 +354,43 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
     }
   };
 
-  const syncExistingLockState = () => {
+  const syncExistingLockState = (preferPrevLocked = false) => {
     unshadowMediaPointerLock(document);
     if (!state.enabled) return;
+    ensureShimStyle();
+    const eventLayer = findDedicatedEventLayer();
+    if (eventLayer) {
+      notifyEventLayerEntered();
+    }
     const real = nativeLockedEl();
     if (real) {
       activateVirtualLock(real);
       return;
     }
     if (!state.virtualLockEl) {
+      if (state.gameRequestedLock && state.lastLockTarget && state.lastLockTarget.isConnected) {
+        activateVirtualLock(state.lastLockTarget);
+        return;
+      }
+      // SDKs with a dedicated event layer (e.g. Cloud Genshin's `.game-player__event-layer`)
+      // bind Pointer Lock to that overlay DIV and verify `pointerLockElement === eventLayer`
+      // inside `isCursorStatusSynced`. Do not fabricate a fake virtual lock on `<video>`;
+      // `notifyEventLayerEntered()` lets the SDK request lock on the real event layer itself.
+      if (eventLayer) {
+        return;
+      }
+      if (preferPrevLocked) {
+        const primary = findPrimaryMediaEl();
+        if (primary) {
+          activateVirtualLock(primary);
+          return;
+        }
+      }
       let best = null;
       let bestArea = 0;
       for (const el of document.querySelectorAll('video, canvas')) {
         if (el === window.__lumine2GrabCanvas) continue;
+        if (el.hasAttribute('data-lumine2-virtual-lock')) continue;
         const r = el.getBoundingClientRect();
         const area = Math.max(0, r.width) * Math.max(0, r.height);
         if (area < 30000) continue;
@@ -280,6 +409,8 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
 
   if (typeof origReq === 'function') {
     const wrappedReq = function(...args) {
+      state.gameRequestedLock = true;
+      state.lastLockTarget = this;
       if (state.enabled) {
         activateVirtualLock(this);
         return Promise.resolve();
@@ -287,10 +418,10 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
       return origReq.apply(this, args);
     };
     elProto.requestPointerLock = wrappedReq;
-    if ('webkitRequestPointerLock' in elProto) {
+    if (hasWebkitReq) {
       try { elProto.webkitRequestPointerLock = wrappedReq; } catch (_) {}
     }
-    if ('mozRequestPointerLock' in elProto) {
+    if (hasMozReq) {
       try { elProto.mozRequestPointerLock = wrappedReq; } catch (_) {}
     }
   }
@@ -302,6 +433,8 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
       const hadVirtual = Boolean(state.virtualLockEl);
       if (hadVirtual) {
         clearVirtualLock(true);
+      } else {
+        applyCursorHide(null);
       }
       if (nativeLockedEl()) {
         try { return origExit.apply(this, args); } catch (_) {}
@@ -314,39 +447,102 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
       e.stopImmediatePropagation();
     }
   };
-  window.addEventListener('mousemove', onMoveCapture, true);
-  window.addEventListener('pointermove', onMoveCapture, true);
-  window.addEventListener('pointerrawupdate', onMoveCapture, true);
 
-  document.addEventListener('pointerlockerror', (e) => {
+  const onMouseLeaveCapture = (e) => {
+    if (!state.enabled) return;
+    const t = e && e.target;
+    if (
+      t === document ||
+      t === document.documentElement ||
+      t === document.body ||
+      (t && t.classList && (t.classList.contains('game-player__event-layer') || t.classList.contains('game-player'))) ||
+      (t && (t.tagName === 'VIDEO' || t.tagName === 'CANVAS'))
+    ) {
+      e.stopImmediatePropagation();
+    }
+  };
+
+  const onPointerLockError = (e) => {
     if (state.enabled && state.gameRequestedLock && state.lastLockTarget) {
       e.stopImmediatePropagation();
       activateVirtualLock(state.lastLockTarget);
     }
-  }, true);
+  };
 
-  document.addEventListener('pointerlockchange', (e) => {
+  const onPointerLockChange = (e) => {
     if (state.enabled && state.gameRequestedLock && state.lastLockTarget && !nativeLockedEl() && !state.virtualLockEl) {
       state.virtualLockEl = state.lastLockTarget;
+      applyCursorHide(state.lastLockTarget);
       e.stopImmediatePropagation();
     }
-  }, true);
+  };
 
-  syncExistingLockState();
+  window.addEventListener('mousemove', onMoveCapture, true);
+  window.addEventListener('pointermove', onMoveCapture, true);
+  window.addEventListener('pointerrawupdate', onMoveCapture, true);
+  window.addEventListener('mouseleave', onMouseLeaveCapture, true);
+  document.addEventListener('mouseleave', onMouseLeaveCapture, true);
+  document.addEventListener('pointerlockerror', onPointerLockError, true);
+  document.addEventListener('pointerlockchange', onPointerLockChange, true);
 
-  window.__lumine2MouseShim = {
+  syncExistingLockState(prevWasLocked);
+
+  let uninstalled = false;
+  const uninstall = () => {
+    if (uninstalled) return;
+    uninstalled = true;
+    const hadVirtual = Boolean(state.virtualLockEl);
+    state.enabled = false;
+    state.suppressMove = false;
+    state.virtualLockEl = null;
+    state.gameRequestedLock = false;
+    state.lastLockTarget = null;
+
+    window.removeEventListener('mousemove', onMoveCapture, true);
+    window.removeEventListener('pointermove', onMoveCapture, true);
+    window.removeEventListener('pointerrawupdate', onMoveCapture, true);
+    window.removeEventListener('mouseleave', onMouseLeaveCapture, true);
+    document.removeEventListener('mouseleave', onMouseLeaveCapture, true);
+    document.removeEventListener('pointerlockerror', onPointerLockError, true);
+    document.removeEventListener('pointerlockchange', onPointerLockChange, true);
+
+    removeCursorHideStyle();
+
+    if (origDesc && origDesc.configurable) {
+      try { Object.defineProperty(docProto, 'pointerLockElement', origDesc); } catch (_) {}
+    }
+    if (typeof origReq === 'function') {
+      try { elProto.requestPointerLock = origReq; } catch (_) {}
+      if (hasWebkitReq) {
+        try { elProto.webkitRequestPointerLock = origWebkitReq; } catch (_) {}
+      }
+      if (hasMozReq) {
+        try { elProto.mozRequestPointerLock = origMozReq; } catch (_) {}
+      }
+    }
+    if (typeof origExit === 'function') {
+      try { docProto.exitPointerLock = origExit; } catch (_) {}
+    }
+    // Remove own-property cached wrappers on <video>/<canvas> so elements call native requestPointerLock.
+    unshadowMediaPointerLock(document);
+
+    try { delete window.__lumine2MouseShim; } catch (_) { window.__lumine2MouseShim = undefined; }
+    try { delete window.__lumine2MouseShimOrig; } catch (_) { window.__lumine2MouseShimOrig = undefined; }
+
+    if (hadVirtual) {
+      emitPointerLockChange();
+    }
+  };
+
+  const shimApi = {
     version: SHIM_VERSION,
     enable() {
       state.enabled = true;
-      syncExistingLockState();
+      syncExistingLockState(false);
     },
-    disable() {
-      state.enabled = false;
-      state.suppressMove = false;
-      state.gameRequestedLock = false;
-      state.lastLockTarget = null;
-      clearVirtualLock(true);
-    },
+    uninstall,
+    teardown: uninstall,
+    disable: uninstall,
     suppress(flag) {
       state.suppressMove = Boolean(flag);
     },
@@ -360,6 +556,7 @@ _JS_INSTALL_3D_MOUSE_SHIM = r"""(() => {
       };
     },
   };
+  window.__lumine2MouseShim = shimApi;
   return { ok: true, reused: false, version: SHIM_VERSION };
 })()"""
 
@@ -445,10 +642,11 @@ _JS_PROBE_VIEWPORT = r"""(() => {
         if (area > bestVideoArea) {
           bestVideoArea = area;
           try {
+            const shimHidden = el.hasAttribute('data-lumine2-virtual-lock');
             const vStyle = window.getComputedStyle(el);
-            const rawCursor = vStyle ? String(vStyle.cursor || '') : '';
+            const rawCursor = shimHidden ? String(el.style.cursor || '') : (vStyle ? String(vStyle.cursor || '') : '');
             videoCursorCss = rawCursor;
-            videoCursorHidden = rawCursor.trim().toLowerCase() === 'none';
+            videoCursorHidden = !shimHidden && rawCursor.trim().toLowerCase() === 'none';
           } catch (_) {}
           bestVideo = {
             x: Math.round(x), y: Math.round(y),
@@ -463,10 +661,11 @@ _JS_PROBE_VIEWPORT = r"""(() => {
         if (el === window.__lumine2GrabCanvas) continue;
         bestCanvasArea = area;
         try {
+          const shimHidden = el.hasAttribute('data-lumine2-virtual-lock');
           const cStyle = window.getComputedStyle(el);
-          const rawCursor = cStyle ? String(cStyle.cursor || '') : '';
+          const rawCursor = shimHidden ? String(el.style.cursor || '') : (cStyle ? String(cStyle.cursor || '') : '');
           canvasCursorCss = rawCursor;
-          canvasCursorHidden = rawCursor.trim().toLowerCase() === 'none';
+          canvasCursorHidden = !shimHidden && rawCursor.trim().toLowerCase() === 'none';
         } catch (_) {}
         bestCanvas = {
           x: Math.round(x), y: Math.round(y),
@@ -499,8 +698,8 @@ _JS_PROBE_VIEWPORT = r"""(() => {
   return { vw, vh, ow, oh, dpr, target, pointerLocked: pointerLocked || targetCursorHidden, cursorCss: targetCursorCss };
 })()"""
 
-# Fast in-page <video>/<canvas> frame grabber (scales down to <= 1280x720 on GPU before JPEG encode).
-_JS_GRAB_VIDEO_JPEG = r"""((quality) => {
+# Fast in-page <video>/<canvas> frame grabber (scales down to <= target size on GPU before JPEG encode).
+_JS_GRAB_VIDEO_JPEG = r"""((quality, targetW, targetH) => {
   let bestVideo = null;
   let bestVideoArea = 0;
   let bestCanvas = null;
@@ -537,9 +736,15 @@ _JS_GRAB_VIDEO_JPEG = r"""((quality) => {
   const isVideo = best.tagName === 'VIDEO';
   const sw = isVideo ? best.videoWidth : best.width;
   const sh = isVideo ? best.videoHeight : best.height;
-  const scale = Math.min(1, 1280 / sw, 720 / sh);
-  const dw = Math.max(2, Math.round(sw * scale));
-  const dh = Math.max(2, Math.round(sh * scale));
+  const tw = targetW > 0 ? targetW : 1280;
+  const th = targetH > 0 ? targetH : 720;
+  const scale = Math.min(1, tw / sw, th / sh);
+  let dw = Math.max(2, Math.round(sw * scale));
+  let dh = Math.max(2, Math.round(sh * scale));
+  if (Math.abs(dw - tw) <= 8 && Math.abs(dh - th) <= 8) {
+    dw = tw;
+    dh = th;
+  }
   let canvas = window.__lumine2GrabCanvas;
   if (!canvas) {
     canvas = document.createElement('canvas');
@@ -870,10 +1075,13 @@ class CdpInputActuator(InputActuator):
         *,
         mouse_scale: float | None = None,
         timeout: float = 3.0,
+        on_timeout_recover: Callable[[CdpClient | None], CdpClient | None] | None = None,
     ) -> None:
         self._get_client = get_client
         self._mouse_scale = float(mouse_scale) if mouse_scale is not None else None
         self._timeout = float(timeout)
+        self._on_timeout_recover = on_timeout_recover
+        self._consecutive_timeouts: int = 0
         self._stop_event: threading.Event | None = None
         self._lock = threading.Lock()
         self._pressed_keys: set[str] = set()
@@ -951,12 +1159,10 @@ class CdpInputActuator(InputActuator):
             nudge_x = max(x + 1.0, cx - 1.0)
             mods = self._modifiers_locked()
             btns = self._buttons_locked()
-        client = self._get_client()
         # Send a 1px nudge then exact center so cloud-gaming clients always emit a
         # real mousemove change and synchronize the remote cursor to the center.
         for px in (nudge_x, cx):
-            self._send(
-                client,
+            self._send_input(
                 "Input.dispatchMouseEvent",
                 {
                     "type": "mouseMoved",
@@ -989,6 +1195,59 @@ class CdpInputActuator(InputActuator):
             return client.send(method, params, timeout=eff_timeout, abort_event=self._stop_event)
         return client.send(method, params, timeout=eff_timeout)
 
+    def _send_input(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout: float | None = None,
+        allow_abort: bool = True,
+    ) -> dict[str, Any]:
+        """Dispatch a CDP Input command with automatic WebSocket recovery on transient timeouts."""
+        eff_timeout = self._timeout if timeout is None else timeout
+        can_recover = bool(allow_abort and self._on_timeout_recover is not None)
+        first_timeout = min(eff_timeout, 2.0) if (can_recover and timeout is None) else eff_timeout
+        client = self._resolve_client(allow_abort=allow_abort)
+        try:
+            res = self._send(client, method, params, timeout=first_timeout, allow_abort=allow_abort)
+            self._consecutive_timeouts = 0
+            return res
+        except CdpTimeoutError as exc:
+            if not can_recover:
+                raise
+            print(
+                f"[BrowserCDP] {method} timed out after {first_timeout:g}s; "
+                "reconnecting CDP session to clear stalled input queue...",
+                flush=True,
+            )
+            recovered = self._on_timeout_recover(client)
+            if recovered is not None:
+                try:
+                    res = self._send(recovered, method, params, timeout=eff_timeout, allow_abort=allow_abort)
+                    self._consecutive_timeouts = 0
+                    return res
+                except CdpTimeoutError as retry_exc:
+                    exc = retry_exc
+            self._consecutive_timeouts += 1
+            if self._consecutive_timeouts < 3:
+                print(
+                    f"[BrowserCDP] Warning: {method} still timed out after recovery "
+                    f"({self._consecutive_timeouts}/3); skipping stalled input slice.",
+                    flush=True,
+                )
+                return {}
+            raise exc
+        except CdpError:
+            if not can_recover:
+                raise
+            # A concurrent capture/input timeout may have just replaced the WebSocket.
+            fresh = self._resolve_client(allow_abort=allow_abort)
+            if fresh is not client and fresh.connected:
+                res = self._send(fresh, method, params, timeout=eff_timeout, allow_abort=allow_abort)
+                self._consecutive_timeouts = 0
+                return res
+            raise
+
     def set_key(self, key: str, pressed: bool, *, timeout: float | None = None, allow_abort: bool = True) -> bool:
         norm = key.strip().lower()
         spec = CDP_KEY_SPECS.get(norm)
@@ -1014,8 +1273,7 @@ class CdpInputActuator(InputActuator):
         if pressed and text and not (mods & (_CDP_MOD_CTRL | _CDP_MOD_ALT | _CDP_MOD_META)):
             params["text"] = text
             params["unmodifiedText"] = text
-        client = self._resolve_client(allow_abort=allow_abort)
-        self._send(client, "Input.dispatchKeyEvent", params, timeout=timeout, allow_abort=allow_abort)
+        self._send_input("Input.dispatchKeyEvent", params, timeout=timeout, allow_abort=allow_abort)
         return True
 
     def set_mouse_button(self, button: str, pressed: bool, *, timeout: float | None = None, allow_abort: bool = True) -> bool:
@@ -1033,9 +1291,7 @@ class CdpInputActuator(InputActuator):
             mods = self._modifiers_locked()
             btns = self._buttons_locked()
 
-        client = self._resolve_client(allow_abort=allow_abort)
-        self._send(
-            client,
+        self._send_input(
             "Input.dispatchMouseEvent",
             {
                 "type": "mousePressed" if pressed else "mouseReleased",
@@ -1054,14 +1310,13 @@ class CdpInputActuator(InputActuator):
 
     def _dispatch_mouse_moved(
         self,
-        client: CdpClient,
+        client: CdpClient | None,
         x: float,
         y: float,
         mods: int,
         btns: int,
     ) -> None:
-        self._send(
-            client,
+        self._send_input(
             "Input.dispatchMouseEvent",
             {
                 "type": "mouseMoved",
@@ -1075,24 +1330,27 @@ class CdpInputActuator(InputActuator):
 
     def _silent_recenter(
         self,
-        client: CdpClient,
+        client: CdpClient | None,
         center_x: float,
         center_y: float,
         mods: int,
         btns: int,
     ) -> None:
         """Reset Chrome's internal mouse anchor to center without exposing the jump to the game."""
+        cur = self._resolve_client(allow_abort=True)
         self._send(
-            client,
+            cur,
             "Runtime.evaluate",
             {"expression": "window.__lumine2MouseShim && window.__lumine2MouseShim.suppress(true)"},
+            timeout=min(1.5, self._timeout),
         )
         try:
-            self._dispatch_mouse_moved(client, center_x, center_y, mods, btns)
+            self._dispatch_mouse_moved(cur, center_x, center_y, mods, btns)
         finally:
             try:
+                cur_after = self._resolve_client(allow_abort=False)
                 self._send(
-                    client,
+                    cur_after,
                     "Runtime.evaluate",
                     {"expression": "window.__lumine2MouseShim && window.__lumine2MouseShim.suppress(false)"},
                     timeout=0.4,
@@ -1184,10 +1442,8 @@ class CdpInputActuator(InputActuator):
         with self._lock:
             cx, cy = self._cursor_x, self._cursor_y
             mods = self._modifiers_locked()
-        client = self._get_client()
         # Lumine 2 convention: positive clicks = scroll up; DOM deltaY < 0 = scroll up.
-        self._send(
-            client,
+        self._send_input(
             "Input.dispatchMouseEvent",
             {
                 "type": "mouseWheel",
@@ -1210,9 +1466,9 @@ class CdpInputActuator(InputActuator):
         active_keys.clear()
         if not held_keys and not held_buttons:
             return True
-        # Use a short bounded timeout during shutdown so a slow/closed tab never stalls Stop.
+        # Use a short bounded timeout during shutdown/cleanup so a stalled tab never stacks 4s waits.
         shutting_down = bool(self._stop_event is not None and self._stop_event.is_set())
-        rel_timeout = 0.4 if shutting_down else self._timeout
+        rel_timeout = 0.4 if shutting_down else min(1.0, self._timeout)
         ok = True
         for btn in held_buttons:
             try:
@@ -1243,7 +1499,9 @@ class _CdpCaptureHandle(CaptureHandle):
         *,
         fps: float = 10.0,
         pause_event: threading.Event | None = None,
+        suspend_event: threading.Event | None = None,
         stop_event: threading.Event | None = None,
+        recover_fn: Callable[[], Any] | None = None,
     ) -> None:
         self._grab_frame = grab_frame
         self._on_frame = on_frame
@@ -1251,7 +1509,9 @@ class _CdpCaptureHandle(CaptureHandle):
         self._on_closed = on_closed
         self._interval = 1.0 / max(1.0, float(fps))
         self._pause_event = pause_event
+        self._suspend_event = suspend_event
         self._external_stop = stop_event
+        self._recover_fn = recover_fn
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run, name="browser-cdp-capture", daemon=True)
         self._thread.start()
@@ -1259,13 +1519,36 @@ class _CdpCaptureHandle(CaptureHandle):
     def _is_stopped(self) -> bool:
         return self._stop_event.is_set() or bool(self._external_stop is not None and self._external_stop.is_set())
 
+    def _is_capture_paused(self) -> bool:
+        return bool(
+            (self._pause_event is not None and self._pause_event.is_set())
+            or (self._suspend_event is not None and self._suspend_event.is_set())
+        )
+
     def _run(self) -> None:
+        consecutive_cdp_errors = 0
         try:
             while not self._is_stopped():
                 started = time.monotonic()
-                if self._pause_event is None or not self._pause_event.is_set():
-                    frame = self._grab_frame()
-                    if frame is not None and not self._is_stopped():
+                if not self._is_capture_paused():
+                    try:
+                        frame = self._grab_frame()
+                    except CdpError as exc:
+                        if self._is_stopped():
+                            break
+                        consecutive_cdp_errors += 1
+                        if consecutive_cdp_errors <= 3 and self._recover_fn is not None:
+                            try:
+                                self._recover_fn()
+                            except KeyboardInterrupt:
+                                break
+                            except Exception:
+                                pass
+                            self._stop_event.wait(0.05)
+                            continue
+                        raise exc
+                    consecutive_cdp_errors = 0
+                    if frame is not None and not self._is_stopped() and not self._is_capture_paused():
                         self._on_frame(frame)
                 remaining = self._interval - (time.monotonic() - started)
                 if remaining > 0 and not self._is_stopped():
@@ -1325,14 +1608,20 @@ class BrowserCdpPlatformBackend(PlatformBackend):
         self._outer_size: tuple[int, int] = (1296, 808)
         self._viewport_rect: tuple[int, int, int, int] = (0, 0, 1280, 720)
         self._video_box_size: tuple[int, int] | None = None
+        self._video_src_size: tuple[int, int] | None = None
         self._chrome_overhead: tuple[int, int] = (16, 88)
         self._dpr: float = 1.0
         self._last_probe_monotonic = 0.0
         self._video_grab_fallback_logged = False
         self._pause_event: threading.Event | None = None
+        self._capture_suspended = threading.Event()
         self._stop_event: threading.Event | None = None
         self._settle_delay: float = 0.10
+        self._viewport_settle_timeout: float = 1.8
+        self._recovery_delays: tuple[float, ...] = (0.5, 1.5, 3.0)
         self._metrics_overridden: bool = False
+        self._emulated_metrics_params: dict[str, Any] | None = None
+        self._new_doc_script_id: str | None = None
         self._prev_pointer_locked: bool | None = None
         self._cursor_lock = threading.Lock()
         self._cursor_css_cached: str = ""
@@ -1418,11 +1707,162 @@ class BrowserCdpPlatformBackend(PlatformBackend):
             self._client = client
             return client
 
+    def _recover_from_timeout(self, failed_client: CdpClient | None = None) -> CdpClient | None:
+        """Reconnect the CDP WebSocket after a timeout to clear a wedged Chromium InputHandler."""
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise KeyboardInterrupt
+        with self._connect_lock:
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise KeyboardInterrupt
+            # Another thread already replaced the wedged client with a fresh connected one.
+            if self._client is not None and self._client is not failed_client and self._client.connected:
+                return self._client
+            # Injected/mock clients without an attached tab ws_url cannot be re-dialed.
+            if self._attached_tab is None:
+                return self._client
+            old_client = self._client
+            self._client = None
+            if old_client is not None:
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+            ws_url = self._attached_tab.ws_url
+            try:
+                client = self._client_factory(ws_url)
+                client.connect()
+            except Exception:
+                targets = self._discover_fn(
+                    self.cdp_config.cdp_url,
+                    timeout=min(2.0, self.cdp_config.timeout),
+                )
+                tab = select_cdp_target(
+                    targets,
+                    target_id=self._attached_tab.target_id or self.cdp_config.target_id,
+                    url_contains=self.cdp_config.url_contains,
+                    title_contains=self.cdp_config.title_contains,
+                )
+                self._attached_tab = tab
+                client = self._client_factory(tab.ws_url)
+                client.connect()
+            self._client = client
+
+        restore_timeout = min(1.5, self.cdp_config.timeout)
+        try:
+            self._send(client, "Page.enable", timeout=restore_timeout)
+        except Exception:
+            pass
+        if self.cdp_config.emulate_focus:
+            try:
+                self._send(
+                    client,
+                    "Emulation.setFocusEmulationEnabled",
+                    {"enabled": True},
+                    timeout=restore_timeout,
+                )
+            except Exception:
+                pass
+        if self._metrics_overridden and self._emulated_metrics_params is not None:
+            try:
+                self._send(
+                    client,
+                    "Emulation.setDeviceMetricsOverride",
+                    dict(self._emulated_metrics_params),
+                    timeout=restore_timeout,
+                )
+            except Exception:
+                pass
+        try:
+            self._send(
+                client,
+                "Runtime.evaluate",
+                {"expression": _JS_INSTALL_3D_MOUSE_SHIM, "returnByValue": True},
+                timeout=restore_timeout,
+            )
+        except Exception:
+            pass
+        print("[BrowserCDP] Reconnected CDP WebSocket after command timeout.", flush=True)
+        return client
+
+    def _is_recoverable_error(self, exc: BaseException) -> bool:
+        if isinstance(exc, KeyboardInterrupt):
+            return False
+        if isinstance(exc, (CdpError, TimeoutError, OSError, EOFError)):
+            return True
+        if isinstance(exc, RuntimeError):
+            msg = str(exc)
+            return any(
+                token in msg
+                for token in (
+                    "Screen capture",
+                    "No fresh screenshot",
+                    "CDP",
+                    "Input ",
+                )
+            )
+        return False
+
+    def _wait_recovery_delay(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        if self._stop_event is not None:
+            if self._stop_event.wait(seconds):
+                raise KeyboardInterrupt
+        else:
+            time.sleep(seconds)
+
+    def recover_from_error(
+        self,
+        exc: BaseException,
+        target: TargetInfo | None,
+        env: Any,
+    ) -> bool:
+        """Reconnect CDP session with bounded backoff and verify tab health before resuming."""
+        if not self._is_recoverable_error(exc):
+            return False
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise KeyboardInterrupt
+        delays = self._recovery_delays or (0.0,)
+        for idx, delay in enumerate(delays, start=1):
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise KeyboardInterrupt
+            if delay > 0:
+                print(
+                    f"[BrowserCDP] Attempting automatic recovery ({idx}/{len(delays)}) in {delay:g}s after: {exc}",
+                    flush=True,
+                )
+                self._wait_recovery_delay(delay)
+            try:
+                client = self._recover_from_timeout(self._client)
+                if client is None or not client.connected:
+                    continue
+                # Verify renderer responsiveness with a lightweight evaluate + viewport probe.
+                self._send(
+                    client,
+                    "Runtime.evaluate",
+                    {"expression": "1", "returnByValue": True},
+                    timeout=min(1.5, self.cdp_config.timeout),
+                )
+                self._probe_viewport(recenter=False)
+                if hasattr(self, "actuator") and self.actuator is not None:
+                    self.actuator._consecutive_timeouts = 0
+                print(f"[BrowserCDP] Automatic recovery succeeded (attempt {idx}/{len(delays)}).", flush=True)
+                return True
+            except KeyboardInterrupt:
+                raise
+            except Exception as rec_exc:
+                print(
+                    f"[BrowserCDP] Recovery attempt {idx}/{len(delays)} failed: {rec_exc}",
+                    flush=True,
+                )
+        return False
+
     def create_input_actuator(self) -> CdpInputActuator:
         return CdpInputActuator(
             self._ensure_connected,
             mouse_scale=self.cdp_config.mouse_scale,
             timeout=self.cdp_config.timeout,
+            on_timeout_recover=self._recover_from_timeout,
         )
 
     def _target_viewport_size(self) -> tuple[int, int]:
@@ -1477,9 +1917,13 @@ class BrowserCdpPlatformBackend(PlatformBackend):
                 bw = int(target.get("boxW") or target["w"])
                 bh = int(target.get("boxH") or target["h"])
                 self._video_box_size = (max(1, bw), max(1, bh))
+                sw = int(target.get("srcW") or 0)
+                sh = int(target.get("srcH") or 0)
+                self._video_src_size = (sw, sh) if (sw > 0 and sh > 0) else None
             else:
                 rect = (0, 0, vw, vh)
                 self._video_box_size = None
+                self._video_src_size = None
             self._viewport_rect = rect
             self._last_probe_monotonic = time.monotonic()
             transitioned_3d_to_2d = (self._prev_pointer_locked is True and not pointer_locked)
@@ -1612,45 +2056,81 @@ class BrowserCdpPlatformBackend(PlatformBackend):
         compositor never rescales the GPU <video> layer and ``window.resize`` handlers
         never observe a stale DPR mismatch (which causes cloud-gaming SDKs like Welink to
         bounce between ``1600x900`` / ``1280x324`` / ``1280x720`` and flicker).
+
+        Uses ceiling CSS sizing at fractional DPRs (e.g. 1.5x, 1.75x) so even-rounded cloud
+        encoders land on exact ``target_w x target_h`` (e.g. 1280x720) instead of falling
+        short (e.g. 1278x718), and waits briefly for both the ``<video>`` CSS box and cloud
+        stream aspect ratio to finish renegotiating after startup or resume from pause.
         """
         client = self._ensure_connected()
         try:
             self._probe_viewport(recenter=False)
             dpr = self._dpr if self._dpr > 0 else 1.0
-            css_w = max(160, int(round(int(target_w) / dpr)))
-            css_h = max(90, int(round(int(target_h) / dpr)))
+            css_w = max(160, int(math.ceil(int(target_w) / dpr - 1e-6)))
+            css_h = max(90, int(math.ceil(int(target_h) / dpr - 1e-6)))
+            metrics_params = {
+                "width": css_w,
+                "height": css_h,
+                "deviceScaleFactor": 0,
+                "mobile": False,
+                "screenWidth": css_w,
+                "screenHeight": css_h,
+            }
             self._send(
                 client,
                 "Emulation.setDeviceMetricsOverride",
-                {
-                    "width": css_w,
-                    "height": css_h,
-                    "deviceScaleFactor": 0,
-                    "mobile": False,
-                    "screenWidth": css_w,
-                    "screenHeight": css_h,
-                },
+                metrics_params,
             )
             self._metrics_overridden = True
-            self._sleep_settle()
-            # Some cloud-gaming pages update CSS height variables (e.g. --wl-doc-height)
-            # asynchronously after the initial resize event, leaving <video> stuck at the
-            # old window height (e.g. 1280x324). If <video> lagged behind, fire one settle resize.
-            _, _, cur_w, cur_h = self._probe_viewport(recenter=False)
-            if (cur_w < css_w - 24 or cur_h < css_h - 24) and self._inner_size == (css_w, css_h):
-                try:
-                    self._send(
-                        client,
-                        "Runtime.evaluate",
-                        {"expression": "window.dispatchEvent(new Event('resize'))"},
-                    )
-                    self._sleep_settle()
-                except Exception:
-                    pass
+            self._emulated_metrics_params = metrics_params
+
+            target_aspect = float(target_w) / max(1.0, float(target_h))
+            settle_timeout = max(0.0, float(self._viewport_settle_timeout)) if self._settle_delay > 0 else 0.0
+            deadline = time.monotonic() + settle_timeout
+            max_checks = 24 if self._settle_delay > 0 else 2
+            resize_sent = 0
+            for attempt in range(max_checks):
+                self._sleep_settle()
+                _, _, cur_w, cur_h = self._probe_viewport(recenter=False)
+                inner_ok = self._inner_size == (css_w, css_h)
+                box_w, box_h = self._video_box_size if self._video_box_size is not None else (cur_w, cur_h)
+                box_undersized = cur_w < css_w - 24 or cur_h < css_h - 24
+                box_oversized = box_w > css_w + 16 or box_h > css_h + 16
+                box_mismatch = inner_ok and (box_undersized or box_oversized)
+
+                src_aspect_mismatch = False
+                if self._video_src_size is not None:
+                    sw, sh = self._video_src_size
+                    if sw >= 200 and sh >= 150:
+                        src_aspect = float(sw) / float(sh)
+                        src_aspect_mismatch = abs(src_aspect - target_aspect) / target_aspect > 0.05
+
+                if not box_mismatch and not src_aspect_mismatch:
+                    break
+                if (box_mismatch and resize_sent < 3) or (src_aspect_mismatch and attempt in (0, 3, 6) and resize_sent < 3):
+                    try:
+                        self._send(
+                            client,
+                            "Runtime.evaluate",
+                            {"expression": "window.dispatchEvent(new Event('resize'))"},
+                        )
+                        resize_sent += 1
+                    except Exception:
+                        pass
+                if self._settle_delay <= 0 or time.monotonic() >= deadline:
+                    if resize_sent > 0 and attempt == 0:
+                        continue
+                    break
+
             phys_w, phys_h = int(round(css_w * dpr)), int(round(css_h * dpr))
+            src_info = (
+                f", video={self._video_src_size[0]}x{self._video_src_size[1]}"
+                if self._video_src_size is not None
+                else ""
+            )
             print(
                 f"[BrowserCDP] Locked tab viewport to {phys_w}x{phys_h} "
-                f"(CSS {css_w}x{css_h} @ native dpr={dpr:g}; OS window untouched, will restore on stop)",
+                f"(CSS {css_w}x{css_h} @ native dpr={dpr:g}{src_info}; OS window untouched, will restore on stop)",
                 flush=True,
             )
             return True
@@ -1670,16 +2150,19 @@ class BrowserCdpPlatformBackend(PlatformBackend):
         except Exception as exc:
             print(f"[BrowserCDP] Warning: failed to install 3D mouse shim ({exc}).", flush=True)
         try:
-            self._send(
+            res = self._send(
                 client,
                 "Page.addScriptToEvaluateOnNewDocument",
                 {"source": _JS_INSTALL_3D_MOUSE_SHIM},
             )
+            ident = res.get("identifier") if isinstance(res, dict) else None
+            if ident:
+                self._new_doc_script_id = str(ident)
         except Exception:
             pass
 
-    def attach_target(self) -> TargetInfo:
-        client = self._ensure_connected()
+    def _attach_page_hooks(self, client: CdpClient, *, resize_window: bool = True) -> None:
+        """Install focus emulation, 3D mouse shim, and viewport lock on the attached tab."""
         try:
             self._send(client, "Page.enable")
         except Exception:
@@ -1697,9 +2180,67 @@ class BrowserCdpPlatformBackend(PlatformBackend):
         if self.cdp_config.viewport_mode == "emulate":
             tw, th = self._target_viewport_size()
             self._apply_emulated_viewport(tw, th)
-        elif self.cdp_config.viewport_mode == "window":
+        elif resize_window and self.cdp_config.viewport_mode == "window":
             tw, th = self._target_viewport_size()
             self._resize_browser_window(tw, th)
+
+    def _detach_page_hooks(self, client: CdpClient, *, timeout: float = 0.5) -> None:
+        """Completely restore the tab to its pre-hook state (shim, viewport, focus)."""
+        metrics_overridden = self._metrics_overridden
+        self._metrics_overridden = False
+        script_id = self._new_doc_script_id
+        self._new_doc_script_id = None
+        self._prev_pointer_locked = None
+        timed_out = False
+        if client.connected:
+            try:
+                client.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": (
+                            "window.__lumine2MouseShim && "
+                            "(window.__lumine2MouseShim.uninstall ? window.__lumine2MouseShim.uninstall() "
+                            ": window.__lumine2MouseShim.disable())"
+                        )
+                    },
+                    timeout=timeout,
+                )
+            except CdpTimeoutError:
+                timed_out = True
+            except Exception:
+                pass
+        if not timed_out and script_id and client.connected:
+            try:
+                client.send(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": script_id},
+                    timeout=timeout,
+                )
+            except CdpTimeoutError:
+                timed_out = True
+            except Exception:
+                pass
+        if not timed_out and metrics_overridden and client.connected:
+            try:
+                client.send("Emulation.clearDeviceMetricsOverride", {}, timeout=timeout)
+                client.send(
+                    "Runtime.evaluate",
+                    {"expression": "window.dispatchEvent(new Event('resize'))"},
+                    timeout=timeout,
+                )
+            except CdpTimeoutError:
+                timed_out = True
+            except Exception:
+                pass
+        if not timed_out and self.cdp_config.emulate_focus and client.connected:
+            try:
+                client.send("Emulation.setFocusEmulationEnabled", {"enabled": False}, timeout=timeout)
+            except Exception:
+                pass
+
+    def attach_target(self) -> TargetInfo:
+        client = self._ensure_connected()
+        self._attach_page_hooks(client, resize_window=True)
         rect = self._probe_viewport(recenter=True)
         sx, sy = self.actuator.ui_mouse_scales()
         tab = self._attached_tab
@@ -1727,17 +2268,37 @@ class BrowserCdpPlatformBackend(PlatformBackend):
             try:
                 self.actuator.center_cursor()
                 self._sleep_settle()
+                # Re-probe in case mouseenter caused the cloud game to enter 3D Pointer Lock.
+                self._probe_viewport(recenter=False)
             except Exception:
                 pass
 
+    def on_pause(self, target: TargetInfo | None, env: Any) -> None:
+        """Completely uninstall page hooks & viewport override on pause so manual play is 100% native."""
+        self._capture_suspended.set()
+        if self._stop_event is not None and self._stop_event.is_set():
+            return
+        client = self._client
+        if client is None or not client.connected:
+            return
+        self._detach_page_hooks(client, timeout=0.5)
+
     def on_resume(self, target: TargetInfo | None, env: Any) -> None:
-        self._probe_viewport(recenter=True)
-        if not self.actuator.pointer_locked:
-            try:
-                self.actuator.center_cursor()
-                self._sleep_settle()
-            except Exception:
-                pass
+        """Re-install focus emulation, 3D mouse shim, and viewport lock when resuming from pause."""
+        self._capture_suspended.set()
+        try:
+            client = self._ensure_connected()
+            self._attach_page_hooks(client, resize_window=True)
+            self._probe_viewport(recenter=True)
+            if not self.actuator.pointer_locked:
+                try:
+                    self.actuator.center_cursor()
+                    self._sleep_settle()
+                    self._probe_viewport(recenter=False)
+                except Exception:
+                    pass
+        finally:
+            self._capture_suspended.clear()
 
     def is_ui_cursor_active(self, target: TargetInfo | None, mapper: Any) -> bool:
         return not self.actuator.pointer_locked
@@ -1817,6 +2378,17 @@ class BrowserCdpPlatformBackend(PlatformBackend):
             return frame
         return frame[y0:y1, x0:x1].copy()
 
+    def _snap_near_target_frame(self, frame: np.ndarray | None) -> np.ndarray | None:
+        """Snap ±8px fractional-DPR / even-encoder rounding (e.g. 1278x718 or 1281x721) to exact target."""
+        if frame is None or frame.ndim != 3:
+            return frame
+        tw, th = self._target_viewport_size()
+        fh, fw = frame.shape[:2]
+        if (fw != tw or fh != th) and abs(fw - tw) <= 8 and abs(fh - th) <= 8:
+            interp = cv2.INTER_AREA if (fw > tw or fh > th) else cv2.INTER_LINEAR
+            return cv2.resize(frame, (tw, th), interpolation=interp)
+        return frame
+
     def _capture_screenshot_bgr(self) -> np.ndarray | None:
         client = self._ensure_connected()
         now = time.monotonic()
@@ -1832,7 +2404,7 @@ class BrowserCdpPlatformBackend(PlatformBackend):
         }
         res = self._send(client, "Page.captureScreenshot", params)
         frame = decode_jpeg_base64_to_bgr(str(res.get("data") or ""))
-        return self._crop_frame_to_surface(frame)
+        return self._snap_near_target_frame(self._crop_frame_to_surface(frame))
 
     def _capture_video_bgr(self) -> np.ndarray | None:
         client = self._ensure_connected()
@@ -1840,7 +2412,8 @@ class BrowserCdpPlatformBackend(PlatformBackend):
         if (now - self._last_probe_monotonic) >= 0.25:
             self._probe_viewport(recenter=False)
         q = max(0.1, min(1.0, self.cdp_config.jpeg_quality / 100.0))
-        expr = f"({_JS_GRAB_VIDEO_JPEG})({q:.2f})"
+        tw, th = self._target_viewport_size()
+        expr = f"({_JS_GRAB_VIDEO_JPEG})({q:.2f}, {int(tw)}, {int(th)})"
         res = self._send(
             client,
             "Runtime.evaluate",
@@ -1851,7 +2424,7 @@ class BrowserCdpPlatformBackend(PlatformBackend):
             frame = decode_jpeg_base64_to_bgr(str(val["data"]))
             # Guard against WebGL canvases with preserveDrawingBuffer=false returning pure black.
             if frame is not None and not (val.get("tag") == "CANVAS" and int(frame.max()) == 0):
-                return frame
+                return self._snap_near_target_frame(frame)
         if not self._video_grab_fallback_logged:
             reason = val.get("reason") if isinstance(val, dict) else "unavailable"
             print(
@@ -1891,7 +2464,9 @@ class BrowserCdpPlatformBackend(PlatformBackend):
             on_closed,
             fps=self.cdp_config.capture_fps,
             pause_event=self._pause_event,
+            suspend_event=self._capture_suspended,
             stop_event=self._stop_event,
+            recover_fn=self._recover_from_timeout,
         )
 
     def describe_startup(self) -> tuple[str, str]:
@@ -1909,29 +2484,7 @@ class BrowserCdpPlatformBackend(PlatformBackend):
     def close(self) -> None:
         client = self._client
         self._client = None
-        metrics_overridden = self._metrics_overridden
-        self._metrics_overridden = False
         if client is not None:
-            # Fast bounded cleanup: if the tab is frozen/closed and the first RPC fails,
-            # bail out immediately and close the WebSocket rather than stacking timeouts.
-            cleanup_ok = client.connected
-            if cleanup_ok:
-                try:
-                    client.send(
-                        "Runtime.evaluate",
-                        {"expression": "window.__lumine2MouseShim && window.__lumine2MouseShim.disable()"},
-                        timeout=0.4,
-                    )
-                except Exception:
-                    cleanup_ok = False
-            if cleanup_ok and metrics_overridden and client.connected:
-                try:
-                    client.send("Emulation.clearDeviceMetricsOverride", {}, timeout=0.4)
-                except Exception:
-                    cleanup_ok = False
-            if cleanup_ok and self.cdp_config.emulate_focus and client.connected:
-                try:
-                    client.send("Emulation.setFocusEmulationEnabled", {"enabled": False}, timeout=0.4)
-                except Exception:
-                    pass
+            # Fast bounded cleanup: restore shim, viewport, and focus emulation, then close WS.
+            self._detach_page_hooks(client, timeout=0.4)
             client.close()

@@ -495,6 +495,30 @@
     min-height: 5.75rem;
     height: 100%;
   }
+  .mission-guidance {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    margin-top: 0.85rem;
+    padding-top: 0.75rem;
+    border-top: 1px dashed var(--ef-rule);
+  }
+  .mission-guidance > label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--ef-ink-2);
+  }
+  .ef-form .guidance-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 8.6rem auto;
+    gap: 0.5rem;
+    align-items: stretch;
+  }
+  .ef-form .guidance-row input,
+  .ef-form .guidance-row select {
+    width: 100%;
+    min-width: 0;
+  }
   .mission-bar {
     display: flex;
     flex-wrap: wrap;
@@ -538,6 +562,7 @@
   @media (max-width: 640px) {
     .ef-form .adv-grid { grid-template-columns: 1fr; }
     .goal-row { flex-direction: column; }
+    .ef-form .guidance-row { grid-template-columns: 1fr; }
   }
 
   .console-grid {
@@ -1138,11 +1163,12 @@
         <span id="advisorPendingBannerText" class="ef-read"></span>
       </div>
     </div>
-    <div id="subgoalBanner" class="ef-notice">
+    <div id="subgoalBanner" class="ef-notice" role="status" aria-live="polite">
       <div class="notice-main">
-        <span class="flag">阶段指引</span>
+        <span id="subgoalBannerFlag" class="flag">阶段指引</span>
         <span id="subgoalBannerText" class="ef-read"></span>
       </div>
+      <button id="clearSubgoalBtn" class="ef-btn small" type="button">清除引导</button>
     </div>
   </div>
 
@@ -1186,6 +1212,20 @@
               <textarea id="instructionInput" placeholder="输入希望模型执行的任务目标"></textarea>
               <button id="hotUpdateBtn" class="ef-btn go" type="button" disabled>热更新目标</button>
             </div>
+          </div>
+        </div>
+
+        <div class="mission-guidance">
+          <label for="guidanceInput">实时引导（临时阶段指引 · 不覆盖主目标 · 到期自动恢复 · Enter 立即发送）</label>
+          <div class="guidance-row">
+            <input id="guidanceInput" type="text" placeholder="例如：先右转上楼梯，绕过旁边的小怪直接去和 NPC 对话（运行中可用）" />
+            <select id="guidanceTtlSelect" title="实时引导有效时长">
+              <option value="60">有效 60 秒</option>
+              <option value="120" selected>有效 120 秒</option>
+              <option value="180">有效 180 秒</option>
+              <option value="300">有效 300 秒</option>
+            </select>
+            <button id="sendGuidanceBtn" class="ef-btn" type="button" disabled>发送引导</button>
           </div>
         </div>
 
@@ -2002,7 +2042,10 @@ function renderState() {
   syncUiCursorSyncState();
 
   $("startBtn").disabled = active;
-  $("hotUpdateBtn").disabled = !(status === "starting" || runningOrPaused);
+  const canUpdateLive = status === "starting" || runningOrPaused;
+  $("hotUpdateBtn").disabled = !canUpdateLive;
+  $("sendGuidanceBtn").disabled = !canUpdateLive;
+  $("clearSubgoalBtn").disabled = !canUpdateLive;
 
   const topQuick = $("topQuickControls");
   if (topQuick) topQuick.classList.toggle("is-active", active);
@@ -2029,12 +2072,7 @@ function renderState() {
 
   if (s.error) showErrorBanner(s.error);
   updateAdvisorPendingDisplay();
-  if (s.active_subgoal) {
-    $("subgoalBannerText").textContent = s.active_subgoal;
-    $("subgoalBanner").classList.add("show");
-  } else {
-    $("subgoalBanner").classList.remove("show");
-  }
+  updateSubgoalBannerDisplay();
 
   renderActiveKeys(s.active_keys || []);
   renderFrameState();
@@ -2890,6 +2928,64 @@ async function handleHotUpdate() {
   }
 }
 
+async function handleSendGuidance() {
+  const inputEl = $("guidanceInput");
+  const guidance = inputEl.value.trim();
+  if (!guidance) {
+    showErrorBanner("实时引导提示词不能为空");
+    return;
+  }
+  const ttlSeconds = Number($("guidanceTtlSelect").value || 120);
+  try {
+    const res = await apiPost("/api/session/guidance", {
+      guidance,
+      ttl_seconds: ttlSeconds,
+    });
+    if (res && res.state) {
+      app.state = res.state;
+      renderState();
+    }
+    inputEl.value = "";
+    showToast(`实时引导已发送（有效期 ${Math.round(ttlSeconds)}s）`);
+  } catch (err) {
+    showErrorBanner(err.message);
+  }
+}
+
+async function handleClearGuidance() {
+  try {
+    const res = await apiPost("/api/session/guidance/clear");
+    if (res && res.state) {
+      app.state = res.state;
+      renderState();
+    }
+    showToast("已清除当前引导，恢复主目标");
+  } catch (err) {
+    showErrorBanner(err.message);
+  }
+}
+
+function updateSubgoalBannerDisplay() {
+  const s = app.state || {};
+  const banner = $("subgoalBanner");
+  const flagEl = $("subgoalBannerFlag");
+  const textEl = $("subgoalBannerText");
+  if (!banner || !flagEl || !textEl) return;
+  if (!s.active_subgoal) {
+    banner.classList.remove("show");
+    return;
+  }
+  const baseLabel = s.subgoal_source === "user" ? "用户实时引导" : "阶段指引";
+  let ttlPart = "";
+  if (s.subgoal_expires_at) {
+    const remaining = Math.max(0, Math.ceil(Number(s.subgoal_expires_at) - Date.now() / 1000));
+    ttlPart = ` · 剩余 ${remaining}s`;
+  }
+  flagEl.textContent = `${baseLabel}${ttlPart}`;
+  textEl.textContent = s.active_subgoal;
+  banner.classList.add("show");
+}
+
 async function handleAdvisorTrigger() {
   try {
     await apiPost("/api/advisor/trigger");
@@ -2953,6 +3049,7 @@ setInterval(() => {
   if (document.hidden) return;
   updateUptimeDisplay();
   updateAdvisorPendingDisplay();
+  updateSubgoalBannerDisplay();
 }, 1000);
 
 document.addEventListener("visibilitychange", () => {
@@ -2960,6 +3057,7 @@ document.addEventListener("visibilitychange", () => {
     app._dirtyOnHidden = false;
     updateUptimeDisplay();
     updateAdvisorPendingDisplay();
+    updateSubgoalBannerDisplay();
     renderMouseRadar(app.latestAction?.total_dx ?? 0, app.latestAction?.total_dy ?? 0);
     renderServerHealth();
     renderInferenceMetrics(true);
@@ -3100,6 +3198,14 @@ $("topPauseBtn").addEventListener("click", handlePauseToggle);
 $("stopBtn").addEventListener("click", handleStop);
 $("topStopBtn").addEventListener("click", handleStop);
 $("hotUpdateBtn").addEventListener("click", handleHotUpdate);
+$("sendGuidanceBtn").addEventListener("click", handleSendGuidance);
+$("clearSubgoalBtn").addEventListener("click", handleClearGuidance);
+$("guidanceInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();
+    if (!$("sendGuidanceBtn").disabled) handleSendGuidance();
+  }
+});
 $("advisorBtn").addEventListener("click", handleAdvisorTrigger);
 window.addEventListener("resize", renderMetricsChart);
 

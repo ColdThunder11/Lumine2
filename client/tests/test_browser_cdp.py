@@ -684,7 +684,10 @@ class BrowserPlatformBackendTests(unittest.TestCase):
     def test_3d_mouse_shim_v2_unshadows_media_pointer_lock_and_avoids_os_lock(self):
         # Prevents Tencent Welink (`t.requestPointerLock = t.requestPointerLock || ...`)
         # from bypassing our shim and triggering OS Pointer Lock drops -> enableReplenishEsc.
-        self.assertIn("SHIM_VERSION = 3", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("SHIM_VERSION = 6", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("game-player__event-layer", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("game-menu-fab", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("onMouseLeaveCapture", _JS_INSTALL_3D_MOUSE_SHIM)
         self.assertIn("video, canvas", _JS_INSTALL_3D_MOUSE_SHIM)
         self.assertIn("unshadowMediaPointerLock", _JS_INSTALL_3D_MOUSE_SHIM)
         self.assertIn("delete el[prop]", _JS_INSTALL_3D_MOUSE_SHIM)
@@ -780,6 +783,483 @@ class BrowserPlatformBackendTests(unittest.TestCase):
             self.assertLess(elapsed, 0.35)
         finally:
             env.close()
+
+    def test_pause_and_resume_handoff_preserves_3d_pointer_lock_without_cursor_overlay(self):
+        from lumine2_client.env.platforms.browser import _JS_INSTALL_3D_MOUSE_SHIM, _JS_PROBE_VIEWPORT
+
+        # Verify v5 shim supports complete pre-hook uninstall (prototype + DOM + global restoration).
+        self.assertIn("const SHIM_VERSION = 6;", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("const uninstall = () =>", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("removeCursorHideStyle()", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("Object.defineProperty(docProto, 'pointerLockElement', origDesc)", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("delete window.__lumine2MouseShim", _JS_INSTALL_3D_MOUSE_SHIM)
+        self.assertIn("data-lumine2-virtual-lock", _JS_PROBE_VIEWPORT)
+
+        video_rect = {"x": 0, "y": 0, "w": 1280, "h": 720, "srcW": 1280, "srcH": 720, "tag": "VIDEO"}
+        fake = FakeCdpClient(video_rect=video_rect, pointer_locked=True)
+        cfg = BackendConfig(
+            platform="browser",
+            input_method="cdp",
+            capture_method="cdp_screenshot",
+            options={"browser": {"viewport_mode": "emulate", "window_width": 1280, "window_height": 720, "draw_virtual_cursor": True}},
+        )
+        backend = BrowserCdpPlatformBackend(cfg, client=fake)
+        backend._settle_delay = 0.0
+        env = GeneralGameEnv(obs_fps=5, action_fps=30, backend=backend)
+        try:
+            env.reset()
+            self.assertTrue(backend.actuator.pointer_locked)
+            self.assertTrue(backend._metrics_overridden)
+
+            # Pause must completely restore pre-hook state: uninstall shim, clear viewport override, disable focus emulation.
+            fake.calls.clear()
+            env.on_pause()
+            methods = [m for m, _ in fake.calls]
+            eval_exprs = [
+                str(p.get("expression", ""))
+                for m, p in fake.calls
+                if m == "Runtime.evaluate"
+            ]
+            self.assertTrue(
+                any("__lumine2MouseShim.uninstall" in expr for expr in eval_exprs),
+                f"Expected shim.uninstall() on pause, got: {eval_exprs}",
+            )
+            self.assertIn("Emulation.clearDeviceMetricsOverride", methods)
+            self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": False}), fake.calls)
+            self.assertFalse(backend._metrics_overridden)
+
+            # Resume re-installs focus emulation, shim v5, and viewport override before probing.
+            fake.calls.clear()
+            fake.pointer_locked = True
+            env.on_resume_from_pause()
+            methods = [m for m, _ in fake.calls]
+            eval_exprs = [
+                str(p.get("expression", ""))
+                for m, p in fake.calls
+                if m == "Runtime.evaluate"
+            ]
+            self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": True}), fake.calls)
+            self.assertIn("Emulation.setDeviceMetricsOverride", methods)
+            self.assertTrue(backend._metrics_overridden)
+            shim_idx = next(
+                (i for i, e in enumerate(eval_exprs) if "SHIM_VERSION = 6" in e),
+                None,
+            )
+            probe_idx = next(
+                (i for i, e in enumerate(eval_exprs) if "pointerLocked" in e),
+                None,
+            )
+            self.assertIsNotNone(shim_idx)
+            self.assertIsNotNone(probe_idx)
+            self.assertLess(shim_idx, probe_idx)
+            # No 2D center_cursor mouseMoved should fire when 3D lock is active on resume.
+            mouse_moves = [
+                (m, p) for m, p in fake.calls if m == "Input.dispatchMouseEvent" and p.get("type") == "mouseMoved"
+            ]
+            self.assertEqual(mouse_moves, [])
+            # Observation frame in 3D mode must not get a 2D cursor overlaid.
+            dark = np.full((720, 1280, 3), 20, dtype=np.uint8)
+            out_3d = backend.postprocess_observation_frame(dark, None)
+            self.assertTrue(np.array_equal(out_3d, dark))
+        finally:
+            env.close()
+
+    def test_prepare_reset_reprobes_after_center_cursor_triggers_3d_lock(self):
+        video_rect = {"x": 0, "y": 0, "w": 1280, "h": 720, "srcW": 1280, "srcH": 720, "tag": "VIDEO"}
+        fake = FakeCdpClient(video_rect=video_rect, pointer_locked=False)
+        orig_send = fake.send
+
+        def _send_and_lock_on_move(method, params=None, timeout=5.0, abort_event=None):
+            if method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseMoved":
+                # Simulate Welink mouseenter calling requestPointerLock() when cursor moves onto <video>.
+                fake.pointer_locked = True
+            return orig_send(method, params, timeout=timeout, abort_event=abort_event)
+
+        fake.send = _send_and_lock_on_move  # type: ignore[method-assign]
+        cfg = BackendConfig(
+            platform="browser",
+            input_method="cdp",
+            capture_method="cdp_screenshot",
+            options={"browser": {"viewport_mode": "none", "draw_virtual_cursor": True}},
+        )
+        backend = BrowserCdpPlatformBackend(cfg, client=fake)
+        backend._settle_delay = 0.0
+        target = backend.attach_target()
+        try:
+            backend.prepare_reset_inputs(target, None)
+            self.assertTrue(backend.actuator.pointer_locked)
+            dark = np.full((720, 1280, 3), 20, dtype=np.uint8)
+            out = backend.postprocess_observation_frame(dark, target)
+            self.assertTrue(np.array_equal(out, dark))
+        finally:
+            backend.close()
+
+    def test_input_dispatch_timeout_reconnects_and_retries_without_crashing(self):
+        from lumine2_client.env.cdp_client import CdpTimeoutError
+
+        video_rect = {"x": 0, "y": 0, "w": 1280, "h": 720, "srcW": 1280, "srcH": 720, "tag": "VIDEO"}
+        tab = CdpTarget("tab-rec", "Cloud WW", "https://mc.kurogames.com/cloud/#/", "ws://127.0.0.1:9222/devtools/page/tab-rec")
+
+        c1 = FakeCdpClient(video_rect=video_rect, pointer_locked=False)
+        c2 = FakeCdpClient(video_rect=video_rect, pointer_locked=False)
+        orig_c1_send = c1.send
+
+        def _c1_timeout_on_key(method, params=None, timeout=5.0, abort_event=None):
+            if method == "Input.dispatchKeyEvent":
+                raise CdpTimeoutError(f"CDP command {method!r} timed out after {timeout:g}s")
+            return orig_c1_send(method, params, timeout=timeout, abort_event=abort_event)
+
+        c1.send = _c1_timeout_on_key  # type: ignore[method-assign]
+        created = [c1, c2]
+        idx = [0]
+
+        def factory(ws_url: str):
+            inst = created[min(idx[0], len(created) - 1)]
+            idx[0] += 1
+            return inst
+
+        cfg = BackendConfig(
+            platform="browser",
+            input_method="cdp",
+            capture_method="cdp_video",
+            options={"browser": {"viewport_mode": "emulate", "window_width": 1280, "window_height": 720}},
+        )
+        backend = BrowserCdpPlatformBackend(
+            cfg,
+            discover_fn=lambda url, timeout=2.0: [tab],
+            client_factory=factory,
+        )
+        backend._settle_delay = 0.0
+        try:
+            backend.attach_target()
+            self.assertIs(backend._client, c1)
+            # First Input.dispatchKeyEvent times out on c1 -> backend reconnects to c2 and retries!
+            ok = backend.actuator.set_key("esc", True)
+            self.assertTrue(ok)
+            self.assertFalse(c1.connected)
+            self.assertIs(backend._client, c2)
+            # c2 received restored session state (focus emulation, viewport override, shim) AND retried Escape!
+            c2_methods = [m for m, _ in c2.calls]
+            self.assertIn("Emulation.setFocusEmulationEnabled", c2_methods)
+            self.assertIn("Emulation.setDeviceMetricsOverride", c2_methods)
+            key_calls = [p for m, p in c2.calls if m == "Input.dispatchKeyEvent"]
+            self.assertTrue(any(p.get("key") == "Escape" and p.get("type") == "rawKeyDown" for p in key_calls))
+        finally:
+            backend.close()
+
+    def test_consecutive_input_timeouts_tolerate_brief_stall_then_escalate(self):
+        from lumine2_client.env.cdp_client import CdpTimeoutError
+
+        fake = FakeCdpClient()
+        orig_send = fake.send
+
+        def _always_timeout_key(method, params=None, timeout=5.0, abort_event=None):
+            if method == "Input.dispatchKeyEvent":
+                raise CdpTimeoutError("CDP command 'Input.dispatchKeyEvent' timed out after 2s")
+            return orig_send(method, params, timeout=timeout, abort_event=abort_event)
+
+        fake.send = _always_timeout_key  # type: ignore[method-assign]
+        cfg = BackendConfig(
+            platform="browser",
+            input_method="cdp",
+            capture_method="cdp_video",
+            options={"browser": {"viewport_mode": "none", "timeout": 1.0}},
+        )
+        backend = BrowserCdpPlatformBackend(cfg, client=fake)
+        backend._settle_delay = 0.0
+        try:
+            backend.attach_target()
+            # First 2 stalled input slices are tolerated without crashing the session.
+            self.assertTrue(backend.actuator.set_key("esc", True))
+            self.assertTrue(backend.actuator.set_key("esc", False))
+            # 3rd consecutive timeout escalates CdpTimeoutError (a subclass of CdpError).
+            with self.assertRaises(CdpTimeoutError):
+                backend.actuator.set_key("w", True)
+        finally:
+            backend.close()
+
+    def test_env_recover_from_error_restarts_closed_capture_and_reconnects(self):
+        from lumine2_client.env.cdp_client import CdpTimeoutError
+
+        video_rect = {"x": 0, "y": 0, "w": 1280, "h": 720, "srcW": 1280, "srcH": 720, "tag": "VIDEO"}
+        tab = CdpTarget("tab-auto", "Cloud WW", "https://mc.kurogames.com/cloud/#/", "ws://127.0.0.1:9222/devtools/page/tab-auto")
+        c1 = FakeCdpClient(video_rect=video_rect, pointer_locked=False)
+        c2 = FakeCdpClient(video_rect=video_rect, pointer_locked=False)
+        created = [c1, c2]
+        idx = [0]
+
+        def factory(ws_url: str):
+            inst = created[min(idx[0], len(created) - 1)]
+            idx[0] += 1
+            return inst
+
+        cfg = BackendConfig(
+            platform="browser",
+            input_method="cdp",
+            capture_method="cdp_video",
+            options={"browser": {"capture_fps": 30, "viewport_mode": "none"}},
+        )
+        backend = BrowserCdpPlatformBackend(
+            cfg,
+            discover_fn=lambda url, timeout=2.0: [tab],
+            client_factory=factory,
+        )
+        backend._settle_delay = 0.0
+        backend._recovery_delays = (0.0,)
+        env = GeneralGameEnv(obs_fps=5, action_fps=30, backend=backend)
+        try:
+            env.reset()
+            # Simulate a fatal capture failure + closed capture stream.
+            env._capture_failed(CdpTimeoutError("CDP command 'Runtime.evaluate' timed out after 4s"))
+            self.assertTrue(env.capture_closed.is_set())
+            self.assertIsNotNone(env.capture_error)
+
+            ok = env.recover_from_error(CdpTimeoutError("CDP command 'Input.dispatchKeyEvent' timed out after 4s"))
+            self.assertTrue(ok)
+            self.assertIs(backend._client, c2)
+            self.assertIsNone(env.capture_error)
+            self.assertFalse(env.capture_closed.is_set())
+            # Fresh frames flow again after recovery!
+            frame, _ = env.observe()
+            self.assertEqual(frame.shape, (45, 80, 3))
+        finally:
+            env.close()
+
+    def test_run_loop_auto_recovers_from_transient_action_and_observation_errors(self):
+        import io
+        from types import SimpleNamespace
+        from lumine2_client.env.action_continuity import ContinuitySettings
+        from lumine2_client.env.cdp_client import CdpTimeoutError
+        from lumine2_client.env.platforms.base import NullTakeoverGuard
+        from lumine2_client.run import run_loop
+
+        class FakeRecoveringEnv:
+            action_duration = 0.01
+
+            def __init__(self):
+                self.stop_event = threading.Event()
+                self.pause_event = threading.Event()
+                self.active_keys = set()
+                self.input_guard = None
+                self.obs_calls = 0
+                self.step_calls = 0
+                self.recover_calls = 0
+
+            def reset(self):
+                return np.zeros((32, 32, 3), dtype=np.uint8)
+
+            def create_takeover_guard(self, pause_seconds):
+                return NullTakeoverGuard(pause_seconds=pause_seconds)
+
+            def _check_stop(self):
+                if self.stop_event.is_set():
+                    raise KeyboardInterrupt
+
+            def _wait(self, s):
+                time.sleep(min(0.005, max(0.0, s)))
+
+            def _execute_no_op_action(self):
+                self.active_keys.clear()
+
+            def observe(self):
+                self.obs_calls += 1
+                if self.obs_calls == 2:
+                    raise RuntimeError("Screen capture closed")
+                return np.zeros((32, 32, 3), dtype=np.uint8), {
+                    "observation_captured_at_unix": time.time(),
+                    "observation_frame_id": self.obs_calls,
+                    "observation_age_ms": 1.0,
+                }
+
+            def step(self, action, **kwargs):
+                self.step_calls += 1
+                if self.step_calls == 1:
+                    raise CdpTimeoutError("CDP command 'Input.dispatchKeyEvent' timed out after 4s")
+                return None
+
+            def recover_from_error(self, exc):
+                self.recover_calls += 1
+                return True
+
+        class FakeModel:
+            mode = "instant"
+            model_name = "fake"
+            image_transport = "base64"
+
+            def reset(self):
+                pass
+
+            def complete(self, messages, model=None, *, observation_index=None):
+                return "<|action_start|>0 0 0<|action_sep|>W<|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_end|>"
+
+        env = FakeRecoveringEnv()
+        args = SimpleNamespace(
+            instruction="test auto recovery",
+            game="wuthering_waves_cn",
+            max_steps=3,
+            handoff_release_keys=True,
+            ui_cursor_sync=False,
+            user_mouse_pause_ms=0.0,
+            action_continuity=ContinuitySettings(mode="default"),
+            action_profile="default",
+        )
+        buf = io.StringIO()
+        run_loop(
+            env,
+            FakeModel(),
+            args,
+            buf,
+            system_prompt="sys",
+            prompt_template="tpl",
+        )
+        # Recovered once from obs #2 capture close and once from step #1 CdpTimeoutError,
+        # then executed step 3 cleanly to completion!
+        self.assertEqual(env.recover_calls, 2)
+        self.assertEqual(env.step_calls, 2)
+        logged = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(logged), 3)
+        self.assertEqual(logged[1].get("recovery_status"), "recovered")
+        self.assertEqual(logged[2].get("action_status"), "executed")
+
+    def test_fractional_dpr_emulated_viewport_uses_ceil_to_avoid_1278x718_truncation(self):
+        prev_size = get_target_frame_size()
+        try:
+            set_target_frame_size("1280x720")
+            fake = FakeCdpClient(
+                video_rect=None,
+                pointer_locked=False,
+                dpr=1.75,
+            )
+            fake.inner_size = (874, 395)
+            cfg = BackendConfig(
+                platform="browser",
+                input_method="cdp",
+                capture_method="cdp_video",
+                options={"browser": {"viewport_mode": "emulate", "capture_fps": 20}},
+            )
+            backend = BrowserCdpPlatformBackend(cfg, client=fake)
+            backend._settle_delay = 0.0
+            target = backend.attach_target()
+            # At dpr=1.75, ceil(1280/1.75)=732 (1281px -> even 1280) and ceil(720/1.75)=412 (721px -> even 720),
+            # preventing the 731x411 -> 1278x718 resolution truncation seen after pause/resume.
+            self.assertEqual(
+                [p for m, p in fake.calls if m == "Emulation.setDeviceMetricsOverride"],
+                [{
+                    "width": 732,
+                    "height": 412,
+                    "deviceScaleFactor": 0,
+                    "mobile": False,
+                    "screenWidth": 732,
+                    "screenHeight": 412,
+                }],
+            )
+            self.assertEqual(target.client_rect, (0, 0, 732, 412))
+            # Even if a cloud encoder still rounds ±2px to 1278x718, capture snaps cleanly to 1280x720.
+            snapped = backend._snap_near_target_frame(np.zeros((718, 1278, 3), dtype=np.uint8))
+            self.assertEqual(snapped.shape[:2], (720, 1280))
+            untouched = backend._snap_near_target_frame(np.zeros((45, 80, 3), dtype=np.uint8))
+            self.assertEqual(untouched.shape[:2], (45, 80))
+        finally:
+            set_target_frame_size(f"{prev_size[0]}x{prev_size[1]}" if prev_size else "auto")
+
+    def test_resume_from_pause_waits_for_cloud_video_renegotiation_and_clears_stale_frames(self):
+        prev_size = get_target_frame_size()
+        try:
+            set_target_frame_size("1280x720")
+            # Simulate paused ultrawide Chrome window (874x395 @ dpr=1.75 -> video 1530x690),
+            # then cloud stream renegotiates to 1280x720 on the second probe after resize nudge.
+            stage = {"probes_after_override": 0, "override_active": False}
+
+            class RenegotiatingCdpClient(FakeCdpClient):
+                def send(self, method, params=None, *, timeout=5.0, abort_event=None):
+                    self.calls.append((method, params or {}))
+                    if method == "Emulation.setDeviceMetricsOverride":
+                        stage["override_active"] = True
+                        stage["probes_after_override"] = 0
+                        self.inner_size = (int(params["width"]), int(params["height"]))
+                        return {}
+                    if method == "Emulation.clearDeviceMetricsOverride":
+                        stage["override_active"] = False
+                        self.inner_size = (874, 395)
+                        return {}
+                    if method == "Runtime.evaluate":
+                        expr = str((params or {}).get("expression") or "")
+                        if "pointerLocked" in expr:
+                            if stage["override_active"]:
+                                stage["probes_after_override"] += 1
+                                # First probe after override still reports old ultrawide 1530x690 stream.
+                                if stage["probes_after_override"] == 1:
+                                    target_dict = {
+                                        "x": 0, "y": 41, "w": 732, "h": 330,
+                                        "boxW": 874, "boxH": 395, "srcW": 1530, "srcH": 690, "tag": "VIDEO",
+                                    }
+                                else:
+                                    target_dict = {
+                                        "x": 0, "y": 0, "w": 732, "h": 412,
+                                        "boxW": 732, "boxH": 412, "srcW": 1280, "srcH": 720, "tag": "VIDEO",
+                                    }
+                            else:
+                                target_dict = {
+                                    "x": 0, "y": 0, "w": 874, "h": 395,
+                                    "boxW": 874, "boxH": 395, "srcW": 1530, "srcH": 690, "tag": "VIDEO",
+                                }
+                            return {
+                                "result": {
+                                    "value": {
+                                        "vw": self.inner_size[0],
+                                        "vh": self.inner_size[1],
+                                        "ow": self.inner_size[0] + 15,
+                                        "oh": self.inner_size[1] + 94,
+                                        "dpr": 1.75,
+                                        "target": target_dict,
+                                        "pointerLocked": True,
+                                    }
+                                }
+                            }
+                        return super().send(method, params, timeout=timeout, abort_event=abort_event)
+                    return super().send(method, params, timeout=timeout, abort_event=abort_event)
+
+            fake = RenegotiatingCdpClient(dpr=1.75, pointer_locked=True)
+            fake.inner_size = (874, 395)
+            cfg = BackendConfig(
+                platform="browser",
+                input_method="cdp",
+                capture_method="cdp_screenshot",
+                options={"browser": {"viewport_mode": "emulate", "capture_fps": 20}},
+            )
+            backend = BrowserCdpPlatformBackend(cfg, client=fake)
+            backend._settle_delay = 0.005
+            backend._viewport_settle_timeout = 0.5
+            env = GeneralGameEnv(obs_fps=5, action_fps=30, backend=backend)
+            try:
+                env.reset()
+                self.assertEqual(backend._viewport_rect, (0, 0, 732, 412))
+                # Pause restores full window and suspends capture thread.
+                env.on_pause()
+                self.assertTrue(backend._capture_suspended.is_set())
+                # Simulate a stale pre-resume frame sitting in env.frame_buffer.
+                stale = np.full((577, 1280, 3), 99, dtype=np.uint8)
+                env._store_frame(stale)
+                self.assertIsNotNone(env.frame_buffer)
+
+                fake.calls.clear()
+                env.on_resume_from_pause()
+
+                # Capture must be unsuspended again, resize event nudged for oversized/ultrawide video,
+                # surface settled to 732x412 (16:9 1280x720), and stale frame buffer cleared.
+                self.assertFalse(backend._capture_suspended.is_set())
+                self.assertEqual(backend._viewport_rect, (0, 0, 732, 412))
+                self.assertEqual(backend._video_src_size, (1280, 720))
+                self.assertTrue(
+                    any(
+                        m == "Runtime.evaluate" and "new Event('resize')" in str(p.get("expression") or "")
+                        for m, p in fake.calls
+                    )
+                )
+            finally:
+                env.close()
+        finally:
+            set_target_frame_size(f"{prev_size[0]}x{prev_size[1]}" if prev_size else "auto")
 
 
 class BrowserAndVramTelemetryTests(unittest.TestCase):

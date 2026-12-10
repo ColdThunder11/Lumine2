@@ -181,6 +181,20 @@ class LumineWebRequestHandler(BaseHTTPRequestHandler):
                 state = self.controller.update_instruction(str(body.get("instruction") or ""))
                 self._send_json({"ok": True, "state": state})
                 return
+            if path == "/api/session/guidance":
+                if body.get("clear") is True:
+                    state = self.controller.clear_guidance()
+                else:
+                    state = self.controller.set_guidance(
+                        str(body.get("guidance") or ""),
+                        ttl_seconds=body.get("ttl_seconds"),
+                    )
+                self._send_json({"ok": True, "state": state})
+                return
+            if path == "/api/session/guidance/clear":
+                state = self.controller.clear_guidance()
+                self._send_json({"ok": True, "state": state})
+                return
             if path == "/api/advisor/trigger":
                 self._send_json(self.controller.trigger_advisor())
                 return

@@ -446,9 +446,22 @@ class PlatformBackend(ABC):
         """Center a free UI cursor inside the game client area on focus/resume (no-op in 3D mode)."""
         return False
 
+    def on_pause(self, target: TargetInfo | None, env: Any) -> None:
+        """Hook called when manual pause or human takeover pause begins."""
+        return None
+
     def on_resume(self, target: TargetInfo | None, env: Any) -> None:
         """Hook called after manual pause or human takeover pause ends."""
         return None
+
+    def recover_from_error(
+        self,
+        exc: BaseException,
+        target: TargetInfo | None,
+        env: Any,
+    ) -> bool:
+        """Attempt backend recovery after a transient runtime error; return True to continue."""
+        return False
 
     def move_mouse_mapped(
         self,

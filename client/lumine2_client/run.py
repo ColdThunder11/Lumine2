@@ -7,6 +7,7 @@ import time
 
 from lumine2_client.step_log import StepLogger
 from lumine2_client.cli import build_system_prompt, prompt_language, run_evaluation
+from lumine2_client.model.advisor import compose_staged_instruction
 
 _HUMAN_TAKEOVER_RESUME_NOTE_ZH = (
     "[系统提示：刚才已暂停并由人类玩家接管操作了一段时间，当前游戏画面、角色位置、视角或界面状态可能已经发生改变。"
@@ -16,6 +17,19 @@ _HUMAN_TAKEOVER_RESUME_NOTE_EN = (
     "[System notice: Control was just paused and taken over by a human player temporarily, so the game screen, "
     "character position, camera, or UI state may have changed. Re-evaluate the situation from this latest frame before acting.]"
 )
+
+DEFAULT_USER_GUIDANCE_TTL_SECONDS = 120.0
+USER_GUIDANCE_REMINDER_INTERVAL_STEPS = 35
+USER_GUIDANCE_MAX_REMINDERS = 2
+
+
+def _format_user_guidance_note(guidance: str, *, language: str = "zh", is_reminder: bool = False) -> str:
+    text = guidance.strip()
+    if language == "en":
+        prefix = "Live user guidance reminder" if is_reminder else "Updated live user guidance"
+        return f"[{prefix}: {text}. Follow this immediately based on the current screenshot.]"
+    prefix = "用户实时引导提醒" if is_reminder else "最新用户实时引导"
+    return f"[{prefix}：{text} 请直接结合当前画面立刻执行下一步操作，不要忽略也不要原地发呆。]"
 
 
 RETRY_BACKOFF_SECONDS = 0.25
@@ -351,6 +365,8 @@ class RuntimeHooks:
     on_advisor_event: object = None
     on_instruction_change: object = None
     poll_instruction: object = None
+    poll_guidance: object = None
+    on_guidance_change: object = None
 
 
 def _emit_hook(hooks, name, *args, **kwargs):
@@ -414,8 +430,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     wait_fresh_min_wait = ui_move_min_wait
     wait_fresh_change = False
     advisor_future = None
+    advisor_submitted_at = None
     advisor_trigger_reason = None
     advisor_trigger_signals = ()
+    advisor_expires_at_unix = None
     pending_advisor_log = None
     active_record = None
     active_timing = {}
@@ -427,12 +445,47 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     recovery_record = None
     retry = RetryBackoff()
     started = time.perf_counter()
-    resume_notice_text = (
-        _HUMAN_TAKEOVER_RESUME_NOTE_EN
-        if prompt_language(getattr(args, "game", "") or "") == "en"
-        else _HUMAN_TAKEOVER_RESUME_NOTE_ZH
-    )
+    lang = prompt_language(getattr(args, "game", "") or "")
+    resume_notice_text = _HUMAN_TAKEOVER_RESUME_NOTE_EN if lang == "en" else _HUMAN_TAKEOVER_RESUME_NOTE_ZH
     pending_resume_note = None
+    manual_guidance_text = None
+    manual_guidance_applied_at = None
+    manual_guidance_ttl = DEFAULT_USER_GUIDANCE_TTL_SECONDS
+    manual_guidance_expires_at_unix = None
+    manual_guidance_pending_note = None
+    manual_guidance_steps_since_note = 0
+    manual_guidance_reminders_sent = 0
+
+    def active_subgoal_info():
+        if manual_guidance_text:
+            return manual_guidance_text, "user", manual_guidance_expires_at_unix
+        if advisor_enabled and advisor.active_subgoal:
+            return advisor.active_subgoal, "advisor", advisor_expires_at_unix
+        return None, None, None
+
+    def clear_manual_guidance(*, reset_advisor_subgoal: bool = False):
+        nonlocal manual_guidance_text, manual_guidance_applied_at, manual_guidance_ttl
+        nonlocal manual_guidance_expires_at_unix, manual_guidance_pending_note
+        nonlocal manual_guidance_steps_since_note, manual_guidance_reminders_sent
+        nonlocal advisor_expires_at_unix
+        manual_guidance_text = None
+        manual_guidance_applied_at = None
+        manual_guidance_ttl = DEFAULT_USER_GUIDANCE_TTL_SECONDS
+        manual_guidance_expires_at_unix = None
+        manual_guidance_pending_note = None
+        manual_guidance_steps_since_note = 0
+        manual_guidance_reminders_sent = 0
+        if reset_advisor_subgoal and advisor_enabled:
+            advisor.active_subgoal = None
+            advisor.subgoal_applied_at = None
+            if hasattr(advisor, "_pending_user_note"):
+                advisor._pending_user_note = None
+            if hasattr(advisor, "_steps_since_subgoal_note"):
+                advisor._steps_since_subgoal_note = 0
+            if hasattr(advisor, "_subgoal_reminders_sent"):
+                advisor._subgoal_reminders_sent = 0
+            advisor.reset_tracking()
+            advisor_expires_at_unix = None
 
     def apply_instruction(new_instruction):
         nonlocal instruction, current_system_prompt
@@ -445,15 +498,24 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             current_system_prompt = system_prompt.replace(args.instruction, new_instruction, 1)
         else:
             current_system_prompt = system_prompt
+        subgoal, source, expires_at = active_subgoal_info()
         _emit_hook(
             runtime_hooks,
             "on_instruction_change",
             args.instruction,
             instruction,
-            advisor.active_subgoal if advisor_enabled else None,
+            subgoal,
+        )
+        _emit_hook(
+            runtime_hooks,
+            "on_guidance_change",
+            subgoal,
+            source,
+            expires_at,
         )
 
     def apply_pending_base_instruction():
+        nonlocal advisor_expires_at_unix
         new_base = _emit_hook(runtime_hooks, "poll_instruction")
         if not isinstance(new_base, str):
             return
@@ -461,12 +523,90 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
         if not cleaned or cleaned == args.instruction:
             return
         args.instruction = cleaned
+        clear_manual_guidance()
+        advisor_expires_at_unix = None
         if advisor_enabled:
             effective = advisor.update_base_instruction(cleaned)
             apply_instruction(effective)
         else:
             apply_instruction(cleaned)
         print(f"[Instruction] Updated task instruction: {cleaned}", flush=True)
+
+    def apply_pending_guidance():
+        nonlocal manual_guidance_text, manual_guidance_applied_at, manual_guidance_ttl
+        nonlocal manual_guidance_expires_at_unix, manual_guidance_pending_note
+        nonlocal manual_guidance_steps_since_note, manual_guidance_reminders_sent
+        polled = _emit_hook(runtime_hooks, "poll_guidance")
+        if polled is None:
+            return
+        raw_ttl = None
+        if isinstance(polled, (tuple, list)) and len(polled) >= 2:
+            raw_text, raw_ttl = polled[0], polled[1]
+        elif isinstance(polled, str):
+            raw_text = polled
+        else:
+            return
+        cleaned = str(raw_text or "").strip()
+        if not cleaned:
+            had_active = bool(manual_guidance_text or (advisor_enabled and advisor.active_subgoal))
+            clear_manual_guidance(reset_advisor_subgoal=True)
+            apply_instruction(args.instruction)
+            if had_active:
+                print("[Guidance] Active guidance cleared; resuming main objective.", flush=True)
+            return
+        ttl = DEFAULT_USER_GUIDANCE_TTL_SECONDS
+        if raw_ttl is not None:
+            try:
+                parsed_ttl = float(raw_ttl)
+                if parsed_ttl > 0:
+                    ttl = parsed_ttl
+            except (TypeError, ValueError):
+                pass
+        # User real-time guidance supersedes any active cloud advisor sub-goal.
+        clear_manual_guidance(reset_advisor_subgoal=True)
+        now_mono = time.monotonic()
+        manual_guidance_text = cleaned
+        manual_guidance_applied_at = now_mono
+        manual_guidance_ttl = ttl
+        manual_guidance_expires_at_unix = round(time.time() + ttl, 3)
+        manual_guidance_pending_note = _format_user_guidance_note(cleaned, language=lang, is_reminder=False)
+        manual_guidance_steps_since_note = 0
+        manual_guidance_reminders_sent = 0
+        effective = compose_staged_instruction(args.instruction, cleaned, language=lang)
+        apply_instruction(effective)
+        print(f"[Guidance] Applied live user guidance ({ttl:g}s): {cleaned}", flush=True)
+
+    def check_manual_guidance_expiry() -> bool:
+        if (
+            manual_guidance_text
+            and manual_guidance_applied_at is not None
+            and manual_guidance_ttl > 0
+            and (time.monotonic() - manual_guidance_applied_at) >= manual_guidance_ttl
+        ):
+            clear_manual_guidance()
+            apply_instruction(args.instruction)
+            print("[Guidance] Live user guidance expired; resuming main objective.", flush=True)
+            return True
+        return False
+
+    def consume_manual_guidance_note() -> tuple[str | None, bool]:
+        nonlocal manual_guidance_pending_note, manual_guidance_steps_since_note, manual_guidance_reminders_sent
+        if manual_guidance_pending_note:
+            note = manual_guidance_pending_note
+            manual_guidance_pending_note = None
+            manual_guidance_steps_since_note = 0
+            return note, True
+        if manual_guidance_text:
+            manual_guidance_steps_since_note += 1
+            if (
+                USER_GUIDANCE_REMINDER_INTERVAL_STEPS > 0
+                and manual_guidance_steps_since_note >= USER_GUIDANCE_REMINDER_INTERVAL_STEPS
+                and manual_guidance_reminders_sent < USER_GUIDANCE_MAX_REMINDERS
+            ):
+                manual_guidance_steps_since_note = 0
+                manual_guidance_reminders_sent += 1
+                return _format_user_guidance_note(manual_guidance_text, language=lang, is_reminder=True), True
+        return None, False
 
     def flush_records():
         # Preserve observation order for history/video readers, including an
@@ -481,10 +621,12 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, requested_at, pending_advisor_log, pending_resume_note
+        nonlocal requests, requested_at, pending_advisor_log, pending_resume_note, advisor_expires_at_unix
         nonlocal wait_fresh_after_monotonic, wait_fresh_timeout, wait_fresh_min_wait, wait_fresh_change
         game._check_stop()
         apply_pending_base_instruction()
+        apply_pending_guidance()
+        check_manual_guidance_expiry()
         if wait_fresh_after_monotonic is not None:
             wait_fn = getattr(game, "wait_for_fresh_frame", None)
             if callable(wait_fn):
@@ -505,11 +647,17 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
         _emit_hook(runtime_hooks, "on_frame", obs, metadata)
         if advisor_enabled:
             if advisor.observe_frame(obs):
-                apply_instruction(advisor.current_instruction)
-                print("[Advisor] Staged guidance expired after progress; resuming main objective.", flush=True)
+                advisor_expires_at_unix = None
+                if not manual_guidance_text:
+                    apply_instruction(advisor.current_instruction)
+                    print("[Advisor] Staged guidance expired after progress; resuming main objective.", flush=True)
         if continuity is not None:
             requested_at = time.monotonic()
         obs_meta = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
+        active_sg, active_sg_source, _ = active_subgoal_info()
+        if active_sg:
+            obs_meta["active_subgoal"] = active_sg
+            obs_meta["subgoal_source"] = active_sg_source
         if pending_advisor_log is not None:
             obs_meta["advisor_event"] = pending_advisor_log
             pending_advisor_log = None
@@ -522,7 +670,12 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             note_parts.append(pending_resume_note)
             pending_resume_note = None
             force_thinking = True
-        if advisor_enabled:
+        manual_note, manual_force = consume_manual_guidance_note()
+        if manual_note:
+            note_parts.append(manual_note)
+        if manual_force:
+            force_thinking = True
+        elif advisor_enabled and not manual_guidance_text:
             consume_note = getattr(advisor, "consume_user_note", None)
             if callable(consume_note):
                 advisor_note, advisor_force = consume_note()
@@ -544,13 +697,51 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
         requests += 1
         return future
 
-    def collect_action():
+    MAX_CONSECUTIVE_ENV_RECOVERIES = 5
+    consecutive_env_recoveries = 0
+
+    def try_recover_env(exc: BaseException, phase: str) -> bool:
+        nonlocal consecutive_env_recoveries, queued, pending_resume_note
+        nonlocal await_fresh_frame_after_executing, wait_fresh_after_monotonic, await_fresh_frame_wait_change
+        if isinstance(exc, KeyboardInterrupt):
+            return False
+        if consecutive_env_recoveries >= MAX_CONSECUTIVE_ENV_RECOVERIES:
+            return False
+        recover_fn = getattr(game, "recover_from_error", None)
+        if not callable(recover_fn):
+            return False
+        if not recover_fn(exc):
+            return False
+        consecutive_env_recoveries += 1
+        if queued is not None:
+            _, qrec = queued
+            qrec["action_status"] = "discarded"
+            queued = None
+        await_fresh_frame_after_executing = False
+        await_fresh_frame_wait_change = False
+        wait_fresh_after_monotonic = None
+        pending_resume_note = resume_notice_text
+        _emit_hook(runtime_hooks, "on_active_keys", sorted(getattr(game, "active_keys", ())))
+        print(
+            f"[Recovery {consecutive_env_recoveries}/{MAX_CONSECUTIVE_ENV_RECOVERIES}] "
+            f"{phase.capitalize()} error ({type(exc).__name__}: {exc}) recovered; continuing session.",
+            flush=True,
+        )
+        return True
+
+    def collect_action(*, allow_recovery: bool = True):
+        nonlocal consecutive_env_recoveries
+        recovered = False
         try:
             executing.result()
         except BaseException as exc:
             active_record.update(action_status="interrupted",
                                  action_error=f"{type(exc).__name__}: {exc}")
-            raise
+            if allow_recovery and try_recover_env(exc, "action"):
+                active_record["recovery_status"] = "recovered"
+                recovered = True
+            else:
+                raise
         finally:
             active_record.update(active_timing)
             if "action_started_monotonic" in active_timing:
@@ -560,6 +751,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     active_timing["action_slices_finished_monotonic"] - started) * 1000
             if "action_finished_monotonic" in active_timing:
                 active_record["action_finished_elapsed_ms"] = (active_timing["action_finished_monotonic"] - started) * 1000
+        if recovered:
+            return
+        consecutive_env_recoveries = 0
         active_record.update(action_status="executed",
                              action_completed_at_unix=active_timing["action_finished_at_unix"],
                              action_completed_elapsed_ms=active_record["action_finished_elapsed_ms"])
@@ -607,13 +801,17 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
 
             manual_paused = False
             mouse_paused = False
+            backend_paused = False
             while True:
                 game._check_stop()
                 logger.check()
                 apply_pending_base_instruction()
+                apply_pending_guidance()
+                check_manual_guidance_expiry()
                 manual_now = is_manual_paused()
                 if manual_paused and not manual_now:
                     manual_paused = False
+                    backend_paused = False
                     # Clear pre-resume mouse/keyboard activity (e.g. clicking WebUI Resume or Ctrl+F12)
                     # before refocusing and initializing cursor position so centering is not aborted.
                     mouse_guard.clear()
@@ -653,6 +851,11 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     if executing is None:
                         game._execute_no_op_action()
                         _emit_hook(runtime_hooks, "on_active_keys", [])
+                        if not backend_paused:
+                            backend_paused = True
+                            on_pause = getattr(game, "on_pause", None)
+                            if callable(on_pause):
+                                on_pause()
                     if queued is not None:
                         _, qrec = queued
                         qrec["action_status"] = "discarded"
@@ -666,6 +869,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     continue
                 elif mouse_paused:
                     mouse_paused = False
+                    backend_paused = False
                     mouse_guard.clear()
                     refocus = getattr(game, "refocus_game_window", None)
                     if callable(refocus):
@@ -705,37 +909,72 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                             pending_advisor_log["matched_signals"] = list(advisor_trigger_signals)
                         print(f"[Advisor ({reason})] Request failed (retry in {retry_backoff:g}s): {exc}", flush=True)
                     else:
-                        changed, new_inst = advisor.apply_advice(advice)
-                        if changed:
-                            apply_instruction(new_inst)
-                        pending_advisor_log = {
-                            "trigger": reason,
-                            "status": "applied",
-                            "latency_ms": advice.latency_ms,
-                            "stuck": advice.stuck,
-                            "diagnosis": advice.diagnosis,
-                            "subgoal": advice.subgoal,
-                            "resume_main_goal": advice.resume_main_goal,
-                            "instruction_changed": changed,
-                        }
-                        if advisor_trigger_signals:
-                            pending_advisor_log["matched_signals"] = list(advisor_trigger_signals)
-                        if advice.subgoal:
+                        superseded_by_user = bool(
+                            manual_guidance_text
+                            and manual_guidance_applied_at is not None
+                            and advisor_submitted_at is not None
+                            and manual_guidance_applied_at >= advisor_submitted_at
+                        )
+                        if superseded_by_user:
+                            pending_advisor_log = {
+                                "trigger": reason,
+                                "status": "superseded",
+                                "latency_ms": advice.latency_ms,
+                                "stuck": advice.stuck,
+                                "diagnosis": advice.diagnosis,
+                                "subgoal": advice.subgoal,
+                                "resume_main_goal": advice.resume_main_goal,
+                                "instruction_changed": False,
+                            }
+                            if advisor_trigger_signals:
+                                pending_advisor_log["matched_signals"] = list(advisor_trigger_signals)
                             print(
                                 f"[Advisor ({reason}, {advice.latency_ms:.0f}ms)] "
-                                f"{advice.diagnosis or 'Stuck detected'} -> 阶段指引: {advice.subgoal}",
+                                "Skipped applying stale advice because newer live user guidance is active.",
                                 flush=True,
                             )
                         else:
-                            print(
-                                f"[Advisor ({reason}, {advice.latency_ms:.0f}ms)] "
-                                f"{advice.diagnosis or 'Progress OK'} -> 恢复主目标",
-                                flush=True,
-                            )
+                            if advice.subgoal:
+                                clear_manual_guidance()
+                                ttl_s = float(getattr(advisor.settings, "subgoal_ttl_seconds", 0.0) or 0.0)
+                                advisor_expires_at_unix = round(time.time() + ttl_s, 3) if ttl_s > 0 else None
+                            else:
+                                advisor_expires_at_unix = None
+                            changed, new_inst = advisor.apply_advice(advice)
+                            if changed:
+                                apply_instruction(new_inst)
+                            elif advice.subgoal:
+                                subgoal, source, expires_at = active_subgoal_info()
+                                _emit_hook(runtime_hooks, "on_guidance_change", subgoal, source, expires_at)
+                            pending_advisor_log = {
+                                "trigger": reason,
+                                "status": "applied",
+                                "latency_ms": advice.latency_ms,
+                                "stuck": advice.stuck,
+                                "diagnosis": advice.diagnosis,
+                                "subgoal": advice.subgoal,
+                                "resume_main_goal": advice.resume_main_goal,
+                                "instruction_changed": changed,
+                            }
+                            if advisor_trigger_signals:
+                                pending_advisor_log["matched_signals"] = list(advisor_trigger_signals)
+                            if advice.subgoal:
+                                print(
+                                    f"[Advisor ({reason}, {advice.latency_ms:.0f}ms)] "
+                                    f"{advice.diagnosis or 'Stuck detected'} -> 阶段指引: {advice.subgoal}",
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    f"[Advisor ({reason}, {advice.latency_ms:.0f}ms)] "
+                                    f"{advice.diagnosis or 'Progress OK'} -> 恢复主目标",
+                                    flush=True,
+                                )
                     finally:
                         if pending_advisor_log is not None:
                             _emit_hook(runtime_hooks, "on_advisor_event", dict(pending_advisor_log))
                         advisor_future = None
+                        advisor_submitted_at = None
                         advisor_trigger_reason = None
                         advisor_trigger_signals = ()
 
@@ -782,6 +1021,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                         advisor_trigger_signals = advisor.last_trigger_signals
                         images_b64, context_text = advisor.prepare_request(reason)
                         advisor_trigger_reason = reason
+                        advisor_submitted_at = time.monotonic()
                         _emit_hook(runtime_hooks, "on_advisor_triggered", reason, advisor_trigger_signals)
                         advisor_future = advisor_executor.submit(
                             advisor.request_advice, images_b64, context_text,
@@ -846,7 +1086,11 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                                 recovery_record["context_recovery_status"] = "completed"
                                 recovery_record = None
                                 invalid_actions = 0
-                                if advisor_enabled:
+                                if manual_guidance_text:
+                                    apply_instruction(
+                                        compose_staged_instruction(args.instruction, manual_guidance_text, language=lang)
+                                    )
+                                elif advisor_enabled:
                                     advisor.reset_tracking()
                                     apply_instruction(advisor.current_instruction)
                                 else:
@@ -856,7 +1100,12 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                             finally:
                                 attempt["finished_at_unix"] = time.time()
                         if recovery_record is None:
-                            pending = submit_observation()
+                            try:
+                                pending = submit_observation()
+                            except Exception as exc:
+                                if not try_recover_env(exc, "observation"):
+                                    raise
+                                retry.defer()
 
                 if executing is None and queued is not None:
                     action, active_record = queued
@@ -927,7 +1176,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             # Stop can race with a successfully completed batch. Read its real
             # outcome after the input worker has drained instead of guessing.
             try:
-                collect_action()
+                collect_action(allow_recovery=False)
             except BaseException:
                 pass  # Status/error are logged; preserve the original exit.
         try:

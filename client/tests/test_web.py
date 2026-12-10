@@ -93,6 +93,8 @@ class FakeModelClient:
     def __init__(self):
         self.mode = "reasoning"
         self.seen_system_prompts = []
+        self.seen_user_notes = []
+        self.seen_force_thinking = []
         self.last_reasoning_context = None
         self.last_request_timing = None
 
@@ -114,8 +116,16 @@ class FakeModelClient:
     def reset(self):
         pass
 
-    def complete(self, messages, model=None, *, observation_index=None):
+    def complete(self, messages, model=None, *, observation_index=None, force_thinking=False):
         self.seen_system_prompts.append(messages[0]["content"])
+        user_content = messages[1]["content"] if len(messages) > 1 else []
+        texts = [
+            item.get("text", "")
+            for item in (user_content if isinstance(user_content, list) else [])
+            if isinstance(item, dict) and item.get("type") == "text"
+        ]
+        self.seen_user_notes.append("\n".join(texts) if texts else None)
+        self.seen_force_thinking.append(bool(force_thinking))
         self.last_request_timing = {
             "request_bytes": 12345,
             "response_bytes": 456,
@@ -326,6 +336,70 @@ class TestHotInstructionAndAdvisor(unittest.TestCase):
         self.assertGreaterEqual(len(model.seen_system_prompts), 2)
         self.assertIn("初始任务", model.seen_system_prompts[0])
         self.assertTrue(any("热更新后的新目标" in p for p in model.seen_system_prompts[1:]))
+
+    def test_run_loop_live_user_guidance_without_advisor_and_ttl_expiry(self):
+        stop = threading.Event()
+        pause = threading.Event()
+        game = FakeGameEnv(stop, pause)
+        model = FakeModelClient()
+        args = parse_args(["--game", "arknights_endfield_cn", "--max-steps", "4", "--user-mouse-pause-ms", "0"])
+        args.instruction = "主线任务"
+        args.handoff_release_keys = frozenset()
+
+        pending_guidance = []
+        guidance_events = []
+        step_counter = {"n": 0}
+        injected = {"done": False}
+
+        def poll_guidance():
+            return pending_guidance.pop(0) if pending_guidance else None
+
+        def on_guidance_change(subgoal, source, expires_at):
+            guidance_events.append((subgoal, source, expires_at))
+
+        def on_step(record, action, keys):
+            step_counter["n"] += 1
+            if step_counter["n"] == 1 and not injected["done"]:
+                injected["done"] = True
+                pending_guidance.append(("先右转上楼梯", 0.08))
+            elif step_counter["n"] == 2:
+                # Let the short TTL expire before the next observation.
+                time.sleep(0.11)
+
+        hooks = RuntimeHooks(
+            poll_guidance=poll_guidance,
+            on_guidance_change=on_guidance_change,
+            on_step=on_step,
+        )
+        fout = io.StringIO()
+        run_loop(
+            game,
+            model,
+            args,
+            fout,
+            system_prompt="任务：主线任务",
+            prompt_template="任务：<instruction>",
+            reasoning_history_rounds=4,
+            advisor=None,
+            runtime_hooks=hooks,
+        )
+        self.assertEqual(len(model.seen_system_prompts), 4)
+        self.assertEqual(model.seen_system_prompts[0], "任务：主线任务")
+        # Step 2 (index 1) must have received the staged live user guidance + immediate force_thinking note.
+        guided_indices = [
+            i for i, prompt in enumerate(model.seen_system_prompts)
+            if "先右转上楼梯" in prompt and "主线任务" in prompt
+        ]
+        self.assertTrue(guided_indices)
+        first_guided = guided_indices[0]
+        self.assertIsNotNone(model.seen_user_notes[first_guided])
+        self.assertIn("最新用户实时引导：先右转上楼梯", model.seen_user_notes[first_guided])
+        self.assertTrue(model.seen_force_thinking[first_guided])
+        # After TTL expiration, the final step must have reverted cleanly to the base main objective.
+        self.assertEqual(model.seen_system_prompts[-1], "任务：主线任务")
+        # Guidance change events must record activation ("user") and expiration (None).
+        self.assertTrue(any(sg == "先右转上楼梯" and src == "user" and isinstance(exp, float) for sg, src, exp in guidance_events))
+        self.assertEqual(guidance_events[-1], (None, None, None))
 
 
 class TestWebServerEndToEnd(unittest.TestCase):
@@ -654,6 +728,120 @@ class TestWebServerEndToEnd(unittest.TestCase):
             self.assertEqual(s_reuse.advisor.api_key, "sk-secret-test-key")
         finally:
             ctrl2.shutdown()
+
+    def test_web_live_guidance_endpoints_validation_set_and_clear(self):
+        # UI must expose the real-time guidance controls & clearable banner.
+        r_html = requests.get(f"{self.base_url}/", timeout=3)
+        self.assertEqual(r_html.status_code, 200)
+        for elem_id in ("guidanceInput", "guidanceTtlSelect", "sendGuidanceBtn", "clearSubgoalBtn", "subgoalBannerFlag"):
+            self.assertIn(elem_id, r_html.text)
+
+        # Idle session rejects guidance submission.
+        r_idle = requests.post(
+            f"{self.base_url}/api/session/guidance",
+            json={"guidance": "向右转", "ttl_seconds": 120},
+            timeout=3,
+        )
+        self.assertEqual(r_idle.status_code, 409)
+
+        # Start session without Cloud Advisor enabled.
+        r_start = requests.post(
+            f"{self.base_url}/api/session/start",
+            json={
+                "game": "arknights_endfield_cn",
+                "instruction": "长期主线任务",
+                "process_name": "Endfield.exe",
+                "input_method": "sendinput",
+                "capture_method": "monitor",
+                "frame_size": "640x360",
+                "start_delay": 0,
+                "advisor_enabled": False,
+            },
+            timeout=3,
+        )
+        self.assertEqual(r_start.status_code, 200)
+        self.assertTrue(_wait_until(lambda: len(self.fake_model.seen_system_prompts) >= 1, timeout=4.0))
+
+        # Validation checks.
+        self.assertEqual(
+            requests.post(f"{self.base_url}/api/session/guidance", json={"guidance": "   "}, timeout=3).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base_url}/api/session/guidance",
+                json={"guidance": "向右走", "ttl_seconds": 5},
+                timeout=3,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base_url}/api/session/guidance",
+                json={"guidance": "向右走", "ttl_seconds": 999},
+                timeout=3,
+            ).status_code,
+            400,
+        )
+
+        # Send valid real-time guidance with 180s TTL.
+        before = time.time()
+        r_guide = requests.post(
+            f"{self.base_url}/api/session/guidance",
+            json={"guidance": "先向右走跳过小怪", "ttl_seconds": 180},
+            timeout=3,
+        )
+        self.assertEqual(r_guide.status_code, 200)
+        st = r_guide.json()["state"]
+        self.assertEqual(st["base_instruction"], "长期主线任务")
+        self.assertEqual(st["active_subgoal"], "先向右走跳过小怪")
+        self.assertEqual(st["subgoal_source"], "user")
+        self.assertIn("长期主线任务", st["effective_instruction"])
+        self.assertIn("先向右走跳过小怪", st["effective_instruction"])
+        self.assertGreaterEqual(st["subgoal_expires_at"], before + 170)
+
+        self.assertTrue(
+            _wait_until(
+                lambda: any("先向右走跳过小怪" in p for p in self.fake_model.seen_system_prompts),
+                timeout=4.0,
+            )
+        )
+        self.assertTrue(
+            any(
+                note and "最新用户实时引导：先向右走跳过小怪" in note
+                for note in self.fake_model.seen_user_notes
+            )
+        )
+
+        # Clear guidance and verify restoration of base_instruction.
+        seen_before_clear = len(self.fake_model.seen_system_prompts)
+        r_clear = requests.post(f"{self.base_url}/api/session/guidance/clear", json={}, timeout=3)
+        self.assertEqual(r_clear.status_code, 200)
+        st_cleared = r_clear.json()["state"]
+        self.assertIsNone(st_cleared["active_subgoal"])
+        self.assertIsNone(st_cleared["subgoal_source"])
+        self.assertIsNone(st_cleared["subgoal_expires_at"])
+        self.assertEqual(st_cleared["effective_instruction"], "长期主线任务")
+
+        self.assertTrue(
+            _wait_until(
+                lambda: any(
+                    "先向右走跳过小怪" not in p
+                    for p in self.fake_model.seen_system_prompts[seen_before_clear:]
+                ),
+                timeout=4.0,
+            )
+        )
+
+        # Stop cleanly.
+        r_stop = requests.post(f"{self.base_url}/api/session/stop", json={}, timeout=3)
+        self.assertEqual(r_stop.status_code, 200)
+        self.assertTrue(
+            _wait_until(
+                lambda: requests.get(f"{self.base_url}/api/state", timeout=2).json()["state"]["status"] == "idle",
+                timeout=4.0,
+            )
+        )
 
 
 if __name__ == "__main__":

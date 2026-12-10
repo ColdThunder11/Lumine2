@@ -36,6 +36,10 @@ class CdpError(RuntimeError):
     """Raised when CDP discovery, transport, or a protocol command fails."""
 
 
+class CdpTimeoutError(CdpError):
+    """Raised when a CDP command does not receive a response before its timeout."""
+
+
 @dataclass(frozen=True)
 class CdpTarget:
     """Metadata for a single inspectable browser tab/target from ``/json/list``."""
@@ -383,7 +387,7 @@ class CdpClient:
             if remaining <= 0:
                 with self._state_lock:
                     self._pending.pop(msg_id, None)
-                raise CdpError(f"CDP command {method!r} timed out after {timeout:g}s")
+                raise CdpTimeoutError(f"CDP command {method!r} timed out after {timeout:g}s")
             wait_step = min(0.02, remaining) if abort_event is not None else remaining
             if ev.wait(timeout=wait_step):
                 break

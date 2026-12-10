@@ -7,6 +7,7 @@ import copy
 from dataclasses import replace
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import threading
 import time
@@ -49,13 +50,14 @@ from lumine2_client.model.advisor import (
     AdvisorSettings,
     DEFAULT_RESPONSES_URL,
     _VALID_REASONING_EFFORTS,
+    compose_staged_instruction,
     normalize_responses_endpoint,
 )
 from lumine2_client.model.client import _is_loopback, make_model_client, normalize_endpoint, resolve_model_api_url
 from lumine2_client.model.frame_size import DEFAULT_FRAME_SIZE, parse_frame_size
 from lumine2_client.model.inference import set_target_frame_size
 from lumine2_client.model.interruptible import InterruptibleModel
-from lumine2_client.run import RuntimeHooks
+from lumine2_client.run import DEFAULT_USER_GUIDANCE_TTL_SECONDS, RuntimeHooks
 from lumine2_client.web.monitors import ServerHealthMonitor, SystemMonitor
 from lumine2_client.web.telemetry import TelemetryHub
 
@@ -63,6 +65,8 @@ from lumine2_client.web.telemetry import TelemetryHub
 FRAME_SIZE_PRESETS = ["1280x720", "960x540", "864x480", "640x360", "auto"]
 DEFAULT_SYSTEM_MONITOR_INTERVAL = 5.0
 DEFAULT_HEALTH_MONITOR_INTERVAL = 5.0
+MIN_USER_GUIDANCE_TTL_SECONDS = 15.0
+MAX_USER_GUIDANCE_TTL_SECONDS = 600.0
 DEFAULT_LAST_SESSION_PATH = Path(__file__).resolve().parents[2] / ".last_session.json"
 _UNSET = object()
 
@@ -132,6 +136,7 @@ class WebSessionController:
         self._stop: StopController | None = None
         self._worker: threading.Thread | None = None
         self._pending_instruction: str | None = None
+        self._pending_guidance: tuple[str, float] | None = None
         self._advisor_enabled_runtime: bool = False
         self._default_model_api_url = resolve_model_api_url(self.base_args.model_api_url)
         self._last_session: dict[str, Any] | None = self._load_last_session()
@@ -774,6 +779,7 @@ class WebSessionController:
             stop = self._stop_factory()
             self._stop = stop
             self._pending_instruction = None
+            self._pending_guidance = None
             self._advisor_enabled_runtime = bool(session_args.advisor.enabled)
 
             state = self.hub.reset_for_new_session(
@@ -812,6 +818,12 @@ class WebSessionController:
                 self._pending_instruction = None
                 return inst
 
+        def poll_guidance() -> tuple[str, float] | None:
+            with self._lock:
+                item = self._pending_guidance
+                self._pending_guidance = None
+                return item
+
         def on_pause_change(manual_paused: bool, mouse_paused: bool) -> None:
             with self._lock:
                 if stop.event.is_set() or self._stop is not stop:
@@ -830,6 +842,17 @@ class WebSessionController:
                 active_subgoal=active_subgoal,
             )
 
+        def on_guidance_change(
+            active_subgoal: str | None,
+            source: str | None,
+            expires_at_unix: float | None,
+        ) -> None:
+            self.hub.update_state(
+                active_subgoal=active_subgoal,
+                subgoal_source=source,
+                subgoal_expires_at=expires_at_unix,
+            )
+
         return RuntimeHooks(
             on_frame=self.hub.update_frame,
             on_step=self.hub.record_step,
@@ -839,6 +862,8 @@ class WebSessionController:
             on_advisor_event=self.hub.record_advisor_event,
             on_instruction_change=on_instruction_change,
             poll_instruction=poll_instruction,
+            poll_guidance=poll_guidance,
+            on_guidance_change=on_guidance_change,
         )
 
     def _run_countdown(self, stop: StopController, delay: float) -> None:
@@ -923,11 +948,15 @@ class WebSessionController:
             with self._lock:
                 self._stop = None
                 self._pending_instruction = None
+                self._pending_guidance = None
                 self._advisor_enabled_runtime = False
             self.hub.update_state(
                 status=final_status,
                 error=final_error,
                 active_keys=[],
+                active_subgoal=None,
+                subgoal_source=None,
+                subgoal_expires_at=None,
                 manual_paused=False,
                 mouse_paused=False,
                 advisor_busy=False,
@@ -978,6 +1007,7 @@ class WebSessionController:
             if self._stop is None:
                 raise WebSessionError("当前没有运行中的会话，请先启动或在启动配置中修改目标。", status_code=409)
             self._pending_instruction = cleaned
+            self._pending_guidance = None
             updated_saved = copy.deepcopy(self._last_session) if self._last_session else None
         if updated_saved is not None:
             updated_saved["instruction"] = cleaned
@@ -987,6 +1017,56 @@ class WebSessionController:
             base_instruction=cleaned,
             effective_instruction=cleaned,
             active_subgoal=None,
+            subgoal_source=None,
+            subgoal_expires_at=None,
+        )
+
+    def set_guidance(self, guidance: str, *, ttl_seconds: Any = None) -> dict[str, Any]:
+        cleaned = (guidance or "").strip()
+        if not cleaned:
+            raise WebSessionError("实时引导提示词不能为空", status_code=400)
+        if ttl_seconds is None or ttl_seconds == "":
+            ttl = float(DEFAULT_USER_GUIDANCE_TTL_SECONDS)
+        else:
+            if isinstance(ttl_seconds, bool):
+                raise WebSessionError("引导有效时长必须是有效数字", status_code=400)
+            try:
+                ttl = float(ttl_seconds)
+            except (TypeError, ValueError) as exc:
+                raise WebSessionError("引导有效时长必须是有效数字", status_code=400) from exc
+            if not math.isfinite(ttl) or ttl < MIN_USER_GUIDANCE_TTL_SECONDS or ttl > MAX_USER_GUIDANCE_TTL_SECONDS:
+                raise WebSessionError(
+                    f"引导有效时长需在 {int(MIN_USER_GUIDANCE_TTL_SECONDS)}~{int(MAX_USER_GUIDANCE_TTL_SECONDS)} 秒之间",
+                    status_code=400,
+                )
+        with self._lock:
+            if self._stop is None:
+                raise WebSessionError("当前没有运行中的会话，请先启动后再发送实时引导。", status_code=409)
+            self._pending_guidance = (cleaned, ttl)
+        cur_state = self.hub.snapshot()["state"]
+        base_inst = str(cur_state.get("base_instruction") or "")
+        lang = prompt_language(str(cur_state.get("game") or ""))
+        effective = compose_staged_instruction(base_inst, cleaned, language=lang) if base_inst else cleaned
+        expires_at = round(time.time() + ttl, 3)
+        return self.hub.update_state(
+            effective_instruction=effective,
+            active_subgoal=cleaned,
+            subgoal_source="user",
+            subgoal_expires_at=expires_at,
+        )
+
+    def clear_guidance(self) -> dict[str, Any]:
+        with self._lock:
+            if self._stop is None:
+                raise WebSessionError("当前没有运行中的会话", status_code=409)
+            self._pending_guidance = ("", 0.0)
+        cur_state = self.hub.snapshot()["state"]
+        base_inst = str(cur_state.get("base_instruction") or "")
+        return self.hub.update_state(
+            effective_instruction=base_inst,
+            active_subgoal=None,
+            subgoal_source=None,
+            subgoal_expires_at=None,
         )
 
     def trigger_advisor(self) -> dict[str, Any]:
