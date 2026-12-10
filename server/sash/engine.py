@@ -831,7 +831,8 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.lm_mixed = None
     w.draft_row_ids = None
     w.reason_draft_row_ids = None
-    if config.get_bool("MIXED_LM_HEAD") and torch.device(DEVICE).type == "cuda":
+    pin_cold_lm_head = config.get_bool("PINNED_COLD_LM_HEAD")
+    if (config.get_bool("MIXED_LM_HEAD") or pin_cold_lm_head) and torch.device(DEVICE).type == "cuda":
         if tp_size != 1 or use_ampere or getattr(w, "lm_fp8", None) is None:
             print("[lm_head] MIXED_LM_HEAD=1 requires single-GPU FP8 lm_head; keeping resident head", flush=True)
         elif w.lm_fp8 is getattr(w, "embed_fp8", None):
@@ -844,7 +845,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 draft_ids=getattr(w, "draft_ids", None),
                 reason_draft_ids=getattr(w, "reason_draft_ids", None),
             )
-            lm_mixed = MixedPrecisionLMHead.from_fp8(w.lm_fp8, w.lm_s, hot_ids)
+            lm_mixed = MixedPrecisionLMHead.from_fp8(w.lm_fp8, w.lm_s, hot_ids, pin_cold=pin_cold_lm_head)
             w.lm_mixed = lm_mixed
             w.lm_fp8 = None
             w.lm_s = None
@@ -862,8 +863,12 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                     None if lm_mixed.is_exact_hot_order(w.reason_draft_ids)
                     else lm_mixed.local_hot_indices(w.reason_draft_ids)
                 )
+            cold_loc = (
+                f"pinned host: {lm_mixed.cold_host_bytes / 1e6:.1f} MB"
+                if lm_mixed.cold_pinned else "GPU VRAM"
+            )
             print(f"[lm_head] mixed FP8/NVFP4 enabled "
-                  f"(hot={lm_mixed.n_hot} FP8, cold={lm_mixed.n_cold} NVFP4: "
+                  f"(hot={lm_mixed.n_hot} FP8, cold={lm_mixed.n_cold} NVFP4 [{cold_loc}]: "
                   f"{lm_mixed.original_bytes / 1e6:.1f} MB -> {lm_mixed.resident_bytes / 1e6:.1f} MB VRAM, "
                   f"~{lm_mixed.saved_vram_bytes / 1e6:.1f} MB saved)", flush=True)
 
@@ -1749,6 +1754,8 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     if getattr(ex.w, "use_ampere_quant", False):
         return hidden_last, int8w_bf16a_gemm(hidden_last, ex.w.lm_q8, ex.w.lm_s)  # [B, 1, VOCAB]
     if getattr(ex.w, "lm_mixed", None) is not None:
+        if getattr(ex, "_prefill_hot_only", False):
+            return hidden_last, ex.w.lm_mixed.forward_hot_only(hidden_last)  # [B, 1, VOCAB]
         return hidden_last, ex.w.lm_mixed.forward(hidden_last)  # [B, 1, VOCAB]
     return hidden_last, fp8w_bf16a_gemm(hidden_last, ex.w.lm_fp8, ex.w.lm_s)  # [B, 1, VOCAB]
 
@@ -2438,6 +2445,17 @@ class GraphExecutor:
         if config.get_bool("ACTION_GRAMMAR"):
             from sash.kernels.action_grammar_gpu import make_grammar
             self.action_grammar = make_grammar(MODEL_PATH, VOCAB, w)
+        _lm_mixed = getattr(w, "lm_mixed", None)
+        _init_ids = getattr(self.action_grammar, "initial_ids", None) if self.action_grammar is not None else None
+        self._prefill_hot_only = bool(
+            _lm_mixed is not None
+            and getattr(_lm_mixed, "cold_pinned", False)
+            and self.action_grammar is not None
+            and self.action_grammar.sparse_head
+            and _init_ids is not None
+            and _init_ids.numel() > 0
+            and _lm_mixed.local_hot_indices(_init_ids) is not None
+        )
         self.spec_seed = torch.zeros((), dtype=torch.int64, device=DEVICE)
         self.spec_counter = torch.zeros((), dtype=torch.int64, device=DEVICE)
         begin_sampling_request(self.spec_seed, self.spec_counter)

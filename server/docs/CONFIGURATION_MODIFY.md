@@ -19,6 +19,7 @@
 | `NVFP4_VRAM_BUDGET_GIB` | `float` | `0` | Kernels & Hardware | 可选的 NVFP4 服务端显存预算检查上限（单位 GiB）；`0` 表示关闭限制。仅在预热后校验服务端占用，不会为游戏预留显存。 |
 | `PINNED_VIT_OFFLOAD` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭**。开启（`1`）后，将 ViT 各层及 merger 大权重矩阵驻留在锁页主机内存中，在图像预填充期间通过独立 copy stream 与 2-slot GPU 双缓冲按层流式加载（Qwen3.5-9B 约省 **~400 MiB** 显存，输出比特等价，开启时自动跳过 ViT CUDA Graph）。 |
 | `MIXED_LM_HEAD` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭**。开启（`1`）后，将高频与动作词表（`draft_ids ∪ reason_draft_ids`，9B 默认 65,536 行）保留为精确 **FP8**，其余冷门词表行在加载时分块量化为 **group-16 NVFP4**（9B 默认约省 **~312 MiB**，配合 `REASONING_DRAFT_VOCAB=0` 约省 **~416 MiB**）。单卡 FP8 生效，完整兼容 CUDA Graph 与 `ACTION_GRAMMAR` 稀疏动作头。 |
+| `PINNED_COLD_LM_HEAD` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭**（在 `start_server_lowvram.bat` 中开启）。配合 `MIXED_LM_HEAD=1` 将冷门词表的 NVFP4 行零拷贝驻留到锁页主机内存（`cudaHostGetDevicePointer`），9B 模型可在 `MIXED_LM_HEAD=1` 基础上额外再省 **~400–500 MiB** 显存；纯动作步与开启 `ACTION_GRAMMAR` 时的预填充首 token 均不触碰冷词表（零 PCIe 流量），完整兼容 CUDA Graph。 |
 
 ---
 
@@ -26,26 +27,29 @@
 
 在已启用 NVFP4 模型与 `PINNED_EMBED_OFFLOAD=1` 的基础上，如需进一步压缩服务端常驻显存，可按优先级叠加：
 
-1. **零精度损失优先（约省 ~400 MiB）**：
+1. **零精度损失优先（约省 ~400–640 MiB）**：
    ```powershell
    $env:PINNED_VIT_OFFLOAD = "1"
    ```
-2. **继续压缩（合计约省 ~710–815 MiB，动作与常用词表仍保持精确 FP8）**：
+2. **继续压缩（合计约省 ~1.1–1.2 GiB，动作与常用词表仍保持精确 FP8，纯动作步零 PCIe 流量）**：
    ```powershell
    $env:PINNED_VIT_OFFLOAD = "1"
    $env:MIXED_LM_HEAD = "1"
+   $env:PINNED_COLD_LM_HEAD = "1"
    ```
-3. **如仍需降低预填充峰值显存**：
+3. **如仍需降低预填充峰值与分配器碎片**：
    ```powershell
    $env:PREFILL_CHUNK = "1024"
+   $env:MTP_KV_LEN = "4096"
+   $env:PYTORCH_ALLOC_CONF = "max_split_size_mb:128"
    ```
 
-在 Windows 批处理脚本（如根目录 `start_server.bat`）中，可使用 `set PINNED_VIT_OFFLOAD=1`、`set MIXED_LM_HEAD=1` 开启。
+在 Windows 批处理脚本（如根目录 `start_server_lowvram.bat`）中，以上推荐项已默认配置好。
 
 ---
 
 ## 3. 根目录 Windows 启动配置
 
-- [model_path.txt](../../model_path.txt)：Windows 一键启动脚本 [start_server.bat](../../start_server.bat) 与 [start_server_lowvraw.bat](../../start_server_lowvraw.bat) 均会从该文件的首个非空、非注释行读取 `MODEL_PATH`（模型本地目录路径）。
-- [start_server.bat](../../start_server.bat) 与 [start_server_lowvraw.bat](../../start_server_lowvraw.bat)：默认启用 `UNIFIED_DECODE_GRAPH=1`、`PREFILL_CHUNK=1024`、`VIT_FP8_OPT=1`（720p 单帧一次完成预填充、合并解码 CUDA Graph，并开启 SM120 融合 FP8 ViT epilogue，其中 `VIT_FP8_OPT=1` 实测可再降 ViT 耗时约 3.4 ms）。
-- [start_server_lowvraw.bat](../../start_server_lowvraw.bat)：低显存启动脚本，在 `start_nvfp4.ps1` 基础上自动开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`，同时保留完整默认上下文长度（128K KV / 120 帧 / 15 轮思考历史）。
+- [model_path.txt](../../model_path.txt)：Windows 一键启动脚本 [start_server.bat](../../start_server.bat) 与 [start_server_lowvram.bat](../../start_server_lowvram.bat) 均会从该文件的首个非空、非注释行读取 `MODEL_PATH`（模型本地目录路径）。
+- [start_server.bat](../../start_server.bat) 与 [start_server_lowvram.bat](../../start_server_lowvram.bat)：默认启用 `UNIFIED_DECODE_GRAPH=1`、`PREFILL_CHUNK=1024`、`VIT_FP8_OPT=1`、`PYTORCH_ALLOC_CONF=max_split_size_mb:128`（720p 单帧一次完成预填充、合并解码 CUDA Graph，并开启 SM120 融合 FP8 ViT epilogue）。
+- [start_server_lowvram.bat](../../start_server_lowvram.bat)：低显存启动脚本，在 `start_nvfp4.ps1` 基础上自动开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`、`PINNED_COLD_LM_HEAD=1` 与 `MTP_KV_LEN=4096`，同时保留完整默认上下文长度（128K KV / 120 帧 / 15 轮思考历史）。

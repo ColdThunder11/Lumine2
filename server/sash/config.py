@@ -242,6 +242,10 @@ SETTINGS: tuple[Setting, ...] = (
        "Keep high-frequency/action lm_head rows (draft and reasoning shortlists) in FP8 and quantize the remaining cold vocabulary rows to group-16 NVFP4 (~310-415 MiB VRAM saved on 9B; single-GPU CUDA-graph compatible).",
        "将高频和动作词表（草稿及思考候选词表）的 lm_head 权重保留为 FP8，其余冷门低频词表行量化为 group-16 NVFP4（9B 模型可节省约 310-415 MiB 显存；单卡兼容 CUDA Graph）。",
        advanced=True, custom=True),
+    _s("PINNED_COLD_LM_HEAD", "bool", "0", HARDWARE,
+       "Keep the cold NVFP4 lm_head rows in zero-copy pinned host RAM (via cudaHostGetDevicePointer) when MIXED_LM_HEAD=1, saving an additional ~400-500 MiB VRAM on 9B with zero PCIe traffic on action-only steps; CUDA-graph compatible.",
+       "配合 MIXED_LM_HEAD=1 将冷门词表的 NVFP4 lm_head 权重驻留在零拷贝锁页主机内存中（通过 cudaHostGetDevicePointer），9B 模型可额外节省约 400-500 MiB 显存；纯动作步与开启语法时的预填充首 token 零 PCIe 流量，兼容 CUDA Graph。",
+       advanced=True, custom=True),
     # ── tensor parallelism ───────────────────────────────────────────────────
     _s("TP_SIZE", "int", "1", PARALLEL, "1 or 2 GPUs.", "使用 1 张或 2 张 GPU。"),
     _s("TP2_ALLOW_ANY_PAIR", "bool", "0", PARALLEL,

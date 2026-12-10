@@ -19,6 +19,7 @@ set "UNIFIED_DECODE_GRAPH=1"
 set "PREFILL_CHUNK=1024"
 set "VIT_FP8_OPT=1"
 set "MTP_LOCAL_MAX_CHUNK=256"
+set "PYTORCH_ALLOC_CONF=max_split_size_mb:128"
 rem -------------------------------------------------------------------
 
 if not exist "%MODEL_PATH_FILE%" (
@@ -97,6 +98,7 @@ echo   python      : %PYTHON%
 echo   model       : %MODEL_PATH%
 echo   launcher    : %LAUNCHER%
 echo   preset      : native NVFP4 + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK% + VIT_FP8_OPT=%VIT_FP8_OPT%; full context and history
+echo   alloc conf  : %PYTORCH_ALLOC_CONF%
 echo   port        : %PORT%
 echo   idle reset  : %IDLE_RESET_SECS% s
 echo.

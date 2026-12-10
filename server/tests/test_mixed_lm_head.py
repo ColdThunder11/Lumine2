@@ -37,6 +37,9 @@ class MixedLMHeadTests(unittest.TestCase):
         self.assertFalse(config.get_bool("MIXED_LM_HEAD", environ={}))
         self.assertFalse(config.get_bool("MIXED_LM_HEAD", environ={"MIXED_LM_HEAD": "0"}))
         self.assertTrue(config.get_bool("MIXED_LM_HEAD", environ={"MIXED_LM_HEAD": "1"}))
+        self.assertFalse(config.get_bool("PINNED_COLD_LM_HEAD", environ={}))
+        self.assertFalse(config.get_bool("PINNED_COLD_LM_HEAD", environ={"PINNED_COLD_LM_HEAD": "0"}))
+        self.assertTrue(config.get_bool("PINNED_COLD_LM_HEAD", environ={"PINNED_COLD_LM_HEAD": "1"}))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for MixedPrecisionLMHead")
     def test_accuracy_and_vram_savings(self):
@@ -330,7 +333,7 @@ class MixedLMHeadTests(unittest.TestCase):
             w.reason_draft_lm_fp8 = None
             w.reason_draft_lm_s = None
 
-        def run_load(enable_mixed: bool):
+        def run_load(enable_mixed: bool, enable_pin_cold: bool = False):
             class NoPinned:
                 pass
 
@@ -352,7 +355,10 @@ class MixedLMHeadTests(unittest.TestCase):
                 "DN_DIM": 16,
                 "VOCAB": vocab,
                 "config": SimpleNamespace(
-                    get_bool=lambda k: (k == "MIXED_LM_HEAD" and enable_mixed),
+                    get_bool=lambda k: (
+                        (k == "MIXED_LM_HEAD" and enable_mixed)
+                        or (k == "PINNED_COLD_LM_HEAD" and enable_pin_cold)
+                    ),
                     get_str=lambda k: "reference",
                 ),
                 "_ARCH_PROFILE": SimpleNamespace(supports_nvfp4=False),
@@ -378,6 +384,7 @@ class MixedLMHeadTests(unittest.TestCase):
 
             w_on = run_load(True)
             self.assertIsNotNone(w_on.lm_mixed)
+            self.assertFalse(w_on.lm_mixed.cold_pinned)
             self.assertIsNone(w_on.lm_fp8)
             self.assertIsNone(w_on.lm_s)
             self.assertIs(w_on.draft_lm_fp8, w_on.lm_mixed.hot_w)
@@ -387,6 +394,108 @@ class MixedLMHeadTests(unittest.TestCase):
             self.assertEqual(w_on.lm_mixed.n_hot, 128)
             self.assertEqual(w_on.lm_mixed.n_cold, 384)
             del w_on
+
+            w_pin = run_load(True, enable_pin_cold=True)
+            self.assertIsNotNone(w_pin.lm_mixed)
+            self.assertTrue(w_pin.lm_mixed.cold_pinned)
+            self.assertIsNone(w_pin.lm_mixed.cold_packed)
+            self.assertGreater(w_pin.lm_mixed.cold_host_bytes, 0)
+            del w_pin
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for pinned cold lm_head test")
+    def test_pinned_cold_lm_head_accuracy_vram_and_cuda_graph(self):
+        from sash.kernels.mixed_lm_head import MixedPrecisionLMHead
+
+        device = torch.device("cuda")
+        vocab, hidden = 4096, 256
+        lm_fp8, lm_s = _make_fp8_lm_head(vocab, hidden, device, seed=31)
+        hot_ids = torch.cat([
+            torch.arange(0, 512, dtype=torch.long),
+            torch.arange(2000, 2256, dtype=torch.long),
+            torch.arange(3840, 4096, dtype=torch.long),
+        ])
+        gpu_mixed = MixedPrecisionLMHead.from_fp8(lm_fp8, lm_s, hot_ids, chunk_rows=512, pin_cold=False)
+        pin_mixed = MixedPrecisionLMHead.from_fp8(lm_fp8, lm_s, hot_ids, chunk_rows=512, pin_cold=True)
+
+        self.assertFalse(gpu_mixed.cold_pinned)
+        self.assertTrue(pin_mixed.cold_pinned)
+        self.assertIsNone(pin_mixed.cold_packed)
+        self.assertIsNone(pin_mixed.cold_block_scale)
+        self.assertTrue(pin_mixed.cold_packed_host.is_pinned())
+        self.assertTrue(pin_mixed.cold_block_scale_host.is_pinned())
+        self.assertGreater(pin_mixed.cold_host_bytes, 0)
+        self.assertLess(pin_mixed.resident_bytes, gpu_mixed.resident_bytes)
+        self.assertEqual(
+            gpu_mixed.resident_bytes - pin_mixed.resident_bytes,
+            pin_mixed.cold_host_bytes,
+        )
+
+        gen = torch.Generator(device=device)
+        gen.manual_seed(77)
+        x = torch.randn((1, 4, hidden), generator=gen, device=device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            out_gpu = gpu_mixed.forward(x)
+            out_pin = pin_mixed.forward(x)
+            out_hot = pin_mixed.forward_hot_only(x)
+            torch.cuda.synchronize()
+
+        self.assertTrue(torch.equal(out_gpu, out_pin), "Pinned cold lm_head must be bit-identical to GPU-resident")
+        self.assertTrue(torch.equal(out_hot[..., pin_mixed.hot_ids], out_gpu[..., pin_mixed.hot_ids]))
+        self.assertTrue(torch.all(out_hot[..., pin_mixed.cold_ids] == torch.tensor(-1e4, dtype=torch.bfloat16, device=device)))
+
+        # gather_fp8_rows spanning both hot and cold IDs must also match bit-for-bit.
+        mixed_query = torch.tensor([0, 511, 600, 1999, 2000, 3000, 4095], dtype=torch.long, device=device)
+        gw_gpu, gs_gpu = gpu_mixed.gather_fp8_rows(mixed_query)
+        gw_pin, gs_pin = pin_mixed.gather_fp8_rows(mixed_query)
+        self.assertTrue(torch.equal(gw_gpu.view(torch.uint8), gw_pin.view(torch.uint8)))
+        self.assertTrue(torch.equal(gs_gpu, gs_pin))
+
+        # CUDA Graph capture + replay with pred_flag=False (zero PCIe cold write) and pred_flag=True.
+        x_in = torch.empty((1, 4, hidden), dtype=torch.bfloat16, device=device)
+        pred_flag = torch.zeros((), dtype=torch.bool, device=device)
+        out_buf = torch.full((1, 4, vocab), -123.0, dtype=torch.float32, device=device)
+        x_in.copy_(x)
+        # Warmup kernel before capture
+        pin_mixed.project_cold_into_(out_buf, x_in, pred_flag=pred_flag, temp=0.8)
+        pred_flag.fill_(True)
+        pin_mixed.project_cold_into_(out_buf, x_in, pred_flag=pred_flag, temp=0.8)
+        torch.cuda.synchronize()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            pin_mixed.project_cold_into_(out_buf, x_in, pred_flag=pred_flag, temp=0.8)
+
+        # Replay with pred_flag=False: cold entries must stay untouched (-123.0)
+        out_buf.fill_(-123.0)
+        pred_flag.fill_(False)
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.all(out_buf == -123.0))
+
+        # Replay with pred_flag=True: cold entries must match GPU-resident bit-for-bit
+        out_buf.fill_(-123.0)
+        pred_flag.fill_(True)
+        g.replay()
+        ref_buf = torch.full((1, 4, vocab), -123.0, dtype=torch.float32, device=device)
+        gpu_mixed.project_cold_into_(ref_buf, x_in, pred_flag=pred_flag, temp=0.8)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(out_buf, ref_buf))
+
+        # Verify actual GPU VRAM drops beyond GPU-resident MIXED_LM_HEAD on a larger head.
+        del lm_fp8, lm_s, gpu_mixed, pin_mixed, out_gpu, out_pin, out_hot, out_buf, ref_buf, g
+        gc.collect()
+        torch.cuda.synchronize()
+        big_fp8, big_s = _make_fp8_lm_head(16384, 1024, device, seed=13)
+        hot_big = torch.arange(2048, dtype=torch.long)
+        big_gpu = MixedPrecisionLMHead.from_fp8(big_fp8, big_s, hot_big, pin_cold=False)
+        mem_gpu_mixed = torch.cuda.memory_allocated(device)
+        del big_gpu
+        gc.collect()
+        torch.cuda.synchronize()
+        big_pin = MixedPrecisionLMHead.from_fp8(big_fp8, big_s, hot_big, pin_cold=True)
+        mem_pin_mixed = torch.cuda.memory_allocated(device)
+        self.assertGreater(mem_gpu_mixed - mem_pin_mixed, int(big_pin.cold_host_bytes * 0.90))
+        del big_fp8, big_s, big_pin
 
 
 if __name__ == "__main__":

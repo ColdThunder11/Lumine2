@@ -3,15 +3,16 @@ setlocal
 rem ===================================================================
 rem  Lumine 2 Server - extra low-VRAM launcher for native Windows
 rem
-rem  Enables MIXED_LM_HEAD=1 (with PINNED_VIT_OFFLOAD=0 to keep ViT CUDA Graph)
-rem  while keeping the full default context window (128K KV cache / 120 frames / 15 rounds).
+rem  Enables PINNED_VIT_OFFLOAD=1, MIXED_LM_HEAD=1, PINNED_COLD_LM_HEAD=1,
+rem  MTP_KV_LEN=4096 and PYTORCH_ALLOC_CONF=max_split_size_mb:128 while keeping
+rem  the full default context window (128K KV cache / 120 frames / 15 rounds).
 rem
 rem  Double-click this file. Wait for "Uvicorn running on ...", then
 rem  start the client with start_client.bat. Press Ctrl+C to stop.
 rem
 rem  Extra arguments are passed to the server, for example:
-rem      start_server_lowvraw.bat --no-reasoning
-rem      start_server_lowvraw.bat --help
+rem      start_server_lowvram.bat --no-reasoning
+rem      start_server_lowvram.bat --help
 rem ===================================================================
 
 rem ---- Settings for this machine: edit these lines ------------------
@@ -25,8 +26,11 @@ set "MTP_LOCAL_MAX_CHUNK=256"
 rem -------------------------------------------------------------------
 
 rem ---- Extra low-VRAM overrides -------------------------------------
-set "PINNED_VIT_OFFLOAD=0"
+set "PINNED_VIT_OFFLOAD=1"
 set "MIXED_LM_HEAD=1"
+set "PINNED_COLD_LM_HEAD=1"
+set "MTP_KV_LEN=4096"
+set "PYTORCH_ALLOC_CONF=max_split_size_mb:128"
 rem -------------------------------------------------------------------
 
 if not exist "%MODEL_PATH_FILE%" (
@@ -104,7 +108,8 @@ echo Starting Lumine 2 Server - NVFP4 extra low-VRAM preset
 echo   python      : %PYTHON%
 echo   model       : %MODEL_PATH%
 echo   launcher    : %LAUNCHER%
-echo   preset      : native NVFP4 + PINNED_VIT_OFFLOAD=%PINNED_VIT_OFFLOAD% + MIXED_LM_HEAD=%MIXED_LM_HEAD% + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK% + VIT_FP8_OPT=%VIT_FP8_OPT%; full context and history
+echo   preset      : native NVFP4 + PINNED_VIT_OFFLOAD=%PINNED_VIT_OFFLOAD% + MIXED_LM_HEAD=%MIXED_LM_HEAD% + PINNED_COLD_LM_HEAD=%PINNED_COLD_LM_HEAD% + MTP_KV_LEN=%MTP_KV_LEN% + UNIFIED_DECODE_GRAPH=%UNIFIED_DECODE_GRAPH% + PREFILL_CHUNK=%PREFILL_CHUNK% + VIT_FP8_OPT=%VIT_FP8_OPT%; full context and history
+echo   alloc conf  : %PYTORCH_ALLOC_CONF%
 echo   port        : %PORT%
 echo   idle reset  : %IDLE_RESET_SECS% s
 echo.
