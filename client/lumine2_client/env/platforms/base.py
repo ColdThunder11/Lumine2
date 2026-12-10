@@ -361,6 +361,12 @@ class PlatformBackend(ABC):
         """Optionally crop a captured frame to the game viewport/client area."""
         return frame
 
+    def postprocess_observation_frame(
+        self, frame: np.ndarray, target: TargetInfo | None
+    ) -> np.ndarray:
+        """Optional final transform applied to observation frames returned by ``observe()``."""
+        return frame
+
     def get_client_rect(self, target: TargetInfo | None) -> tuple[int, int, int, int] | None:
         """Return ``(left, top, width, height)`` of the target client viewport if known."""
         return target.client_rect if target is not None else None
@@ -392,6 +398,31 @@ class PlatformBackend(ABC):
     def is_ui_cursor_active(self, target: TargetInfo | None, mapper: Any) -> bool:
         """Return True when the target is currently in free-cursor UI mode."""
         return False
+
+    def ui_cursor_sync_settings(self) -> tuple[float, float, bool]:
+        """Return ``(move_timeout_s, click_timeout_s, wait_for_change_on_click)``.
+
+        Local desktop backends wait briefly for a post-action frame; remote/cloud
+        backends may extend click/scroll wait with pixel-change early exit.
+        """
+        return (0.06, 0.10, False)
+
+    def ui_cursor_sync_min_waits(self) -> tuple[float, float]:
+        """Return ``(move_min_wait_s, click_min_wait_s)`` floor before accepting a post-action frame.
+
+        Remote/cloud backends set a non-zero floor matching typical stream RTT so animated
+        backgrounds or buffered frames rendered before the input arrived cannot short-circuit
+        closed-loop UI sync.
+        """
+        return (0.0, 0.0)
+
+    def ui_click_hover_slices(self) -> int:
+        """Stationary hover slices to insert between cursor movement and UI click."""
+        return 0
+
+    def ui_click_pre_delay_seconds(self) -> float:
+        """Optional settle delay (seconds) inserted after cursor move right before a UI click."""
+        return 0.0
 
     def ensure_cursor_in_client(
         self,

@@ -321,7 +321,12 @@ class TestUiCursorSync(unittest.TestCase):
 
             # Web controller exposes default and honours payload toggle.
             base_args = parse_args(["--config", str(cfg_path)])
-            ctrl = WebSessionController(base_args, lambda *a, **kw: None)
+            ctrl = WebSessionController(
+                base_args,
+                lambda *a, **kw: None,
+                start_monitors=False,
+                state_file=Path(tmp) / ".last_session.json",
+            )
             boot = ctrl.get_bootstrap_payload()
             self.assertTrue(boot["defaults"]["ui_cursor_sync"])
             endfield_entry = next(g for g in boot["games"] if g["name"] == "arknights_endfield_cn")
@@ -433,6 +438,140 @@ class TestUiCursorSync(unittest.TestCase):
             self.assertEqual(batch[i][0][:2], (0, 0))
         logged = [json.loads(line) for line in fout.getvalue().splitlines() if line.strip()]
         self.assertTrue(logged[0].get("ui_click_reordered"))
+
+
+        # Case 5: Cloud/browser mode hover_slices=1 inserts a stationary hover gap before click.
+        batch_cloud = [
+            ((20, -10, 0), ["LMB"]),
+            ((20, -10, 0), ["LMB"]),
+            ((20, -10, 0), []),
+            ((20, -10, 0), []),
+            ((20, -10, 0), []),
+            ((20, -10, 0), []),
+        ]
+        rebuilt_c, changed_c = _normalize_ui_click_batch(batch_cloud, hover_slices=1)
+        self.assertTrue(changed_c)
+        self.assertEqual(sum(m[0] for m, _ in rebuilt_c), 120)
+        self.assertEqual(sum(m[1] for m, _ in rebuilt_c), -60)
+        # Slices 0..1 move, slice 2 hovers stationary with no click, slices 3..4 click, slice 5 releases.
+        self.assertEqual(rebuilt_c[2], ((0, 0, 0), []))
+        self.assertEqual(rebuilt_c[3], ((0, 0, 0), ["LMB"]))
+        self.assertEqual(rebuilt_c[4], ((0, 0, 0), ["LMB"]))
+        self.assertEqual(rebuilt_c[5], ((0, 0, 0), []))
+
+    def test_2d_game_type_disables_ui_cursor_sync_and_3d_pre_click_delay(self):
+        from lumine2_client.run import _execute_batch, _find_ui_pre_click_pause_slice
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "default_instruction": "main",
+                    "default_handoff_release_keys": ["W"],
+                    "ui_cursor_sync": True,
+                    "games": {
+                        "arknights_endfield_cn": {
+                            "game_type": "2d",
+                            "instruction": "2d game",
+                            "ui_cursor_sync": True,
+                        },
+                        "genshin_impact_cn": {
+                            "game_type": "3d",
+                            "instruction": "3d game",
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            # 2D game forces ui_cursor_sync=False even if CLI --ui-cursor-sync is passed.
+            args_2d = parse_args([
+                "--game", "arknights_endfield_cn", "--config", str(cfg_path), "--ui-cursor-sync",
+            ])
+            apply_config(args_2d, ["arknights_endfield_cn", "genshin_impact_cn"])
+            self.assertEqual(args_2d.game_type, "2d")
+            self.assertFalse(args_2d.ui_cursor_sync)
+
+            # 3D game keeps ui_cursor_sync=True.
+            args_3d = parse_args(["--game", "genshin_impact_cn", "--config", str(cfg_path)])
+            apply_config(args_3d, ["arknights_endfield_cn", "genshin_impact_cn"])
+            self.assertEqual(args_3d.game_type, "3d")
+            self.assertTrue(args_3d.ui_cursor_sync)
+
+            # WebSessionController also forces ui_cursor_sync=False for 2D game payloads.
+            ctrl = WebSessionController(
+                parse_args(["--config", str(cfg_path)]),
+                lambda *a, **kw: None,
+                start_monitors=False,
+                state_file=Path(tmp) / ".last_session.json",
+            )
+            boot = ctrl.get_bootstrap_payload()
+            ef = next(g for g in boot["games"] if g["name"] == "arknights_endfield_cn")
+            self.assertEqual(ef["game_type"], "2d")
+            self.assertFalse(ef["ui_cursor_sync"])
+            sess_2d = ctrl._build_session_args({
+                "game": "arknights_endfield_cn",
+                "instruction": "test",
+                "ui_cursor_sync": True,
+            })
+            self.assertEqual(sess_2d.game_type, "2d")
+            self.assertFalse(sess_2d.ui_cursor_sync)
+
+            # Invalid game_type must fail config validation.
+            bad_cfg = Path(tmp) / "bad_config.json"
+            bad_cfg.write_text(
+                json.dumps({
+                    "default_instruction": "main",
+                    "default_handoff_release_keys": ["W"],
+                    "game_type": "4d",
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                apply_config(
+                    parse_args(["--game", "genshin_impact_cn", "--config", str(bad_cfg)]),
+                    ["genshin_impact_cn"],
+                )
+
+        # Verify pre-click 200ms buffer pauses strictly between final move slice and first click slice.
+        rebuilt, _ = _normalize_ui_click_batch([
+            ((20, -10, 0), ["LMB"]),
+            ((20, -10, 0), ["LMB"]),
+            ((20, -10, 0), []),
+            ((20, -10, 0), []),
+            ((20, -10, 0), []),
+            ((20, -10, 0), []),
+        ])
+        pause_idx = _find_ui_pre_click_pause_slice(rebuilt)
+        self.assertEqual(pause_idx, 2)
+
+        events: list[str] = []
+
+        class StubGame:
+            action_duration = 0.001
+            active_keys = set()
+            stop_event = threading.Event()
+
+            def _check_realtime_input(self):
+                pass
+
+            def _wait(self, secs):
+                events.append(f"wait:{secs:.2f}")
+
+            def step(self, action, *, keep_inputs=None, on_slice=None, on_batch_complete=None):
+                for idx, sl in enumerate(action):
+                    events.append(f"slice:{idx}:keys={sl[1]}")
+                    if on_slice is not None:
+                        on_slice(sl)
+                if on_batch_complete is not None:
+                    on_batch_complete()
+
+        _execute_batch(
+            StubGame(), rebuilt, {}, frozenset(), pre_click_delay_at=(pause_idx, 0.20),
+        )
+        self.assertEqual(events.index("wait:0.20"), 3)
+        self.assertEqual(events[2], "slice:2:keys=[]")
+        self.assertEqual(events[4], "slice:3:keys=['LMB']")
 
 
 if __name__ == "__main__":

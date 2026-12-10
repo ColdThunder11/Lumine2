@@ -1,6 +1,8 @@
 """Unit tests for Ctrl+F12 pause/resume hotkey."""
 
+import ctypes
 import io
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -8,10 +10,18 @@ import unittest
 
 import numpy as np
 
-from lumine2_client.env.stop_hotkey import StopController, VK_CONTROL, VK_F12
+from lumine2_client.env.stop_hotkey import (
+    StopController,
+    VK_CONTROL,
+    VK_F11,
+    VK_F12,
+    VK_LCONTROL,
+    VK_RCONTROL,
+    WM_HOTKEY,
+    _ADVISOR_HOTKEY_IDS,
+    _PAUSE_HOTKEY_IDS,
+)
 from lumine2_client.run import run_loop
-
-VK_F11 = 0x7A
 
 
 class PauseHotkeyTests(unittest.TestCase):
@@ -128,6 +138,78 @@ class PauseHotkeyTests(unittest.TestCase):
         t.join(timeout=1.0)
         self.assertEqual(game.observe_calls, 1)
         self.assertEqual(game.step_calls, 1)
+
+    def test_lctrl_and_rctrl_fallback_trigger_pause(self):
+        pressed = set()
+
+        def get_key_state(vk):
+            return 0x8000 if vk in pressed else 0
+
+        with StopController(get_key_state=get_key_state, poll_interval=0.005, pause_debounce_seconds=0.02) as ctrl:
+            pressed.update({VK_LCONTROL, VK_F12})
+            time.sleep(0.03)
+            self.assertTrue(ctrl.is_paused())
+
+            pressed.clear()
+            time.sleep(0.03)
+            pressed.update({VK_RCONTROL, VK_F12})
+            time.sleep(0.03)
+            self.assertFalse(ctrl.is_paused())
+
+    def test_handle_hotkey_id_covers_ctrl_shift_alt_variants(self):
+        ctrl = StopController(get_key_state=lambda _: 0, pause_debounce_seconds=0.0)
+        for hid in sorted(_PAUSE_HOTKEY_IDS):
+            before = ctrl.is_paused()
+            self.assertEqual(ctrl._handle_hotkey_id(hid), "pause")
+            self.assertNotEqual(ctrl.is_paused(), before)
+        for hid in sorted(_ADVISOR_HOTKEY_IDS):
+            ctrl.advisor_event.clear()
+            self.assertEqual(ctrl._handle_hotkey_id(hid), "advisor")
+            self.assertTrue(ctrl.advisor_event.is_set())
+        self.assertIsNone(ctrl._handle_hotkey_id(999))
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 RegisterHotKey test requires Windows")
+    def test_win32_register_hotkey_triggers_even_when_get_async_key_state_blocked(self):
+        # Simulate UIPI blocking GetAsyncKeyState (always returns 0) while WM_HOTKEY still arrives.
+        with StopController(
+            get_key_state=lambda _: 0,
+            poll_interval=0.02,
+            pause_debounce_seconds=0.02,
+            use_register_hotkey=True,
+        ) as ctrl:
+            self.assertIn(1, ctrl.registered_hotkey_ids)
+            self.assertIsNotNone(ctrl._thread_id)
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+            # Ctrl+F12 (id=1) pauses
+            self.assertTrue(bool(user32.PostThreadMessageW(ctrl._thread_id, WM_HOTKEY, 1, 0)))
+            deadline = time.monotonic() + 0.5
+            while not ctrl.is_paused() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(ctrl.is_paused())
+
+            # Ctrl+Shift+F12 (id=2, e.g. AI holding Shift on RoverInput) resumes after debounce
+            time.sleep(0.03)
+            self.assertTrue(bool(user32.PostThreadMessageW(ctrl._thread_id, WM_HOTKEY, 2, 0)))
+            deadline = time.monotonic() + 0.5
+            while ctrl.is_paused() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertFalse(ctrl.is_paused())
+
+            # Ctrl+F11 (id=5) triggers advisor
+            self.assertTrue(bool(user32.PostThreadMessageW(ctrl._thread_id, WM_HOTKEY, 5, 0)))
+            deadline = time.monotonic() + 0.5
+            while not ctrl.advisor_event.is_set() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(ctrl.advisor_event.is_set())
+
+        # UnregisterHotKey must have run cleanly so a subsequent StopController can re-register id=1.
+        with StopController(
+            get_key_state=lambda _: 0,
+            poll_interval=0.02,
+            use_register_hotkey=True,
+        ) as ctrl2:
+            self.assertIn(1, ctrl2.registered_hotkey_ids)
 
 
 if __name__ == "__main__":

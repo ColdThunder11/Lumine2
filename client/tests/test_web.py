@@ -464,9 +464,10 @@ class TestWebServerEndToEnd(unittest.TestCase):
             self.assertEqual(snap_obj["metrics_summary"]["avg_prefill_ms"], 88.1)
             self.assertEqual(snap_obj["metrics_summary"]["avg_decode_tok_s"], 740.7)
 
-        # Verify stop returns cleanly to idle.
+        # Verify stop returns cleanly to idle and REST responses set Connection: close.
         r_stop = requests.post(f"{self.base_url}/api/session/stop", json={}, timeout=3)
         self.assertEqual(r_stop.status_code, 200)
+        self.assertEqual(r_stop.headers.get("Connection", "").lower(), "close")
         self.assertTrue(_wait_until(lambda: self.controller.hub.snapshot()["state"]["status"] == "idle", timeout=5.0))
 
     def test_advisor_pending_state_and_ui_banner(self):
@@ -489,6 +490,170 @@ class TestWebServerEndToEnd(unittest.TestCase):
         self.assertEqual(r_html.status_code, 200)
         self.assertIn("advisorPendingBanner", r_html.text)
         self.assertIn("正在向大模型寻求建议", r_html.text)
+
+    def test_last_session_persists_and_restores_across_restart(self):
+        state_file = Path(self._tmpdir.name) / ".last_session.json"
+        base_args = parse_args(["--web", "--no-browser"])
+        base_args.execution_data_path = Path(self._tmpdir.name) / "persist.jsonl"
+
+        ctrl1 = WebSessionController(
+            base_args,
+            run_loop,
+            start_monitors=False,
+            env_factory=lambda s_args, stop: FakeGameEnv(stop.event, stop.pause_event),
+            model_client_factory=lambda url: FakeModelClient(),
+            stop_factory=lambda: StopController(get_key_state=lambda _: 0),
+            privilege_check_fn=lambda proc_name: None,
+            state_file=state_file,
+        )
+        try:
+            ctrl1.start_session({
+                "game": "arknights_endfield_cn",
+                "instruction": "去采矿点收集源石",
+                "platform": "browser",
+                "input_method": "cdp",
+                "capture_method": "cdp_video",
+                "frame_size": "960x540",
+                "start_delay": 1.5,
+                "ui_cursor_sync": False,
+                "advisor_enabled": False,
+                "platform_options": {"browser": {"cdp_url": "http://127.0.0.1:9333", "target_id": "TAB_ABC"}},
+            })
+            self.assertTrue(_wait_until(lambda: ctrl1.hub.snapshot()["state"]["step_count"] >= 1, timeout=4.0))
+            ctrl1.update_instruction("热更新后的长期目标")
+            ctrl1.stop_session()
+            self.assertTrue(_wait_until(lambda: ctrl1.hub.snapshot()["state"]["status"] == "idle", timeout=4.0))
+        finally:
+            ctrl1.shutdown()
+
+        self.assertTrue(state_file.is_file())
+
+        # Simulate client restart with a brand-new controller pointing at the same state_file.
+        ctrl2 = WebSessionController(
+            parse_args(["--web", "--no-browser"]),
+            run_loop,
+            start_monitors=False,
+            state_file=state_file,
+        )
+        try:
+            boot = ctrl2.get_bootstrap_payload()
+            last = boot["last_session"]
+            self.assertIsNotNone(last)
+            self.assertEqual(last["game"], "arknights_endfield_cn")
+            self.assertEqual(last["instruction"], "热更新后的长期目标")
+            self.assertEqual(last["platform"], "browser")
+            self.assertEqual(last["input_method"], "cdp")
+            self.assertEqual(last["capture_method"], "cdp_video")
+            self.assertEqual(last["frame_size"], "960x540")
+            self.assertEqual(last["start_delay"], 1.5)
+            self.assertFalse(last["ui_cursor_sync"])
+            self.assertEqual(last["browser_cdp_url"], "http://127.0.0.1:9333")
+            self.assertEqual(last["browser_target_id"], "TAB_ABC")
+            self.assertEqual(boot["defaults"]["platform"], "browser")
+            self.assertEqual(boot["defaults"]["frame_size"], "960x540")
+            self.assertEqual(ctrl2.system_monitor._platform, "browser")
+            self.assertEqual(ctrl2.system_monitor._browser_cdp_url, "http://127.0.0.1:9333")
+        finally:
+            ctrl2.shutdown()
+
+        # Corrupt JSON must not break startup.
+        state_file.write_text("{corrupt json", encoding="utf-8")
+        ctrl3 = WebSessionController(
+            parse_args(["--web", "--no-browser"]),
+            run_loop,
+            start_monitors=False,
+            state_file=state_file,
+        )
+        try:
+            self.assertIsNone(ctrl3.get_bootstrap_payload()["last_session"])
+        finally:
+            ctrl3.shutdown()
+
+    def test_webui_advisor_config_validation_and_persistence_without_key_leak(self):
+        state_file = Path(self._tmpdir.name) / ".last_session_advisor.json"
+        base_args = parse_args(["--web", "--no-browser"])
+        ctrl = WebSessionController(
+            base_args,
+            run_loop,
+            start_monitors=False,
+            env_factory=lambda s_args, stop: FakeGameEnv(stop.event, stop.pause_event),
+            model_client_factory=lambda url: FakeModelClient(),
+            stop_factory=lambda: StopController(get_key_state=lambda _: 0),
+            privilege_check_fn=lambda proc_name: None,
+            state_file=state_file,
+        )
+        try:
+            # Missing model / key for remote URL must fail validation when enabling.
+            with self.assertRaises(WebSessionError) as cm:
+                ctrl._build_session_args({
+                    "game": "arknights_endfield_cn",
+                    "instruction": "test",
+                    "advisor_enabled": True,
+                    "advisor_api_url": "https://api.example.com/v1",
+                    "advisor_model": "",
+                    "advisor_clear_api_key": True,
+                })
+            self.assertEqual(cm.exception.status_code, 400)
+            self.assertIn("模型名", str(cm.exception))
+            self.assertIn("API Key", str(cm.exception))
+
+            # Loopback URL allows enabling without API key.
+            s_local = ctrl._build_session_args({
+                "game": "arknights_endfield_cn",
+                "instruction": "test",
+                "advisor_enabled": True,
+                "advisor_api_url": "http://127.0.0.1:9001/v1",
+                "advisor_model": "local-vlm",
+                "advisor_clear_api_key": True,
+            })
+            self.assertTrue(s_local.advisor.enabled)
+            self.assertEqual(s_local.advisor.api_url, "http://127.0.0.1:9001/v1/responses")
+            self.assertEqual(s_local.advisor.model, "local-vlm")
+
+            # Full remote config saves and restores without exposing plaintext key in bootstrap.
+            s_remote = ctrl._build_session_args({
+                "game": "arknights_endfield_cn",
+                "instruction": "test",
+                "advisor_enabled": True,
+                "advisor_api_url": "https://api.example.com/v1",
+                "advisor_model": "gpt-5.4",
+                "advisor_api_key": "sk-secret-test-key",
+                "advisor_reasoning_effort": "low",
+            })
+            self.assertTrue(s_remote.advisor.enabled)
+            self.assertEqual(s_remote.advisor.api_key, "sk-secret-test-key")
+            self.assertEqual(s_remote.advisor.reasoning_effort, "low")
+            ctrl._save_last_session(ctrl._extract_last_session_record(s_remote))
+        finally:
+            ctrl.shutdown()
+
+        # Reload in a new controller: bootstrap exposes advisor_has_api_key=True, never the raw key.
+        ctrl2 = WebSessionController(
+            parse_args(["--web", "--no-browser"]),
+            run_loop,
+            start_monitors=False,
+            state_file=state_file,
+        )
+        try:
+            boot = ctrl2.get_bootstrap_payload()
+            self.assertTrue(boot["defaults"]["advisor_has_api_key"])
+            self.assertEqual(boot["defaults"]["advisor_model"], "gpt-5.4")
+            self.assertEqual(boot["defaults"]["advisor_api_url"], "https://api.example.com/v1/responses")
+            self.assertEqual(boot["defaults"]["advisor_reasoning_effort"], "low")
+            self.assertNotIn("sk-secret-test-key", json.dumps(boot))
+
+            # Starting again without re-typing advisor_api_key reuses saved key cleanly.
+            s_reuse = ctrl2._build_session_args({
+                "game": "arknights_endfield_cn",
+                "instruction": "test",
+                "advisor_enabled": True,
+                "advisor_api_url": "https://api.example.com/v1/responses",
+                "advisor_model": "gpt-5.4",
+            })
+            self.assertTrue(s_reuse.advisor.enabled)
+            self.assertEqual(s_reuse.advisor.api_key, "sk-secret-test-key")
+        finally:
+            ctrl2.shutdown()
 
 
 if __name__ == "__main__":

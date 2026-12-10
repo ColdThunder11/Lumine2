@@ -25,8 +25,14 @@ def _ensure_builtins_loaded() -> None:
     from lumine2_client.env.platforms.windows import WindowsPlatformBackend
     from lumine2_client.env.platforms.macos import MacOSPlatformBackend
     from lumine2_client.env.platforms.android import AndroidAdbPlatformBackend
+    from lumine2_client.env.platforms.browser import BrowserCdpPlatformBackend
 
-    for cls in (WindowsPlatformBackend, MacOSPlatformBackend, AndroidAdbPlatformBackend):
+    for cls in (
+        WindowsPlatformBackend,
+        MacOSPlatformBackend,
+        AndroidAdbPlatformBackend,
+        BrowserCdpPlatformBackend,
+    ):
         name = cls.capabilities().name
         _REGISTRY.setdefault(name, cls)
 

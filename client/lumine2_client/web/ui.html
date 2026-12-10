@@ -3,25 +3,11 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Lumine 2 控制台 · Endfield UI</title>
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Saira:wdth,wght@50..125,400..800&family=Noto+Sans+SC:wght@400;500;700;900&display=swap" rel="stylesheet" />
-<script>
-  (function () {
-    try {
-      var saved = localStorage.getItem("lumine2-ef-theme");
-      if (saved === "light" || saved === "dark") {
-        document.documentElement.setAttribute("data-theme", saved);
-      }
-    } catch (_) {}
-  })();
-</script>
+<title>Lumine 2 控制台</title>
 <style>
   /* ========================================================================
-     Lumine 2 Client Web Console — Endfield-flavoured Industrial UI
-     Variant: standard (accent: yellow #FFFA00, paper: neutral light + dark,
-              cut: standard, ground: contours, density: standard, motion: full)
+     Lumine 2 Client Web Console — Industrial Telemetry UI
+     Follows system light/dark preference automatically (no external fonts).
      ======================================================================== */
   :root {
     --ef-paper: #f4f4f2;
@@ -36,9 +22,6 @@
     --ef-tag-bg: #161616;
     --ef-tag-fg: #ffffff;
     --ef-danger: #b3261e;
-    --ef-tri-a: #ff00f0;
-    --ef-tri-b: var(--ef-signal);
-    --ef-tri-c: #00ffa2;
     --ef-contour: color-mix(in srgb, var(--ef-ink) 8%, transparent);
     --ef-hatch: repeating-linear-gradient(
       -45deg,
@@ -46,34 +29,35 @@
       color-mix(in srgb, var(--ef-ink) 22%, transparent) 5px 6.5px
     );
 
-    --ef-font-ui: "Saira", "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
-    --ef-font-text: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+    --ef-font-ui: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+    --ef-font-text: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, sans-serif;
     --ef-font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
 
-    --ef-wide: 112%;
-    --ef-wider: 125%;
-    --ef-pad: clamp(1rem, 2.8vw, 2rem);
+    --ef-wide: 100%;
+    --ef-wider: 100%;
+    --ef-pad: clamp(1rem, 2.4vw, 1.75rem);
     --ef-cut-k: 1;
-    --ef-cut: calc(7px * var(--ef-cut-k));
+    --ef-cut: calc(6px * var(--ef-cut-k));
 
     --ef-ease: cubic-bezier(0.2, 0.7, 0.1, 1);
     --ef-snap: cubic-bezier(0.16, 1, 0.3, 1);
     --ef-mech: cubic-bezier(0.7, 0, 0.2, 1);
-    color-scheme: light;
+    color-scheme: light dark;
   }
 
-  :root[data-theme="dark"] {
-    --ef-paper: #191919;
-    --ef-panel: #222222;
-    --ef-ink: #ededed;
-    --ef-ink-2: #a3a3a3;
-    --ef-rule: #353535;
-    --ef-chip: #2e2e2e;
-    --ef-trace: var(--ef-signal);
-    --ef-tag-bg: #3a3a3a;
-    --ef-tag-fg: #ededed;
-    --ef-danger: #ff8a7a;
-    color-scheme: dark;
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ef-paper: #191919;
+      --ef-panel: #222222;
+      --ef-ink: #ededed;
+      --ef-ink-2: #a3a3a3;
+      --ef-rule: #353535;
+      --ef-chip: #2e2e2e;
+      --ef-trace: var(--ef-signal);
+      --ef-tag-bg: #3a3a3a;
+      --ef-tag-fg: #ededed;
+      --ef-danger: #ff8a7a;
+    }
   }
 
   *, *::before, *::after { box-sizing: border-box; }
@@ -109,17 +93,7 @@
   ::selection { background: var(--ef-signal); color: var(--ef-on-signal); }
   :focus-visible { outline: 2px solid var(--ef-trace); outline-offset: 2px; }
 
-  /* ---------- Three-colour strip ---------- */
-  .ef-tri {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    height: 3px;
-  }
-  .ef-tri > i:nth-child(1) { background: var(--ef-tri-a); }
-  .ef-tri > i:nth-child(2) { background: var(--ef-tri-b); }
-  .ef-tri > i:nth-child(3) { background: var(--ef-tri-c); }
-
-  /* ---------- Command Bar (always dark) ---------- */
+  /* ---------- Command Bar (always dark, subtle signal top accent) ---------- */
   .ef-cmdbar {
     position: sticky;
     top: 0;
@@ -129,9 +103,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 0.65rem 1.25rem;
-    padding: 0.5rem var(--ef-pad);
+    padding: 0.48rem var(--ef-pad);
     background: #161616;
     color: #ededed;
+    border-top: 2px solid var(--ef-signal);
     border-bottom: 1px solid #2b2b2b;
   }
   .ef-cmdbar .brand {
@@ -209,10 +184,13 @@
     50% { opacity: 0.62; }
   }
   .cmd-util {
-    display: flex;
+    display: none;
     flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
+  }
+  .cmd-util.is-active {
+    display: flex;
   }
   .ef-cmdbar .ef-btn {
     --fill: #2a2a2a;
@@ -612,30 +590,17 @@
     border-bottom: 1px solid var(--ef-rule);
   }
 
-  /* ---------- Hero Frame (Live Game Feed) ---------- */
+  /* ---------- Hero Frame (Live Game Feed — full unclipped 16:9 canvas) ---------- */
   .feed-stage {
     position: relative;
-    margin: 0 0.75rem 0.9rem 0;
-  }
-  .feed-stage::before {
-    content: "";
-    position: absolute;
-    inset: 0.85rem -0.75rem -0.75rem 0.85rem;
-    background: var(--ef-hatch);
-    pointer-events: none;
+    margin: 0 0 0.85rem 0;
   }
   .feed-window {
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
     background: #111111;
-    border: 1px solid var(--ef-ink);
-    --fcut: 24px;
-    clip-path: polygon(
-      var(--fcut) 0, 100% 0,
-      100% calc(100% - var(--fcut)), calc(100% - var(--fcut)) 100%,
-      0 100%, 0 var(--fcut)
-    );
+    border: 1px solid var(--ef-rule);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -660,22 +625,55 @@
     font-size: 0.95rem;
     margin-bottom: 0.35rem;
   }
-  .feed-plate {
-    position: absolute;
-    left: 0;
-    bottom: 0.75rem;
-    z-index: 2;
-    padding: 0.3rem 1.2rem 0.32rem 0.7rem;
-    background: linear-gradient(-45deg, transparent 9px, #161616 9.5px);
-    color: #ededed;
-    font-size: 0.74rem;
-    font-stretch: var(--ef-wide);
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: 0.04em;
-    display: none;
+  .tab-quick-row {
+    display: flex;
+    gap: 0.45rem;
+    align-items: stretch;
   }
-  .feed-plate.show { display: inline-block; }
+  .tab-quick-row select {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .tab-quick-status {
+    font-size: 0.72rem;
+    color: var(--ef-ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .advisor-box {
+    grid-column: 1 / -1;
+    padding: 0.75rem 0.85rem;
+    border: 1px solid var(--ef-rule);
+    background: var(--ef-paper);
+    display: grid;
+    gap: 0.65rem;
+  }
+  .advisor-fields {
+    display: grid;
+    grid-template-columns: minmax(210px, 1.45fr) minmax(140px, 1fr) minmax(180px, 1.25fr) minmax(110px, 0.7fr);
+    gap: 0.6rem 0.75rem;
+    align-items: end;
+  }
+  .advisor-key-row {
+    display: flex;
+    gap: 0.4rem;
+    align-items: stretch;
+  }
+  .advisor-key-row input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .check-line.is-disabled {
+    opacity: 0.58;
+    cursor: not-allowed;
+  }
+  @media (max-width: 960px) {
+    .advisor-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 640px) {
+    .advisor-fields { grid-template-columns: 1fr; }
+  }
 
   /* ---------- Input Telemetry Strip ---------- */
   .input-grid {
@@ -1099,8 +1097,6 @@
 </style>
 </head>
 <body>
-  <div class="ef-tri" aria-hidden="true"><i></i><i></i><i></i></div>
-
   <!-- Dark Command Bar -->
   <header class="ef-cmdbar">
     <div class="brand">
@@ -1115,11 +1111,9 @@
       <span id="sseWrap">链路 <b id="sseStatus">连接中</b></span>
     </div>
 
-    <div class="cmd-util">
+    <div id="topQuickControls" class="cmd-util">
       <button id="topPauseBtn" class="ef-btn small" type="button" disabled>暂停</button>
       <button id="topStopBtn" class="ef-btn small danger" type="button" disabled>停止</button>
-      <button id="topAdvisorBtn" class="ef-btn small" type="button" disabled>求助</button>
-      <button id="themeToggleBtn" class="ef-btn small" type="button">深浅</button>
     </div>
   </header>
 
@@ -1153,13 +1147,6 @@
   </div>
 
   <main>
-    <div class="ef-head">
-      <h1>
-        <span>实时操控台</span>
-        <small>// LUMINE 2 CLIENT TELEMETRY &amp; CONTROL</small>
-      </h1>
-    </div>
-
     <!-- Primary Top Deck: Mission Control & Hot Goal Update -->
     <section class="ef-panel mission-hero">
       <div class="panel-head">
@@ -1177,14 +1164,24 @@
               <label for="gameSelect">目标游戏</label>
               <select id="gameSelect"></select>
             </div>
-            <div class="field">
+            <div class="field" id="processField">
               <label for="processInput">目标进程名</label>
               <input id="processInput" placeholder="例如 Endfield.exe / YuanShen.exe" />
+            </div>
+            <div class="field" id="browserQuickField" style="display:none;">
+              <label for="browserTabSelect">云游戏标签页（Chrome CDP）</label>
+              <div class="tab-quick-row">
+                <select id="browserTabSelect">
+                  <option value="">auto（自动匹配打开的网页标签）</option>
+                </select>
+                <button type="button" id="browserDetectBtn" class="ef-btn small">扫描</button>
+              </div>
+              <span id="browserDetectStatus" class="tab-quick-status">连接后将自动定位页面内的云游戏画面</span>
             </div>
           </div>
 
           <div class="mission-goal">
-            <label for="instructionInput">任务目标提示词（运行中可热更新）</label>
+            <label for="instructionInput">任务目标提示词（运行中可热更新 · Ctrl+Enter 快捷提交）</label>
             <div class="goal-row">
               <textarea id="instructionInput" placeholder="输入希望模型执行的任务目标"></textarea>
               <button id="hotUpdateBtn" class="ef-btn go" type="button" disabled>热更新目标</button>
@@ -1197,12 +1194,12 @@
             <button id="startBtn" class="ef-btn go" type="button">启动控制</button>
             <button id="pauseBtn" class="ef-btn" type="button" disabled>暂停</button>
             <button id="stopBtn" class="ef-btn danger" type="button" disabled>停止</button>
-            <button id="advisorBtn" class="ef-btn" type="button" disabled>手动触发 Advisor</button>
+            <button id="advisorBtn" class="ef-btn" type="button" disabled style="display:none;">手动触发 Advisor</button>
           </div>
         </div>
 
         <details class="ef-advanced">
-          <summary>展开运行参数（执行平台 / 输入模式 / 抓屏方式 / 分辨率 / 服务地址 / 顾问开关）</summary>
+          <summary id="advancedSummary">运行参数</summary>
           <div class="adv-grid">
             <div class="field">
               <label for="platformSelect">执行平台</label>
@@ -1224,6 +1221,10 @@
                 <span id="roverDetectStatus" class="ef-field">将自动扫描可用 RoverInput 设备</span>
               </div>
             </div>
+            <div class="field full" id="browserConfigField" style="display:none;">
+              <label for="browserCdpUrlInput">浏览器 CDP 调试地址（需先运行 start_chrome_cdp.bat）</label>
+              <input id="browserCdpUrlInput" value="http://127.0.0.1:9222" placeholder="http://127.0.0.1:9222" />
+            </div>
             <div class="field">
               <label for="frameSizeSelect">输入分辨率</label>
               <select id="frameSizeSelect"></select>
@@ -1237,18 +1238,49 @@
               <input id="modelUrlInput" placeholder="http://127.0.0.1:8003/v1/chat/completions" />
             </div>
             <div class="field full">
-              <label class="check-line">
-                <input id="advisorEnabledCheck" type="checkbox" />
-                <span>启用云端 Advisor 脱困与解谜辅助（<span id="advisorModelHint" class="ef-field">未配置模型</span>）</span>
-              </label>
-              <label class="check-line" style="margin-top:0.35rem;">
-                <input id="advisorPauseWaitCheck" type="checkbox" checked />
-                <span>寻求顾问模型建议时暂停本地模型操作（推荐开启，避免等待期间跑偏）</span>
-              </label>
-              <label class="check-line" style="margin-top:0.35rem;">
+              <label id="uiCursorSyncLabel" class="check-line">
                 <input id="uiCursorSyncCheck" type="checkbox" checked />
-                <span>UI 鼠标闭环同步（推荐开启，等待光标移动生效后再截帧，避免点偏与来回震荡）</span>
+                <span id="uiCursorSyncText">UI 鼠标闭环同步（推荐开启，等待光标移动生效后再截帧，避免点偏与来回震荡）</span>
               </label>
+            </div>
+            <div class="advisor-box">
+              <div>
+                <label id="advisorEnabledLabel" class="check-line">
+                  <input id="advisorEnabledCheck" type="checkbox" disabled />
+                  <span>启用云端 Advisor 脱困与解谜辅助（<span id="advisorModelHint" class="ef-field">未配置完整</span>）</span>
+                </label>
+                <label id="advisorPauseWaitLabel" class="check-line" style="margin-top:0.35rem;">
+                  <input id="advisorPauseWaitCheck" type="checkbox" checked />
+                  <span>寻求顾问模型建议时暂停本地模型操作（推荐开启，避免等待期间跑偏）</span>
+                </label>
+              </div>
+              <div class="advisor-fields">
+                <div class="field">
+                  <label for="advisorApiUrlInput">Advisor API 地址（Responses API）</label>
+                  <input id="advisorApiUrlInput" placeholder="https://api.openai.com/v1/responses" />
+                </div>
+                <div class="field">
+                  <label for="advisorModelInput">Advisor 模型名</label>
+                  <input id="advisorModelInput" placeholder="例如 gpt-5.4 / gpt-4.1" />
+                </div>
+                <div class="field">
+                  <label for="advisorApiKeyInput">Advisor API Key</label>
+                  <div class="advisor-key-row">
+                    <input id="advisorApiKeyInput" type="password" autocomplete="off" placeholder="sk-...（远程地址必填）" />
+                    <button id="advisorClearKeyBtn" type="button" class="ef-btn small" style="display:none;">清除</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="advisorEffortSelect">推理强度</label>
+                  <select id="advisorEffortSelect">
+                    <option value="">默认</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </div>
+              </div>
             </div>
           </div>
         </details>
@@ -1275,7 +1307,6 @@
                 <strong>当前未传输游戏画面</strong>
                 请在上方选择目标游戏并启动控制，启动后此处将实时呈现送入模型的游戏帧。
               </div>
-              <div id="frameOverlay" class="feed-plate"></div>
             </div>
           </div>
 
@@ -1416,9 +1447,11 @@
           <div id="gpuContainer"></div>
 
           <ul class="ef-ledger" style="margin-top:0.35rem;border-top:1px solid var(--ef-rule);">
-            <li><span class="k">目标游戏进程</span><span id="procNameVal" class="v">未指定</span></li>
-            <li><span class="k">运行状态</span><span id="procStateVal" class="v">未检测</span></li>
-            <li><span class="k">进程详情</span><span id="procDetailVal" class="v">--</span></li>
+            <li><span class="k">服务端显存</span><span id="serverVramVal" class="v">--</span></li>
+            <li><span id="targetVramLabel" class="k">游戏显存</span><span id="targetVramVal" class="v">--</span></li>
+            <li><span id="procNameLabel" class="k">目标游戏进程</span><span id="procNameVal" class="v">未指定</span></li>
+            <li><span id="procStateLabel" class="k">运行状态</span><span id="procStateVal" class="v">未检测</span></li>
+            <li><span id="procDetailLabel" class="k">进程详情</span><span id="procDetailVal" class="v">--</span></li>
           </ul>
         </section>
       </div>
@@ -1441,6 +1474,8 @@ const app = {
   advisorEvents: [],
   latestAction: null,
   chartMode: "latency",
+  advisorHasSavedKey: false,
+  advisorClearKey: false,
   streamConnected: false,
   es: null,
   _palette: null,
@@ -1521,15 +1556,14 @@ function hideErrorBanner() {
   $("errBanner").classList.remove("show");
 }
 
-function toggleTheme() {
-  const root = document.documentElement;
-  const cur = root.getAttribute("data-theme") === "dark" ? "dark" : "light";
-  const next = cur === "dark" ? "light" : "dark";
-  root.setAttribute("data-theme", next);
-  try { localStorage.setItem("lumine2-ef-theme", next); } catch (_) {}
-  getThemePalette(true);
-  renderMouseRadar(app.latestAction?.total_dx ?? 0, app.latestAction?.total_dy ?? 0);
-  renderMetricsChart();
+if (window.matchMedia) {
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  const onSchemeChange = () => {
+    getThemePalette(true);
+    renderMouseRadar(app.latestAction?.total_dx ?? 0, app.latestAction?.total_dy ?? 0);
+    renderMetricsChart();
+  };
+  if (typeof mq.addEventListener === "function") mq.addEventListener("change", onSchemeChange);
 }
 
 async function apiPost(url, body = {}) {
@@ -1560,12 +1594,23 @@ function inputMethodRequiresPrivilege() {
   return plat === "windows" && im !== "rover_usb" && im !== "rover_net";
 }
 
+function fmtMemMb(mb) {
+  if (mb == null || !Number.isFinite(Number(mb))) return "--";
+  const v = Number(mb);
+  if (v >= 1024) return `${(v / 1024).toFixed(2)} GB`;
+  return `${Math.round(v)} MB`;
+}
+
 function updatePrivilegeWarning() {
-  const proc = (app.system && app.system.game_process) || {};
+  const plat = $("platformSelect")?.value || app.state?.platform || app.system?.platform || "windows";
   const privBanner = $("privBanner");
   const stateEl = $("procStateVal");
   if (!privBanner || !stateEl) return;
-
+  if (plat === "browser") {
+    privBanner.classList.remove("show");
+    return;
+  }
+  const proc = (app.system && app.system.game_process) || {};
   if (proc.name && proc.running && proc.privilege_mismatch && inputMethodRequiresPrivilege()) {
     stateEl.textContent = "权限不足";
     stateEl.className = "v warn";
@@ -1603,7 +1648,184 @@ const INPUT_METHOD_LABELS = {
   cgevent: "cgevent (macOS Quartz)",
   adb_touch: "adb_touch (安卓触控映射)",
   adb_key: "adb_key (安卓按键)",
+  cdp: "cdp (浏览器后台键鼠)",
 };
+
+const CAPTURE_METHOD_LABELS = {
+  window: "window (窗口捕获)",
+  monitor: "monitor (显示器捕获)",
+  screen: "screen (屏幕捕获)",
+  adb_screencap: "adb_screencap (ADB 截屏)",
+  cdp_screenshot: "cdp_screenshot (视频区截屏)",
+  cdp_video: "cdp_video (视频帧直取)",
+};
+
+function updateAdvancedSummary() {
+  const el = $("advancedSummary");
+  if (!el) return;
+  const platSel = $("platformSelect");
+  const platText = platSel?.selectedOptions?.[0]?.textContent || platSel?.value || "";
+  const im = $("inputMethodSelect")?.value || "";
+  const cm = $("captureMethodSelect")?.value || "";
+  const fs = $("frameSizeSelect")?.value || "";
+  const parts = [platText, im, cm, fs].filter(Boolean);
+  el.textContent = parts.length ? `运行参数 · ${parts.join(" · ")}` : "运行参数";
+}
+
+function isLoopbackHttpUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const h = (u.hostname || "").toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch (_) {
+    return false;
+  }
+}
+
+function getAdvisorConfigMissing() {
+  const url = ($("advisorApiUrlInput")?.value || "").trim();
+  const model = ($("advisorModelInput")?.value || "").trim();
+  const typedKey = ($("advisorApiKeyInput")?.value || "").trim();
+  const hasKey = Boolean(typedKey || (app.advisorHasSavedKey && !app.advisorClearKey));
+  const missing = [];
+  let urlValid = false;
+  if (!url) {
+    missing.push("API 地址");
+  } else {
+    try {
+      const u = new URL(url);
+      urlValid = (u.protocol === "http:" || u.protocol === "https:") && Boolean(u.hostname);
+    } catch (_) {
+      urlValid = false;
+    }
+    if (!urlValid) missing.push("有效 API 地址");
+  }
+  if (!model) missing.push("模型名");
+  if (urlValid && !isLoopbackHttpUrl(url) && !hasKey) {
+    missing.push("API Key");
+  }
+  return missing;
+}
+
+function syncUiCursorSyncState() {
+  const status = (app.state && app.state.status) || "idle";
+  const active = status === "starting" || status === "running" || status === "paused" || status === "stopping";
+  const name = $("gameSelect")?.value;
+  const g = (app.games || []).find((x) => x.name === name);
+  const is2d = Boolean(g && String(g.game_type || "3d").toLowerCase() === "2d");
+  const check = $("uiCursorSyncCheck");
+  const textEl = $("uiCursorSyncText");
+  const labelEl = $("uiCursorSyncLabel");
+  if (!check) return;
+  if (is2d) {
+    check.checked = false;
+    check.disabled = true;
+    if (textEl) textEl.textContent = "UI 鼠标闭环同步（当前为 2D 游戏，已禁用以避免操作延迟）";
+  } else {
+    check.disabled = active;
+    if (textEl) textEl.textContent = "UI 鼠标闭环同步（推荐开启，等待光标移动生效后再截帧，避免点偏与来回震荡）";
+  }
+  if (labelEl) labelEl.classList.toggle("is-disabled", is2d || active);
+}
+
+function syncAdvisorControlsState() {
+  const status = (app.state && app.state.status) || "idle";
+  const active = status === "starting" || status === "running" || status === "paused" || status === "stopping";
+  const missing = getAdvisorConfigMissing();
+  const ready = missing.length === 0;
+  const check = $("advisorEnabledCheck");
+  const pauseCheck = $("advisorPauseWaitCheck");
+  const hint = $("advisorModelHint");
+  const keyInput = $("advisorApiKeyInput");
+  const clearBtn = $("advisorClearKeyBtn");
+  const typedKey = (keyInput?.value || "").trim();
+  const usingSavedKey = Boolean(app.advisorHasSavedKey && !app.advisorClearKey && !typedKey);
+
+  if (keyInput) {
+    keyInput.placeholder = usingSavedKey
+      ? "已配置 Key（留空沿用，输入新值可覆盖）"
+      : "sk-...（远程地址必填）";
+  }
+  if (clearBtn) {
+    clearBtn.style.display = usingSavedKey ? "" : "none";
+    clearBtn.disabled = active;
+  }
+
+  if (!ready) {
+    if (check) {
+      check.checked = false;
+      check.disabled = true;
+    }
+    if (pauseCheck) pauseCheck.disabled = true;
+    if (hint) hint.textContent = `未配置完整，缺少 ${missing.join("、")}`;
+  } else {
+    if (check) check.disabled = active;
+    if (pauseCheck) pauseCheck.disabled = active || !(check && check.checked);
+    const model = ($("advisorModelInput")?.value || "").trim();
+    if (hint) {
+      hint.textContent = usingSavedKey ? `已就绪：${model}（沿用已保存 Key）` : `已就绪：${model}`;
+    }
+  }
+  $("advisorEnabledLabel")?.classList.toggle("is-disabled", !ready || active);
+  $("advisorPauseWaitLabel")?.classList.toggle("is-disabled", !ready || active || !(check && check.checked));
+  updateAdvisorButtonVisibility();
+}
+
+function updateAdvisorButtonVisibility() {
+  const btn = $("advisorBtn");
+  if (!btn) return;
+  const s = app.state || {};
+  const enabled = Boolean($("advisorEnabledCheck")?.checked || s.advisor_enabled || s.advisor_busy);
+  btn.style.display = enabled ? "" : "none";
+}
+
+function updateBrowserConfigVisibility() {
+  const plat = $("platformSelect").value;
+  const isBrowser = plat === "browser";
+  const cdpField = $("browserConfigField");
+  if (cdpField) cdpField.style.display = isBrowser ? "" : "none";
+  const quickField = $("browserQuickField");
+  if (quickField) quickField.style.display = isBrowser ? "" : "none";
+  const procField = $("processField");
+  if (procField) procField.style.display = isBrowser ? "none" : "";
+  updateAdvancedSummary();
+}
+
+async function handleBrowserDetect() {
+  const cdpUrl = ($("browserCdpUrlInput").value || "http://127.0.0.1:9222").trim();
+  const statusEl = $("browserDetectStatus");
+  const btn = $("browserDetectBtn");
+  const select = $("browserTabSelect");
+  btn.disabled = true;
+  statusEl.textContent = `正在扫描 ${cdpUrl} 上的浏览器标签页...`;
+  try {
+    const res = await apiPost("/api/browser/targets", { cdp_url: cdpUrl });
+    const targets = res.targets || [];
+    const options = [{ value: "", label: "auto（自动匹配打开的网页标签）" }];
+    for (const t of targets) {
+      const title = (t.title || "").trim() || "(无标题)";
+      const url = (t.url || "").trim();
+      const shortUrl = url.length > 56 ? `${url.slice(0, 56)}...` : url;
+      options.push({ value: t.target_id, label: `${title} — ${shortUrl}` });
+    }
+    const prev = select.value;
+    const preferred = targets.some((t) => t.target_id === prev)
+      ? prev
+      : (targets.find((t) => /^https?:\/\//i.test(t.url || ""))?.target_id || "");
+    populateSelect(select, options, preferred);
+    if (!targets.length) {
+      statusEl.textContent = `已连接 ${res.browser || "Chrome"}，但当前未打开任何网页标签`;
+    } else {
+      statusEl.textContent = `已检测到 ${targets.length} 个标签页（${res.browser || "Chrome CDP"}）`;
+    }
+    syncMonitorTarget();
+  } catch (err) {
+    statusEl.textContent = `扫描失败：${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 function updateRoverConfigVisibility() {
   const im = $("inputMethodSelect").value;
@@ -1659,13 +1881,18 @@ function syncPlatformMethodOptions(platformName, preferredInput, preferredCaptur
     value: m,
     label: INPUT_METHOD_LABELS[m] || m,
   }));
-  const captureChoices = plat.capture_methods || [];
+  const captureChoices = (plat.capture_methods || []).map((m) => ({
+    value: m,
+    label: CAPTURE_METHOD_LABELS[m] || m,
+  }));
   const rawInputValues = plat.input_methods || [];
+  const rawCaptureValues = plat.capture_methods || [];
   const nextInput = rawInputValues.includes(preferredInput) ? preferredInput : plat.default_input_method;
-  const nextCapture = captureChoices.includes(preferredCapture) ? preferredCapture : plat.default_capture_method;
+  const nextCapture = rawCaptureValues.includes(preferredCapture) ? preferredCapture : plat.default_capture_method;
   populateSelect($("inputMethodSelect"), inputChoices, nextInput);
   populateSelect($("captureMethodSelect"), captureChoices, nextCapture);
   updateRoverConfigVisibility();
+  updateBrowserConfigVisibility();
 }
 
 function onGameSelected(pushTarget = true) {
@@ -1676,14 +1903,27 @@ function onGameSelected(pushTarget = true) {
   if (status === "idle" || status === "error") {
     $("instructionInput").value = g.default_instruction || "";
     $("processInput").value = g.process_name || "";
-    const platName = g.platform || app.defaults.platform || "windows";
+    const currentPlat = $("platformSelect").value;
+    const platName = g.platform || currentPlat || app.defaults.platform || "windows";
     if ($("platformSelect").options.length > 0) {
+      const keepCurrentMethods = !g.platform && currentPlat && currentPlat === platName;
       $("platformSelect").value = platName;
-      syncPlatformMethodOptions(platName, g.input_method, g.capture_method);
+      syncPlatformMethodOptions(
+        platName,
+        keepCurrentMethods ? $("inputMethodSelect").value : g.input_method,
+        keepCurrentMethods ? $("captureMethodSelect").value : g.capture_method
+      );
     } else {
       $("inputMethodSelect").value = g.input_method || "sendinput";
       $("captureMethodSelect").value = g.capture_method || "window";
     }
+    if (!$("advisorApiUrlInput").value.trim() && g.advisor_api_url) {
+      $("advisorApiUrlInput").value = g.advisor_api_url;
+    }
+    if (!$("advisorModelInput").value.trim() && g.advisor_model) {
+      $("advisorModelInput").value = g.advisor_model;
+    }
+    if (g.advisor_has_api_key) app.advisorHasSavedKey = true;
     $("advisorEnabledCheck").checked = Boolean(g.advisor_enabled);
     $("advisorPauseWaitCheck").checked = g.advisor_pause_while_waiting !== undefined
       ? Boolean(g.advisor_pause_while_waiting)
@@ -1691,15 +1931,20 @@ function onGameSelected(pushTarget = true) {
     $("uiCursorSyncCheck").checked = g.ui_cursor_sync !== undefined
       ? Boolean(g.ui_cursor_sync)
       : (app.defaults.ui_cursor_sync !== undefined ? Boolean(app.defaults.ui_cursor_sync) : true);
-    $("advisorModelHint").textContent = g.advisor_model || "未配置模型";
+    syncAdvisorControlsState();
+  syncUiCursorSyncState();
+    updateAdvancedSummary();
   }
   if (pushTarget) syncMonitorTarget();
 }
 
 function syncMonitorTarget() {
   apiPost("/api/monitor/target", {
+    platform: $("platformSelect")?.value || app.state?.platform || "windows",
     process_name: $("processInput").value.trim(),
     model_api_url: $("modelUrlInput").value.trim(),
+    browser_cdp_url: ($("browserCdpUrlInput")?.value || "http://127.0.0.1:9222").trim(),
+    browser_target_id: ($("browserTabSelect")?.value || "").trim(),
   }).catch(() => {});
 }
 
@@ -1746,31 +1991,41 @@ function renderState() {
   for (const id of [
     "gameSelect", "processInput", "platformSelect", "inputMethodSelect", "captureMethodSelect",
     "roverAddressInput", "roverDetectBtn",
-    "frameSizeSelect", "startDelayInput", "modelUrlInput", "advisorEnabledCheck", "advisorPauseWaitCheck", "uiCursorSyncCheck",
+    "browserCdpUrlInput", "browserTabSelect", "browserDetectBtn",
+    "frameSizeSelect", "startDelayInput", "modelUrlInput",
+    "advisorApiUrlInput", "advisorModelInput", "advisorApiKeyInput", "advisorEffortSelect",
+    "advisorEnabledCheck", "advisorPauseWaitCheck", "uiCursorSyncCheck",
   ]) {
     $(id).disabled = active;
   }
+  syncAdvisorControlsState();
+  syncUiCursorSyncState();
 
   $("startBtn").disabled = active;
   $("hotUpdateBtn").disabled = !(status === "starting" || runningOrPaused);
 
+  const topQuick = $("topQuickControls");
+  if (topQuick) topQuick.classList.toggle("is-active", active);
+
   const canPause = runningOrPaused;
   const pauseText = status === "paused" ? "恢复" : "暂停";
   for (const btn of [$("pauseBtn"), $("topPauseBtn")]) {
+    if (!btn) continue;
     btn.disabled = !canPause;
     btn.textContent = pauseText;
   }
   for (const btn of [$("stopBtn"), $("topStopBtn")]) {
+    if (!btn) continue;
     btn.disabled = !active || status === "stopping";
   }
   const canAdvisor = runningOrPaused && Boolean(s.advisor_enabled) && !s.advisor_busy;
-  for (const btn of [$("advisorBtn"), $("topAdvisorBtn")]) {
-    btn.disabled = !canAdvisor;
-    btn.setAttribute("aria-busy", s.advisor_busy ? "true" : "false");
-    btn.textContent = s.advisor_busy
-      ? (btn.id === "topAdvisorBtn" ? "求助中..." : "正在向大模型寻求建议...")
-      : (btn.id === "topAdvisorBtn" ? "求助" : "手动触发 Advisor");
+  const advBtn = $("advisorBtn");
+  if (advBtn) {
+    advBtn.disabled = !canAdvisor;
+    advBtn.setAttribute("aria-busy", s.advisor_busy ? "true" : "false");
+    advBtn.textContent = s.advisor_busy ? "正在向大模型寻求建议..." : "手动触发 Advisor";
   }
+  updateAdvisorButtonVisibility();
 
   if (s.error) showErrorBanner(s.error);
   updateAdvisorPendingDisplay();
@@ -1789,7 +2044,6 @@ function renderFrameState() {
   const s = app.state || {};
   const img = $("frameStream");
   const placeholder = $("framePlaceholder");
-  const overlay = $("frameOverlay");
   const meta = $("frameMeta");
 
   if (s.has_frame) {
@@ -1799,10 +2053,7 @@ function renderFrameState() {
     }
     img.classList.add("active");
     placeholder.style.display = "none";
-    const info = `${s.frame_width || 0}×${s.frame_height || 0} / ${fmtNum(s.frame_fps || 0, " FPS", 1)}`;
-    overlay.textContent = info;
-    overlay.classList.add("show");
-    meta.textContent = info;
+    meta.textContent = `${s.frame_width || 0}×${s.frame_height || 0} / ${fmtNum(s.frame_fps || 0, " FPS", 1)}`;
   } else {
     if (app.streamConnected && (s.status === "idle" || s.status === "starting")) {
       app.streamConnected = false;
@@ -1810,7 +2061,6 @@ function renderFrameState() {
     }
     img.classList.remove("active");
     placeholder.style.display = "block";
-    overlay.classList.remove("show");
     meta.textContent = s.status === "starting" ? "等待首帧" : "等待画面";
   }
 }
@@ -2006,8 +2256,8 @@ function renderInferenceMetrics(immediateChart = false) {
   $("kpiPrefill").textContent = fmtNum(latest?.prefill_ms, " ms", 1);
   $("kpiPrefillSub").textContent = `${fmtNum(latest?.prefill_tok_s, " tok/s", 0)} (均 ${fmtNum(sum.avg_prefill_ms, " ms", 1)})`;
 
-  $("kpiDecode").textContent = fmtNum(latest?.decode_tok_s, "", 1);
-  $("kpiDecodeSub").textContent = `tok/s / ${fmtNum(latest?.decode_ms, " ms", 1)} (均 ${fmtNum(sum.avg_decode_tok_s, "", 1)})`;
+  $("kpiDecode").textContent = fmtNum(latest?.decode_ms, " ms", 1);
+  $("kpiDecodeSub").textContent = `${fmtNum(latest?.decode_tok_s, " tok/s", 1)} (均 ${fmtNum(sum.avg_decode_ms, " ms", 1)})`;
 
   $("ledgerSrvWall").textContent = `${fmtNum(latest?.server_total_ms, "", 1)} / ${fmtNum(latest?.gpu_wall_ms, " ms", 1)}`;
   $("ledgerPreproc").textContent = fmtNum(latest?.preprocess_ms, " ms", 1);
@@ -2337,9 +2587,93 @@ function renderSystem() {
     }).join("");
   }
 
-  const proc = sys.game_process || {};
+  const srv = sys.server_process || {};
+  const srvVramEl = $("serverVramVal");
+  if (srvVramEl) {
+    if (srv.local === false) {
+      srvVramEl.textContent = "远程服务";
+      srvVramEl.className = "v";
+    } else if (srv.running) {
+      const vramPart = srv.vram_mb != null ? fmtMemMb(srv.vram_mb) : "--";
+      const ramPart = srv.memory_mb != null ? ` / 内存 ${fmtMemMb(srv.memory_mb)}` : "";
+      const pidPart = srv.pid ? ` (PID ${srv.pid})` : "";
+      srvVramEl.textContent = `${vramPart}${ramPart}${pidPart}`;
+      srvVramEl.className = "v";
+    } else {
+      srvVramEl.textContent = "未运行";
+      srvVramEl.className = "v warn";
+    }
+  }
+
+  const activePlat = sys.platform || app.state?.platform || $("platformSelect")?.value || "windows";
   const privBanner = $("privBanner");
   const stateEl = $("procStateVal");
+
+  if (activePlat === "browser") {
+    const b = sys.browser_cdp || {};
+    $("targetVramLabel").textContent = "CDP 浏览器显存";
+    $("procNameLabel").textContent = "浏览器 CDP";
+    $("procStateLabel").textContent = "连接状态";
+    $("procDetailLabel").textContent = "CDP 浏览器占用";
+    privBanner.classList.remove("show");
+
+    const bVramEl = $("targetVramVal");
+    if (b.running && b.local !== false) {
+      const cntTag = b.count ? ` (${b.count} 进程)` : "";
+      bVramEl.textContent = b.vram_mb != null ? `${fmtMemMb(b.vram_mb)}${cntTag}` : `--${cntTag}`;
+      bVramEl.className = "v";
+    } else if (b.local === false) {
+      bVramEl.textContent = "远程 CDP";
+      bVramEl.className = "v";
+    } else {
+      bVramEl.textContent = "--";
+      bVramEl.className = "v";
+    }
+
+    const endpointShort = (b.cdp_url || "http://127.0.0.1:9222").replace(/^https?:\/\//i, "");
+    $("procNameVal").textContent = b.browser ? `${b.browser} · ${endpointShort}` : endpointShort;
+
+    if (b.reachable) {
+      const tabSummary = b.tab_title
+        ? `已连接 · ${b.tab_title.length > 26 ? `${b.tab_title.slice(0, 26)}…` : b.tab_title}`
+        : `已连接 (${b.tab_count || 0} 个标签页)`;
+      stateEl.textContent = tabSummary;
+      stateEl.className = "v";
+    } else {
+      stateEl.textContent = "未连接（请先运行 start_chrome_cdp.bat）";
+      stateEl.className = "v warn";
+    }
+
+    if (b.running && b.local !== false) {
+      const parts = [
+        b.pid ? `PID ${b.pid}` : null,
+        b.count ? `${b.count} 进程` : null,
+        b.memory_mb != null ? `内存 ${fmtMemMb(b.memory_mb)}` : null,
+        b.vram_mb != null ? `显存 ${fmtMemMb(b.vram_mb)}` : null,
+      ].filter(Boolean);
+      $("procDetailVal").textContent = parts.join(" / ") || "--";
+    } else if (b.reachable && b.tab_url) {
+      $("procDetailVal").textContent = b.tab_url;
+    } else {
+      $("procDetailVal").textContent = "--";
+    }
+    return;
+  }
+
+  $("targetVramLabel").textContent = "游戏显存";
+  $("procNameLabel").textContent = "目标游戏进程";
+  $("procStateLabel").textContent = "运行状态";
+  $("procDetailLabel").textContent = "进程详情";
+
+  const proc = sys.game_process || {};
+  const gVramEl = $("targetVramVal");
+  if (proc.running) {
+    gVramEl.textContent = proc.vram_mb != null ? fmtMemMb(proc.vram_mb) : "--";
+    gVramEl.className = "v";
+  } else {
+    gVramEl.textContent = "--";
+    gVramEl.className = "v";
+  }
 
   if (!proc.name) {
     $("procNameVal").textContent = "未指定（使用前台窗口）";
@@ -2349,7 +2683,8 @@ function renderSystem() {
     privBanner.classList.remove("show");
   } else if (proc.running) {
     $("procNameVal").textContent = proc.name;
-    $("procDetailVal").textContent = `PID ${proc.pid} / ${(proc.memory_mb || 0).toFixed(0)} MB`;
+    const vramSuffix = proc.vram_mb != null ? ` / 显存 ${fmtMemMb(proc.vram_mb)}` : "";
+    $("procDetailVal").textContent = `PID ${proc.pid} / 内存 ${fmtMemMb(proc.memory_mb || 0)}${vramSuffix}`;
     updatePrivilegeWarning();
   } else {
     $("procNameVal").textContent = proc.name;
@@ -2441,6 +2776,7 @@ function connectSSE() {
 async function handleStart() {
   hideErrorBanner();
   const inputMethod = $("inputMethodSelect").value;
+  const typedAdvisorKey = ($("advisorApiKeyInput").value || "").trim();
   const payload = {
     game: $("gameSelect").value,
     instruction: $("instructionInput").value.trim(),
@@ -2452,9 +2788,24 @@ async function handleStart() {
     start_delay: Number($("startDelayInput").value || 0),
     model_api_url: $("modelUrlInput").value.trim(),
     advisor_enabled: $("advisorEnabledCheck").checked,
+    advisor_api_url: $("advisorApiUrlInput").value.trim(),
+    advisor_model: $("advisorModelInput").value.trim(),
+    advisor_reasoning_effort: $("advisorEffortSelect").value,
     advisor_pause_while_waiting: $("advisorPauseWaitCheck").checked,
     ui_cursor_sync: $("uiCursorSyncCheck").checked,
   };
+  if (typedAdvisorKey) {
+    payload.advisor_api_key = typedAdvisorKey;
+  } else if (app.advisorClearKey) {
+    payload.advisor_clear_api_key = true;
+  }
+  if (payload.platform === "browser") {
+    const cdpUrl = ($("browserCdpUrlInput").value || "http://127.0.0.1:9222").trim();
+    const targetId = ($("browserTabSelect").value || "").trim();
+    const browserOpt = { cdp_url: cdpUrl || "http://127.0.0.1:9222" };
+    if (targetId) browserOpt.target_id = targetId;
+    payload.platform_options = { ...(payload.platform_options || {}), browser: browserOpt };
+  }
   if (inputMethod === "rover_usb" || inputMethod === "rover_net") {
     const rawAddr = ($("roverAddressInput").value || "").trim();
     if (rawAddr && rawAddr.toLowerCase() !== "auto") {
@@ -2472,6 +2823,18 @@ async function handleStart() {
   }
   try {
     await apiPost("/api/session/start", payload);
+    if (typedAdvisorKey) {
+      app.advisorHasSavedKey = true;
+      app.advisorClearKey = false;
+      $("advisorApiKeyInput").value = "";
+      syncAdvisorControlsState();
+  syncUiCursorSyncState();
+    } else if (app.advisorClearKey) {
+      app.advisorHasSavedKey = false;
+      app.advisorClearKey = false;
+      syncAdvisorControlsState();
+  syncUiCursorSyncState();
+    }
     showToast("已启动游戏控制流程");
   } catch (err) {
     showErrorBanner(err.message);
@@ -2494,12 +2857,24 @@ async function handlePauseToggle() {
 
 async function handleStop() {
   try {
-    await apiPost("/api/session/stop");
+    const res = await apiPost("/api/session/stop");
+    if (res && res.state) {
+      app.state = res.state;
+      renderState();
+    }
     showToast("正在停止会话并释放按键");
   } catch (err) {
-    showErrorBanner(err.message);
+    showErrorBanner(`停止失败：${err.message}`);
   }
 }
+
+window.addEventListener("pagehide", () => {
+  try { if (app.es) app.es.close(); } catch (_) {}
+  try {
+    const img = $("frameStream");
+    if (img) img.removeAttribute("src");
+  } catch (_) {}
+});
 
 async function handleHotUpdate() {
   const instruction = $("instructionInput").value.trim();
@@ -2599,42 +2974,126 @@ async function bootstrap() {
   app.defaults = data.defaults || {};
   app.platforms = data.platforms || [];
   app.clientElevated = Boolean(data.client_elevated);
+  const last = data.last_session || null;
 
   populateSelect(
     $("gameSelect"),
     app.games.map((g) => ({ value: g.name, label: `${g.name}${g.process_name ? ` (${g.process_name})` : ""}` })),
-    data.state?.game || app.defaults.game
+    data.state?.game || last?.game || app.defaults.game
   );
   populateSelect(
     $("platformSelect"),
     app.platforms.map((p) => ({ value: p.name, label: p.display_name || p.name })),
-    data.state?.platform || app.defaults.platform || "windows"
+    data.state?.platform || last?.platform || app.defaults.platform || "windows"
   );
-  syncPlatformMethodOptions(
-    $("platformSelect").value || app.defaults.platform || "windows",
-    data.state?.input_method || app.defaults.input_method,
-    data.state?.capture_method || app.defaults.capture_method
-  );
-  populateSelect($("frameSizeSelect"), data.frame_size_presets || ["1280x720"], app.defaults.frame_size);
+  populateSelect($("frameSizeSelect"), data.frame_size_presets || ["1280x720"], last?.frame_size || app.defaults.frame_size);
 
-  $("startDelayInput").value = app.defaults.start_delay ?? 3;
-  $("modelUrlInput").value = app.defaults.model_api_url || "";
+  $("startDelayInput").value = last?.start_delay ?? app.defaults.start_delay ?? 3;
+  $("modelUrlInput").value = last?.model_api_url || app.defaults.model_api_url || "";
+  $("advisorApiUrlInput").value = last?.advisor_api_url || app.defaults.advisor_api_url || "";
+  $("advisorModelInput").value = last?.advisor_model || app.defaults.advisor_model || "";
+  $("advisorEffortSelect").value = last?.advisor_reasoning_effort ?? app.defaults.advisor_reasoning_effort ?? "";
+  app.advisorHasSavedKey = Boolean(last?.advisor_has_api_key || app.defaults.advisor_has_api_key);
+  app.advisorClearKey = false;
   onGameSelected(false);
+
+  // Restore remembered last-session parameters (takes precedence over static per-game defaults).
+  if (last) {
+    if (last.instruction) $("instructionInput").value = last.instruction;
+    if (last.process_name !== undefined) $("processInput").value = last.process_name || "";
+    const plat = last.platform || $("platformSelect").value || app.defaults.platform || "windows";
+    $("platformSelect").value = plat;
+    syncPlatformMethodOptions(plat, last.input_method, last.capture_method);
+    if (last.frame_size) $("frameSizeSelect").value = last.frame_size;
+    if (last.start_delay !== undefined) $("startDelayInput").value = last.start_delay;
+    if (last.model_api_url) $("modelUrlInput").value = last.model_api_url;
+    if (last.advisor_api_url) $("advisorApiUrlInput").value = last.advisor_api_url;
+    if (last.advisor_model !== undefined) $("advisorModelInput").value = last.advisor_model || "";
+    if (last.advisor_reasoning_effort !== undefined) {
+      $("advisorEffortSelect").value = last.advisor_reasoning_effort || "";
+    }
+    if (last.advisor_has_api_key !== undefined) {
+      app.advisorHasSavedKey = Boolean(last.advisor_has_api_key || app.defaults.advisor_has_api_key);
+    }
+    if (last.advisor_enabled !== undefined) $("advisorEnabledCheck").checked = Boolean(last.advisor_enabled);
+    if (last.advisor_pause_while_waiting !== undefined) {
+      $("advisorPauseWaitCheck").checked = Boolean(last.advisor_pause_while_waiting);
+    }
+    if (last.ui_cursor_sync !== undefined) $("uiCursorSyncCheck").checked = Boolean(last.ui_cursor_sync);
+    if (last.rover_address) $("roverAddressInput").value = last.rover_address;
+    if (last.browser_cdp_url) $("browserCdpUrlInput").value = last.browser_cdp_url;
+    if (last.browser_target_id) {
+      populateSelect(
+        $("browserTabSelect"),
+        [
+          { value: "", label: "auto（自动匹配打开的网页标签）" },
+          { value: last.browser_target_id, label: `上次记忆标签 (${last.browser_target_id.slice(0, 12)}…)` },
+        ],
+        last.browser_target_id
+      );
+    }
+  } else {
+    syncPlatformMethodOptions(
+      $("platformSelect").value || app.defaults.platform || "windows",
+      data.state?.input_method || app.defaults.input_method,
+      data.state?.capture_method || app.defaults.capture_method
+    );
+  }
 
   if (data.state?.base_instruction) $("instructionInput").value = data.state.base_instruction;
   if (data.state?.process_name) $("processInput").value = data.state.process_name;
 
   applySnapshot(data);
+  updateAdvancedSummary();
+  syncAdvisorControlsState();
+  syncUiCursorSyncState();
   setChartMode("latency");
   connectSSE();
+
+  if ($("platformSelect").value === "browser") {
+    handleBrowserDetect().catch(() => {});
+  }
 }
 
 $("gameSelect").addEventListener("change", () => onGameSelected(true));
-$("platformSelect").addEventListener("change", () => syncPlatformMethodOptions($("platformSelect").value));
-$("inputMethodSelect").addEventListener("change", updateRoverConfigVisibility);
+$("platformSelect").addEventListener("change", () => {
+  syncPlatformMethodOptions($("platformSelect").value);
+  syncMonitorTarget();
+});
+$("inputMethodSelect").addEventListener("change", () => {
+  updateRoverConfigVisibility();
+  updateAdvancedSummary();
+});
+$("captureMethodSelect").addEventListener("change", updateAdvancedSummary);
+$("frameSizeSelect").addEventListener("change", updateAdvancedSummary);
+$("advisorEnabledCheck").addEventListener("change", syncAdvisorControlsState);
+for (const id of ["advisorApiUrlInput", "advisorModelInput", "advisorApiKeyInput"]) {
+  $(id).addEventListener("input", () => {
+    if (id === "advisorApiKeyInput" && $(id).value.trim()) app.advisorClearKey = false;
+    syncAdvisorControlsState();
+  syncUiCursorSyncState();
+  });
+}
+$("advisorClearKeyBtn").addEventListener("click", () => {
+  app.advisorClearKey = true;
+  $("advisorApiKeyInput").value = "";
+  syncAdvisorControlsState();
+  syncUiCursorSyncState();
+  showToast("将在下次启动时清除已保存的 Advisor API Key");
+});
 $("roverDetectBtn").addEventListener("click", handleRoverDetect);
+$("browserDetectBtn").addEventListener("click", handleBrowserDetect);
+$("browserCdpUrlInput").addEventListener("change", syncMonitorTarget);
+$("browserTabSelect").addEventListener("change", syncMonitorTarget);
 $("processInput").addEventListener("change", syncMonitorTarget);
 $("modelUrlInput").addEventListener("change", syncMonitorTarget);
+$("instructionInput").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    if (!$("hotUpdateBtn").disabled) handleHotUpdate();
+    else if (!$("startBtn").disabled) handleStart();
+  }
+});
 $("startBtn").addEventListener("click", handleStart);
 $("pauseBtn").addEventListener("click", handlePauseToggle);
 $("topPauseBtn").addEventListener("click", handlePauseToggle);
@@ -2642,8 +3101,6 @@ $("stopBtn").addEventListener("click", handleStop);
 $("topStopBtn").addEventListener("click", handleStop);
 $("hotUpdateBtn").addEventListener("click", handleHotUpdate);
 $("advisorBtn").addEventListener("click", handleAdvisorTrigger);
-$("topAdvisorBtn").addEventListener("click", handleAdvisorTrigger);
-$("themeToggleBtn").addEventListener("click", toggleTheme);
 window.addEventListener("resize", renderMetricsChart);
 
 $("metricsCanvas").addEventListener("mousemove", (e) => {

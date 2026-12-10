@@ -26,5 +26,6 @@ execution_data/
 *.tmp
 *.mp4
 .output-archive/
+.last_session.json
 .DS_Store
 Thumbs.db

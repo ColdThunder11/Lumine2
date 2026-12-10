@@ -132,6 +132,9 @@ class GeneralGameEnv(gym.Env):
         self.running = True
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.pause_event = pause_event if pause_event is not None else threading.Event()
+        bind_stop = getattr(self.backend, "bind_stop_event", None)
+        if callable(bind_stop):
+            bind_stop(self.stop_event)
         self.capture_closed = threading.Event()
         self.capture_error = None
         self.capture_control = None
@@ -354,7 +357,12 @@ class GeneralGameEnv(gym.Env):
                     if check_age and age > self.max_frame_age_seconds:
                         stale_age = age
                     else:
-                        return self._crop_frame(self.frame_buffer.copy()), {
+                        frame = self._crop_frame(self.frame_buffer.copy())
+                        backend = getattr(self, "backend", None)
+                        postprocess = getattr(backend, "postprocess_observation_frame", None)
+                        if callable(postprocess):
+                            frame = postprocess(frame, self.target)
+                        return frame, {
                             "observation_captured_at_unix": self.frame_captured_at_unix,
                             "observation_frame_id": self.frame_num,
                             "observation_age_ms": age * 1000,
@@ -382,25 +390,92 @@ class GeneralGameEnv(gym.Env):
             return False
         return bool(check(self.target, getattr(self, "_mouse_mapper", None)))
 
-    def wait_for_fresh_frame(self, after_monotonic: float, timeout: float = 0.06) -> bool:
-        """Best-effort short wait for a frame captured at or after ``after_monotonic``.
+    def ui_cursor_sync_settings(self) -> tuple[float, float, bool]:
+        """Return backend-tuned ``(move_timeout_s, click_timeout_s, wait_for_change_on_click)``."""
+        backend = getattr(self, "backend", None)
+        fn = getattr(backend, "ui_cursor_sync_settings", None)
+        if callable(fn):
+            return fn()
+        return (0.06, 0.10, False)
+
+    def ui_cursor_sync_min_waits(self) -> tuple[float, float]:
+        """Return backend-tuned ``(move_min_wait_s, click_min_wait_s)`` floor."""
+        backend = getattr(self, "backend", None)
+        fn = getattr(backend, "ui_cursor_sync_min_waits", None)
+        if callable(fn):
+            return fn()
+        return (0.0, 0.0)
+
+    def ui_click_hover_slices(self) -> int:
+        """Return stationary hover slices to insert between cursor move and UI click."""
+        backend = getattr(self, "backend", None)
+        fn = getattr(backend, "ui_click_hover_slices", None)
+        if callable(fn):
+            return max(0, int(fn()))
+        return 0
+
+    def ui_click_pre_delay_seconds(self) -> float:
+        """Return settle delay (seconds) inserted after cursor move before pressing a UI click."""
+        backend = getattr(self, "backend", None)
+        fn = getattr(backend, "ui_click_pre_delay_seconds", None)
+        if callable(fn):
+            return max(0.0, float(fn()))
+        return 0.0
+
+    def wait_for_fresh_frame(
+        self,
+        after_monotonic: float,
+        timeout: float = 0.06,
+        *,
+        min_wait: float = 0.0,
+        wait_for_change: bool = False,
+        change_threshold: float = 1.8,
+    ) -> bool:
+        """Best-effort short wait for a frame captured after ``after_monotonic + min_wait``.
 
         Used by UI cursor closed-loop sync so the next observation reflects the
-        cursor's post-move / post-click position without risking a timeout on
-        completely static windows.
+        cursor's post-move / post-click state without risking a timeout on
+        completely static windows. When ``min_wait > 0`` (cloud gaming RTT buffer),
+        buffered frames captured before ``after_monotonic + min_wait`` are skipped
+        even on menus with animated backgrounds. When ``wait_for_change`` is True,
+        continues polling up to ``timeout`` until a post-floor frame exhibits visible
+        pixel change, returning early as soon as the remote UI response arrives.
         """
-        deadline = time.monotonic() + max(0.0, float(timeout))
+        eff_timeout = max(0.0, float(timeout))
+        eff_min_wait = max(0.0, min(eff_timeout, float(min_wait)))
+        min_capture_monotonic = float(after_monotonic) + eff_min_wait
+        deadline = time.monotonic() + eff_timeout
+        baseline = None
+        seen_frame_num = -1
+        got_post_frame = False
+        if wait_for_change:
+            with self.frame_lock:
+                if self.frame_buffer is not None and self.frame_buffer.ndim >= 2:
+                    baseline = self.frame_buffer[::8, ::8].astype(np.int16)
+                    seen_frame_num = self.frame_num
         while True:
             self._check_stop()
+            now = time.monotonic()
             with self.frame_lock:
                 if (
                     self.frame_captured_monotonic is not None
-                    and self.frame_captured_monotonic >= after_monotonic
+                    and self.frame_captured_monotonic >= min_capture_monotonic
                 ):
-                    return True
-            remaining = deadline - time.monotonic()
+                    if not wait_for_change:
+                        return True
+                    got_post_frame = True
+                    if self.frame_num > seen_frame_num and self.frame_buffer is not None:
+                        seen_frame_num = self.frame_num
+                        if baseline is None:
+                            return True
+                        thumb = self.frame_buffer[::8, ::8].astype(np.int16)
+                        if thumb.shape != baseline.shape:
+                            return True
+                        if float(np.abs(thumb - baseline).mean()) >= change_threshold:
+                            return True
+            remaining = deadline - now
             if remaining <= 0:
-                return False
+                return got_post_frame
             self._wait(min(0.005, remaining))
 
     def observe(self):

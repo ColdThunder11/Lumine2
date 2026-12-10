@@ -8,6 +8,7 @@
   },
   "games": {
     "genshin_impact_cn": {
+      "game_type": "3d",
       "instruction": "推进游戏主线剧情，逐步探索和解锁地图",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "YuanShen.exe",
@@ -20,6 +21,7 @@
       }
     },
     "genshin_impact_en": {
+      "game_type": "3d",
       "instruction": "Progress through the main storyline, exploring and unlocking the map",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "GenshinImpact.exe",
@@ -32,6 +34,7 @@
       }
     },
     "cyberpunk_2077_cn": {
+      "game_type": "3d",
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Cyberpunk2077.exe",
@@ -44,6 +47,7 @@
       }
     },
     "cyberpunk_2077_en": {
+      "game_type": "3d",
       "instruction": "Progress through the main storyline",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Cyberpunk2077.exe",
@@ -56,6 +60,7 @@
       }
     },
     "spider_man_2_cn": {
+      "game_type": "3d",
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Spider-Man2.exe",
@@ -68,6 +73,7 @@
       }
     },
     "spider_man_2_en": {
+      "game_type": "3d",
       "instruction": "Progress through the main storyline",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Spider-Man2.exe",
@@ -80,6 +86,7 @@
       }
     },
     "arknights_endfield_cn": {
+      "game_type": "3d",
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Endfield.exe",
@@ -92,6 +99,7 @@
       }
     },
     "neverness_to_everness_cn": {
+      "game_type": "3d",
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "HTGame.exe",
@@ -104,6 +112,7 @@
       }
     },
     "wuthering_waves_cn": {
+      "game_type": "3d",
       "instruction": "推进游戏主线剧情",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Client-Win64-Shipping.exe",

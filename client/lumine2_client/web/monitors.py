@@ -1,7 +1,10 @@
-"""Background monitors for local machine performance and model server /health."""
+"""Background monitors for local machine performance, per-process VRAM, CDP browser, and model server /health."""
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +16,13 @@ from urllib.parse import urlsplit
 import psutil
 import requests
 
+from lumine2_client.env.cdp_client import (
+    CdpError,
+    discover_cdp_targets,
+    fetch_cdp_version,
+    normalize_cdp_http_url,
+    select_cdp_target,
+)
 from lumine2_client.env.elevation import is_current_process_elevated, is_pid_elevated
 from lumine2_client.model.client import _is_loopback, service_route_for_url
 
@@ -21,6 +31,10 @@ _NVIDIA_SMI_QUERY = (
     "index,name,utilization.gpu,utilization.memory,"
     "memory.used,memory.total,temperature.gpu,power.draw,power.limit"
 )
+
+_PID_RE = re.compile(r"pid_(\d+)_", re.IGNORECASE)
+_PDH_FMT_LARGE = 0x00000400
+_PDH_MORE_DATA = 0x800007D2
 
 
 def _to_float(raw: str) -> float | None:
@@ -79,7 +93,242 @@ def query_nvidia_gpus(nvidia_smi_path: str | None = None, *, timeout: float = 1.
     return bool(gpus), gpus
 
 
-def inspect_game_process(process_name: str | None, *, client_elevated: bool | None = None) -> dict[str, Any]:
+def query_nvidia_process_vram(
+    nvidia_smi_path: str | None = None,
+    *,
+    timeout: float = 1.5,
+) -> dict[int, float]:
+    """Query per-PID compute VRAM (MB) via nvidia-smi (primarily useful on Linux)."""
+    exe = nvidia_smi_path or shutil.which("nvidia-smi")
+    if not exe:
+        return {}
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": False,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        proc = subprocess.run(
+            [exe, "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+            **kwargs,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {}
+    usage: dict[int, float] = {}
+    for line in proc.stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        pid_f = _to_float(parts[0])
+        mem_mb = _to_float(parts[1])
+        if pid_f is not None and mem_mb is not None and mem_mb >= 0:
+            pid = int(pid_f)
+            usage[pid] = usage.get(pid, 0.0) + float(mem_mb)
+    return usage
+
+
+class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+    _fields_ = [("CStatus", wintypes.DWORD), ("largeValue", ctypes.c_longlong)]
+
+
+class _PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
+    _fields_ = [("szName", wintypes.LPWSTR), ("FmtValue", _PDH_FMT_COUNTERVALUE)]
+
+
+class _Win32PdhVramSampler:
+    """Fast persistent Windows PDH sampler for ``\\GPU Process Memory(*)\\Dedicated Usage``.
+
+    On Windows WDDM, ``nvidia-smi --query-compute-apps`` returns ``[N/A]`` for
+    per-process VRAM; Task Manager reads the PDH ``GPU Process Memory`` counter
+    instead. Keeping the PDH query open makes each sample take only a few ms.
+    """
+
+    def __init__(self) -> None:
+        self._pdh = None
+        self._query = wintypes.HANDLE()
+        self._counter = wintypes.HANDLE()
+        self._ready = False
+        self._failed = False
+
+    def _ensure_open(self) -> bool:
+        if self._ready:
+            return True
+        if self._failed or sys.platform != "win32":
+            return False
+        try:
+            pdh = ctypes.WinDLL("pdh")
+            pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE)]
+            pdh.PdhOpenQueryW.restype = wintypes.DWORD
+            pdh.PdhAddEnglishCounterW.argtypes = [
+                wintypes.HANDLE, wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE),
+            ]
+            pdh.PdhAddEnglishCounterW.restype = wintypes.DWORD
+            pdh.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
+            pdh.PdhCollectQueryData.restype = wintypes.DWORD
+            pdh.PdhGetFormattedCounterArrayW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.c_void_p,
+            ]
+            pdh.PdhGetFormattedCounterArrayW.restype = wintypes.DWORD
+            pdh.PdhCloseQuery.argtypes = [wintypes.HANDLE]
+            pdh.PdhCloseQuery.restype = wintypes.DWORD
+
+            q = wintypes.HANDLE()
+            c = wintypes.HANDLE()
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
+                self._failed = True
+                return False
+            if pdh.PdhAddEnglishCounterW(q, r"\GPU Process Memory(*)\Dedicated Usage", 0, ctypes.byref(c)) != 0:
+                pdh.PdhCloseQuery(q)
+                self._failed = True
+                return False
+            self._pdh = pdh
+            self._query = q
+            self._counter = c
+            self._ready = True
+            return True
+        except Exception:
+            self._failed = True
+            return False
+
+    def sample(self) -> dict[int, float]:
+        if not self._ensure_open() or self._pdh is None:
+            return {}
+        try:
+            if self._pdh.PdhCollectQueryData(self._query) != 0:
+                return {}
+            buf_size = wintypes.DWORD(0)
+            item_count = wintypes.DWORD(0)
+            ret = self._pdh.PdhGetFormattedCounterArrayW(
+                self._counter, _PDH_FMT_LARGE, ctypes.byref(buf_size), ctypes.byref(item_count), None,
+            )
+            if ret != _PDH_MORE_DATA or buf_size.value == 0:
+                return {}
+            buf = ctypes.create_string_buffer(buf_size.value)
+            ret = self._pdh.PdhGetFormattedCounterArrayW(
+                self._counter, _PDH_FMT_LARGE, ctypes.byref(buf_size), ctypes.byref(item_count), buf,
+            )
+            if ret != 0:
+                return {}
+            items = ctypes.cast(buf, ctypes.POINTER(_PDH_FMT_COUNTERVALUE_ITEM_W))
+            by_pid: dict[int, float] = {}
+            for i in range(item_count.value):
+                val = items[i].FmtValue.largeValue
+                if val <= 0:
+                    continue
+                name = items[i].szName or ""
+                m = _PID_RE.search(name)
+                if m:
+                    pid = int(m.group(1))
+                    by_pid[pid] = by_pid.get(pid, 0.0) + (val / (1024.0 * 1024.0))
+            return by_pid
+        except Exception:
+            return {}
+
+    def close(self) -> None:
+        if self._ready and self._pdh is not None:
+            try:
+                self._pdh.PdhCloseQuery(self._query)
+            except Exception:
+                pass
+        self._ready = False
+        self._pdh = None
+
+
+def find_listening_pids(port: int) -> list[int]:
+    """Return local PIDs listening on TCP ``port``."""
+    if port <= 0 or port > 65535:
+        return []
+    pids: set[int] = set()
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if (
+                conn.status == psutil.CONN_LISTEN
+                and conn.laddr
+                and int(conn.laddr.port) == int(port)
+                and conn.pid
+            ):
+                pids.add(int(conn.pid))
+    except Exception:
+        return []
+    return sorted(pids)
+
+
+def _aggregate_process_tree(
+    root_pids: list[int],
+    *,
+    vram_by_pid: dict[int, float] | None = None,
+) -> dict[str, Any]:
+    """Aggregate RSS memory, dedicated VRAM, and process count across ``root_pids`` and their descendants."""
+    all_pids: list[int] = []
+    seen: set[int] = set()
+    root_name: str | None = None
+    total_rss = 0
+
+    for root_pid in root_pids:
+        try:
+            root = psutil.Process(root_pid)
+            if root_name is None:
+                root_name = root.name()
+            tree = [root, *root.children(recursive=True)]
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        for proc in tree:
+            pid = int(proc.pid)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            all_pids.append(pid)
+            try:
+                mem = proc.memory_info()
+                if mem is not None:
+                    total_rss += int(mem.rss)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+    vram_mb: float | None = None
+    if vram_by_pid is not None and all_pids:
+        vram_mb = round(sum(float(vram_by_pid.get(pid, 0.0)) for pid in all_pids), 1)
+
+    return {
+        "running": bool(all_pids),
+        "pid": all_pids[0] if all_pids else None,
+        "pids": all_pids,
+        "name": root_name,
+        "count": len(all_pids),
+        "memory_mb": round(total_rss / (1024 * 1024), 1),
+        "vram_mb": vram_mb,
+    }
+
+
+def _url_host_port(url: str | None, default_port: int) -> tuple[str, int | None]:
+    raw = (url or "").strip()
+    if not raw:
+        return "", None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").strip()
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme == "https" else default_port
+    return host, port
+
+
+def inspect_game_process(
+    process_name: str | None,
+    *,
+    client_elevated: bool | None = None,
+    vram_by_pid: dict[int, float] | None = None,
+) -> dict[str, Any]:
     """Check whether the configured target game executable is running on this machine."""
     self_elev = is_current_process_elevated() if client_elevated is None else bool(client_elevated)
     name = (process_name or "").strip()
@@ -90,6 +339,7 @@ def inspect_game_process(process_name: str | None, *, client_elevated: bool | No
             "pid": None,
             "pids": [],
             "memory_mb": 0.0,
+            "vram_mb": None,
             "count": 0,
             "elevated": None,
             "privilege_mismatch": False,
@@ -115,57 +365,262 @@ def inspect_game_process(process_name: str | None, *, client_elevated: bool | No
             break
         if elev is False and game_elevated is None:
             game_elevated = False
+    vram_mb: float | None = None
+    if pids and vram_by_pid is not None:
+        vram_mb = round(sum(float(vram_by_pid.get(pid, 0.0)) for pid in pids), 1)
     return {
         "name": name,
         "running": bool(pids),
         "pid": pids[0] if pids else None,
         "pids": pids,
         "memory_mb": round(total_rss / (1024 * 1024), 1),
+        "vram_mb": vram_mb,
         "count": len(pids),
         "elevated": game_elevated,
         "privilege_mismatch": bool(game_elevated is True and not self_elev),
     }
 
 
-class SystemMonitor:
-    """Low-overhead background sampler for local CPU, RAM, NVIDIA GPU, and target game process."""
+def inspect_server_process(
+    model_api_url: str | None,
+    *,
+    vram_by_pid: dict[int, float] | None = None,
+    listening_pids_fn=find_listening_pids,
+) -> dict[str, Any]:
+    """Inspect local model server RAM and dedicated VRAM by matching its listening TCP port."""
+    host, port = _url_host_port(model_api_url, 8003)
+    if not port:
+        return {
+            "local": False,
+            "running": False,
+            "pid": None,
+            "pids": [],
+            "name": None,
+            "port": None,
+            "count": 0,
+            "memory_mb": 0.0,
+            "vram_mb": None,
+        }
+    is_local = _is_loopback(host) or host in ("", "0.0.0.0", "::")
+    if not is_local:
+        return {
+            "local": False,
+            "running": None,
+            "pid": None,
+            "pids": [],
+            "name": None,
+            "port": port,
+            "count": 0,
+            "memory_mb": None,
+            "vram_mb": None,
+        }
+    root_pids = listening_pids_fn(port)
+    agg = _aggregate_process_tree(root_pids, vram_by_pid=vram_by_pid)
+    return {
+        "local": True,
+        "port": port,
+        **agg,
+    }
 
-    def __init__(self, hub, *, interval_seconds: float = 5.0, process_name: str | None = None):
+
+def inspect_browser_cdp(
+    cdp_url: str | None,
+    *,
+    target_id: str | None = None,
+    vram_by_pid: dict[int, float] | None = None,
+    listening_pids_fn=find_listening_pids,
+    version_fn=fetch_cdp_version,
+    targets_fn=discover_cdp_targets,
+    timeout: float = 0.6,
+) -> dict[str, Any]:
+    """Inspect the CDP browser endpoint, active cloud-gaming tab, and browser process tree usage."""
+    try:
+        normalized = normalize_cdp_http_url(cdp_url or "http://127.0.0.1:9222")
+    except ValueError:
+        normalized = "http://127.0.0.1:9222"
+
+    host, port = _url_host_port(normalized, 9222)
+    is_local = _is_loopback(host) or host in ("", "0.0.0.0", "::")
+
+    reachable = False
+    browser_label = ""
+    tab_count = 0
+    tab_title = ""
+    tab_url = ""
+    active_target_id: str | None = None
+    error_msg: str | None = None
+    try:
+        ver = version_fn(normalized, timeout=timeout)
+        reachable = True
+        browser_label = str(ver.get("Browser") or "")
+        targets = targets_fn(normalized, timeout=timeout)
+        tab_count = len(targets)
+        if targets:
+            try:
+                chosen = select_cdp_target(targets, target_id=target_id)
+            except CdpError:
+                chosen = select_cdp_target(targets)
+            tab_title = chosen.title
+            tab_url = chosen.url
+            active_target_id = chosen.target_id
+    except Exception as exc:
+        error_msg = str(exc)
+
+    proc_info: dict[str, Any]
+    if is_local and port:
+        root_pids = listening_pids_fn(port)
+        proc_info = _aggregate_process_tree(root_pids, vram_by_pid=vram_by_pid)
+    else:
+        proc_info = {
+            "running": reachable,
+            "pid": None,
+            "pids": [],
+            "name": None,
+            "count": 0,
+            "memory_mb": None,
+            "vram_mb": None,
+        }
+
+    return {
+        "cdp_url": normalized,
+        "local": is_local,
+        "port": port,
+        "reachable": reachable,
+        "browser": browser_label,
+        "tab_count": tab_count,
+        "tab_id": active_target_id,
+        "tab_title": tab_title,
+        "tab_url": tab_url,
+        "error": error_msg,
+        **proc_info,
+    }
+
+
+class SystemMonitor:
+    """Low-overhead background sampler for local CPU, RAM, NVIDIA GPU, per-process VRAM, and target status."""
+
+    def __init__(
+        self,
+        hub,
+        *,
+        interval_seconds: float = 5.0,
+        process_name: str | None = None,
+        platform: str = "windows",
+        model_api_url: str | None = None,
+        browser_cdp_url: str = "http://127.0.0.1:9222",
+        browser_target_id: str | None = None,
+    ):
         self._hub = hub
         self._interval = max(0.5, float(interval_seconds))
         self._lock = threading.Lock()
+        self._platform = (platform or "windows").strip().lower()
         self._process_name = (process_name or "").strip() or None
+        self._model_api_url = (model_api_url or "").strip() or None
+        self._browser_cdp_url = (browser_cdp_url or "http://127.0.0.1:9222").strip() or "http://127.0.0.1:9222"
+        self._browser_target_id = (browser_target_id or "").strip() or None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._nvidia_smi_path = shutil.which("nvidia-smi")
         self._nvidia_disabled = self._nvidia_smi_path is None
+        self._pdh_vram = _Win32PdhVramSampler() if sys.platform == "win32" else None
         self._client_elevated = is_current_process_elevated()
         # Prime psutil cpu_percent so first real sample is meaningful.
         psutil.cpu_percent(interval=None)
 
     def set_process_name(self, process_name: str | None) -> None:
-        cleaned = (process_name or "").strip() or None
+        self.set_target(process_name=process_name)
+
+    def set_target(
+        self,
+        *,
+        platform: str | None = None,
+        process_name: str | None = None,
+        update_process_name: bool = False,
+        model_api_url: str | None = None,
+        browser_cdp_url: str | None = None,
+        browser_target_id: str | None = None,
+        update_browser_target_id: bool = False,
+    ) -> None:
+        changed = False
         with self._lock:
-            if cleaned == self._process_name:
-                return
-            self._process_name = cleaned
-        self._wake.set()
+            if platform is not None:
+                p = str(platform).strip().lower() or "windows"
+                if p != self._platform:
+                    self._platform = p
+                    changed = True
+            if process_name is not None or update_process_name:
+                cleaned = (process_name or "").strip() or None
+                if cleaned != self._process_name:
+                    self._process_name = cleaned
+                    changed = True
+            if model_api_url is not None:
+                cleaned_url = str(model_api_url).strip() or None
+                if cleaned_url != self._model_api_url:
+                    self._model_api_url = cleaned_url
+                    changed = True
+            if browser_cdp_url is not None:
+                cleaned_cdp = str(browser_cdp_url).strip() or "http://127.0.0.1:9222"
+                if cleaned_cdp != self._browser_cdp_url:
+                    self._browser_cdp_url = cleaned_cdp
+                    changed = True
+            if browser_target_id is not None or update_browser_target_id:
+                cleaned_tid = (browser_target_id or "").strip() or None
+                if cleaned_tid != self._browser_target_id:
+                    self._browser_target_id = cleaned_tid
+                    changed = True
+        if changed:
+            self._wake.set()
 
     def trigger_refresh(self) -> None:
         """Request an immediate sample without waiting for the next polling interval."""
         self._wake.set()
 
+    def _sample_process_vram(self) -> dict[int, float] | None:
+        if self._pdh_vram is not None:
+            data = self._pdh_vram.sample()
+            if data:
+                return data
+        if not self._nvidia_disabled:
+            data = query_nvidia_process_vram(self._nvidia_smi_path)
+            if data:
+                return data
+        return {} if (self._pdh_vram is not None or not self._nvidia_disabled) else None
+
     def sample_once(self) -> dict[str, Any]:
         with self._lock:
+            platform = self._platform
             target_proc = self._process_name
+            model_api_url = self._model_api_url
+            cdp_url = self._browser_cdp_url
+            cdp_target_id = self._browser_target_id
+
         vm = psutil.virtual_memory()
         cpu_pct = round(float(psutil.cpu_percent(interval=None)), 1)
         gpu_ok = False
         gpus: list[dict[str, Any]] = []
         if not self._nvidia_disabled:
             gpu_ok, gpus = query_nvidia_gpus(self._nvidia_smi_path)
+        vram_by_pid = self._sample_process_vram()
+
+        server_proc = inspect_server_process(model_api_url, vram_by_pid=vram_by_pid)
+        if platform == "browser":
+            browser_cdp = inspect_browser_cdp(
+                cdp_url,
+                target_id=cdp_target_id,
+                vram_by_pid=vram_by_pid,
+            )
+            game_proc = inspect_game_process(None, client_elevated=self._client_elevated)
+        else:
+            browser_cdp = None
+            game_proc = inspect_game_process(
+                target_proc,
+                client_elevated=self._client_elevated,
+                vram_by_pid=vram_by_pid,
+            )
+
         payload = {
+            "platform": platform,
             "client_elevated": self._client_elevated,
             "cpu_percent": cpu_pct,
             "cpu_count": psutil.cpu_count(logical=True) or 0,
@@ -174,7 +629,9 @@ class SystemMonitor:
             "memory_percent": round(float(vm.percent), 1),
             "gpu_available": gpu_ok,
             "gpus": gpus,
-            "game_process": inspect_game_process(target_proc, client_elevated=self._client_elevated),
+            "game_process": game_proc,
+            "server_process": server_proc,
+            "browser_cdp": browser_cdp,
             "interval_seconds": self._interval,
             "sampled_at": round(time.time(), 3),
         }
@@ -194,6 +651,8 @@ class SystemMonitor:
         self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        if self._pdh_vram is not None:
+            self._pdh_vram.close()
 
     def _run(self) -> None:
         while not self._stop.is_set():

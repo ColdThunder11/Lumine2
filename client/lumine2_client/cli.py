@@ -61,18 +61,18 @@ def parse_args(argv=None):
                         help="Do not crop to the game window client area: capture the full monitor, or with "
                              "--capture-method window the whole window frame")
     parser.add_argument("--platform", choices=list_platform_choices(), default=None,
-                        help="Execution platform backend (auto, windows, macos, android); "
+                        help="Execution platform backend (auto, windows, macos, android, browser); "
                              "overrides platform in config.json (default: auto)")
     parser.add_argument("--platform-options", default=None,
                         help="Platform-specific JSON options object (or @path/to/file.json), e.g. "
-                             "'{\"adb_serial\": \"127.0.0.1:16384\"}'; merged over config.json platform_options")
+                             "'{\"browser\": {\"cdp_url\": \"http://127.0.0.1:9222\"}}'; merged over config.json platform_options")
     parser.add_argument("--input-method", choices=all_input_methods(),
                         help="Platform input method (Windows: sendinput/postmessage/rover_usb/rover_net; "
-                             "macOS: cgevent/rover_usb/rover_net; Android: adb_touch/adb_key); "
+                             "macOS: cgevent/rover_usb/rover_net; Android: adb_touch/adb_key; Browser: cdp); "
                              "overrides input_method in config.json (see docs/PLATFORMS.md)")
     parser.add_argument("--capture-method", choices=all_capture_methods(),
                         help="Platform screen capture method (Windows: monitor/window; macOS: screen/window; "
-                             "Android: adb_screencap); overrides capture_method in config.json")
+                             "Android: adb_screencap; Browser: cdp_screenshot/cdp_video); overrides capture_method in config.json")
     parser.add_argument("--mouse-scale", default=None,
                         help="Mouse movement scale for UI cursor mapping: 'auto' (scale from 1920x1080 "
                              "reference to game client physical size) or a positive float (e.g. 1.0, 2.0); "

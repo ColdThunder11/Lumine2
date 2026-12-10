@@ -69,6 +69,10 @@ class LumineWebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # Close short REST connections immediately so they never compete with long-lived
+        # SSE / MJPEG streams for the browser's 6-connection-per-origin HTTP/1.1 limit.
+        self.send_header("Connection", "close")
+        self.close_connection = True
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -121,6 +125,13 @@ class LumineWebRequestHandler(BaseHTTPRequestHandler):
                 qs = parse_qs(urlsplit(self.path).query)
                 mode = (qs.get("mode") or ["all"])[0]
                 self._send_json(self.controller.discover_rover_devices(mode=mode))
+                return
+            if path == "/api/browser/targets":
+                from urllib.parse import parse_qs
+
+                qs = parse_qs(urlsplit(self.path).query)
+                cdp_url = (qs.get("cdp_url") or ["http://127.0.0.1:9222"])[0]
+                self._send_json(self.controller.discover_browser_targets(cdp_url=cdp_url))
                 return
             if path == "/api/frame.jpg":
                 _, jpeg = self.controller.hub.get_jpeg_frame()
@@ -176,6 +187,10 @@ class LumineWebRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/rover/discover":
                 mode = str(body.get("mode") or "all")
                 self._send_json(self.controller.discover_rover_devices(mode=mode))
+                return
+            if path == "/api/browser/targets":
+                cdp_url = str(body.get("cdp_url") or "http://127.0.0.1:9222")
+                self._send_json(self.controller.discover_browser_targets(cdp_url=cdp_url))
                 return
             self._send_json({"error": f"Not found: {path}"}, status=HTTPStatus.NOT_FOUND)
         except _STREAM_DISCONNECT_ERRORS:

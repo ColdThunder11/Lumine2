@@ -21,13 +21,14 @@ from lumine2_client.paths import CONFIG_PATH
 # for every game, and "games" overrides them per prompt name. process_name only
 # makes sense per game.
 REQUIRED_CONFIG_FIELDS = {"default_instruction", "default_handoff_release_keys"}
+VALID_GAME_TYPES = ("3d", "2d")
 CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {
     "games", "action_continuity", "platform", "platform_options",
-    "input_method", "capture_method", "mouse_scale", "ui_cursor_sync", "advisor",
+    "input_method", "capture_method", "mouse_scale", "ui_cursor_sync", "game_type", "advisor",
 }
 GAME_CONFIG_FIELDS = {
     "instruction", "process_name", "handoff_release_keys", "action_profile",
-    "platform", "platform_options", "input_method", "capture_method", "mouse_scale", "ui_cursor_sync", "advisor",
+    "platform", "platform_options", "input_method", "capture_method", "mouse_scale", "ui_cursor_sync", "game_type", "advisor",
 }
 
 
@@ -94,6 +95,11 @@ def _check_section(section, allowed, where):
             raise ValueError(f"{where}: invalid mouse_scale: {exc}") from exc
     if "ui_cursor_sync" in section and not isinstance(section["ui_cursor_sync"], bool):
         raise ValueError(f"{where}: ui_cursor_sync must be a boolean")
+    if "game_type" in section:
+        raw_gt = section["game_type"]
+        if not isinstance(raw_gt, str) or raw_gt.strip().lower() not in VALID_GAME_TYPES:
+            raise ValueError(f"{where}: game_type must be one of: {', '.join(VALID_GAME_TYPES)}")
+        section["game_type"] = raw_gt.strip().lower()
     for field, parse in (("action_continuity", ContinuitySettings.read),
                          ("action_profile", action_profile),
                          ("advisor", AdvisorSettings.read)):
@@ -180,8 +186,16 @@ def apply_config(args, known_games):
             args.mouse_scale = config["mouse_scale"]
         else:
             args.mouse_scale = None
+    args.game_type = (
+        game_config.get("game_type")
+        or config.get("game_type")
+        or "3d"
+    )
     cli_ui_sync = getattr(args, "ui_cursor_sync", None)
-    if cli_ui_sync is not None:
+    if args.game_type == "2d":
+        # 2D games never use UI closed-loop cursor sync to avoid introducing input latency.
+        args.ui_cursor_sync = False
+    elif cli_ui_sync is not None:
         args.ui_cursor_sync = bool(cli_ui_sync)
     elif "ui_cursor_sync" in game_config:
         args.ui_cursor_sync = bool(game_config["ui_cursor_sync"])

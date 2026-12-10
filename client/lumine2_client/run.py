@@ -55,7 +55,17 @@ def _batch_has_mouse_click(action) -> bool:
     return bool(action and any(_UI_SYNC_MOUSE_BUTTONS.intersection(keys) for _, keys in action))
 
 
-def _normalize_ui_click_batch(action, active_keys=()):
+def _batch_has_mouse_click_or_scroll(action) -> bool:
+    return bool(
+        action
+        and any(
+            int(mouse[2]) != 0 or _UI_SYNC_MOUSE_BUTTONS.intersection(keys)
+            for mouse, keys in action
+        )
+    )
+
+
+def _normalize_ui_click_batch(action, active_keys=(), *, hover_slices: int = 0):
     """In UI cursor mode, finish moving the cursor BEFORE clicking so clicks never fire mid-move.
 
     Lumine 2 emits a single batch-level ``(dx, dy)`` that is split uniformly across all 6 slices.
@@ -101,21 +111,32 @@ def _normalize_ui_click_batch(action, active_keys=()):
         for i in range(first_click, n)
     )
     single_trailing_slice_click = (click_count == 1 and first_click == n - 1)
+    lacks_hover_gap = (
+        int(hover_slices) > 0
+        and has_move
+        and first_click > 0
+        and (int(action[first_click - 1][0][0]) != 0 or int(action[first_click - 1][0][1]) != 0)
+    )
 
-    if not ((has_move and move_at_or_after_click) or single_trailing_slice_click):
+    if not ((has_move and move_at_or_after_click) or single_trailing_slice_click or lacks_hover_gap):
         return action, False
 
     if has_move:
-        # Finish 100% of cursor movement before pressing the mouse button, keep click stationary,
-        # and leave a trailing release slice whenever click_count <= n - 3 (e.g. 1..3 on 6 slices).
+        # Finish 100% of cursor movement before pressing the mouse button, optionally insert
+        # stationary hover slice(s) (e.g. for cloud-gaming UI hover activation), keep click
+        # stationary, and leave a trailing release slice whenever room permits.
         hold_slices = max(2, min(click_count, n - 1))
         if hold_slices <= n - 3:
-            move_slices = n - hold_slices - 1
-            click_start = move_slices
+            avail_before_click = n - hold_slices - 1
+            eff_hover = min(max(0, int(hover_slices)), max(0, avail_before_click - 1))
+            move_slices = avail_before_click - eff_hover
+            click_start = move_slices + eff_hover
             click_end = click_start + hold_slices  # exclusive; last slice releases cleanly
         else:
-            move_slices = max(1, n - hold_slices)
-            click_start = move_slices
+            avail_before_click = max(1, n - hold_slices)
+            eff_hover = min(max(0, int(hover_slices)), max(0, avail_before_click - 1))
+            move_slices = avail_before_click - eff_hover
+            click_start = move_slices + eff_hover
             click_end = n
         move_deltas = _split_total_delta(total_dx, total_dy, move_slices)
     else:
@@ -201,8 +222,31 @@ class RetryBackoff:
         return max(0.0, self.deadline - time.perf_counter())
 
 
+def _find_ui_pre_click_pause_slice(action, active_keys=()) -> int | None:
+    """Return the last cursor-move slice index before a non-drag UI click, or None."""
+    if not action or _is_continuous_mouse_drag(action):
+        return None
+    if _UI_SYNC_MOUSE_BUTTONS.intersection(active_keys or ()):
+        return None
+    first_click = None
+    for idx, (_, keys) in enumerate(action):
+        if _UI_SYNC_MOUSE_BUTTONS.intersection(keys):
+            first_click = idx
+            break
+    if first_click is None or first_click <= 0:
+        return None
+    has_prior_move = any(
+        (int(action[i][0][0]) != 0 or int(action[i][0][1]) != 0)
+        for i in range(first_click)
+    )
+    if not has_prior_move:
+        return None
+    return first_click - 1
+
+
 def _execute_batch(game, action, timing, release_keys, next_response=None, *, continuity=None,
-                   next_requested_at=0.0, predicted_latency=0.0, abort_wait=None):
+                   next_requested_at=0.0, predicted_latency=0.0, abort_wait=None,
+                   pre_click_delay_at: tuple[int, float] | None = None):
     def successor_ready():
         game._check_realtime_input()
         # While the next batch is still being inferred, release_keys (movement,
@@ -271,6 +315,22 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
 
         handoff = adaptive_handoff
 
+    base_on_slice = on_slice
+    if pre_click_delay_at is not None:
+        pause_after_idx, pause_seconds = pre_click_delay_at
+        if pause_seconds > 0 and pause_after_idx >= 0:
+            slice_counter = [0]
+
+            def on_slice_with_pre_click_delay(slice_action):
+                idx = slice_counter[0]
+                slice_counter[0] = idx + 1
+                if base_on_slice is not None:
+                    base_on_slice(slice_action)
+                if idx == pause_after_idx:
+                    game._wait(pause_seconds)
+
+            on_slice = on_slice_with_pre_click_delay
+
     timing.update(action_started_at_unix=time.time(), action_started_monotonic=time.perf_counter(),
                   action_target_duration_ms=len(action) * game.action_duration * 1000)
     try:
@@ -313,7 +373,24 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     instruction = args.instruction
     current_system_prompt = system_prompt
     advisor_enabled = bool(advisor is not None and advisor.enabled)
-    ui_cursor_sync = bool(getattr(args, "ui_cursor_sync", True))
+    is_2d_game = str(getattr(args, "game_type", "3d") or "3d").strip().lower() == "2d"
+    ui_cursor_sync = False if is_2d_game else bool(getattr(args, "ui_cursor_sync", True))
+    sync_cfg_fn = getattr(game, "ui_cursor_sync_settings", None)
+    if callable(sync_cfg_fn):
+        ui_move_timeout, ui_click_timeout, ui_click_wait_change = sync_cfg_fn()
+    else:
+        ui_move_timeout = UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
+        ui_click_timeout = UI_CURSOR_SYNC_CLICK_FRESH_FRAME_TIMEOUT_SECONDS
+        ui_click_wait_change = False
+    min_waits_fn = getattr(game, "ui_cursor_sync_min_waits", None)
+    if callable(min_waits_fn):
+        ui_move_min_wait, ui_click_min_wait = min_waits_fn()
+    else:
+        ui_move_min_wait, ui_click_min_wait = (0.0, 0.0)
+    hover_fn = getattr(game, "ui_click_hover_slices", None)
+    ui_hover_slices = max(0, int(hover_fn())) if callable(hover_fn) else 0
+    pre_delay_fn = getattr(game, "ui_click_pre_delay_seconds", None)
+    ui_click_pre_delay = max(0.0, float(pre_delay_fn())) if callable(pre_delay_fn) else 0.0
     user_mouse_pause_secs = max(0.0, float(getattr(args, "user_mouse_pause_ms", 0.0)) / 1000.0)
     settings = getattr(args, "action_continuity", ContinuitySettings())
     continuity = ActionContinuity(settings, args.action_profile) if settings.mode == "adaptive" else None
@@ -329,9 +406,13 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     logger = StepLogger(fout)
     pending = executing = queued = None
     await_fresh_frame_after_executing = False
-    await_fresh_frame_timeout = UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
+    await_fresh_frame_timeout = ui_move_timeout
+    await_fresh_frame_min_wait = ui_move_min_wait
+    await_fresh_frame_wait_change = False
     wait_fresh_after_monotonic = None
-    wait_fresh_timeout = UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
+    wait_fresh_timeout = ui_move_timeout
+    wait_fresh_min_wait = ui_move_min_wait
+    wait_fresh_change = False
     advisor_future = None
     advisor_trigger_reason = None
     advisor_trigger_signals = ()
@@ -400,15 +481,26 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, requested_at, pending_advisor_log, pending_resume_note, wait_fresh_after_monotonic, wait_fresh_timeout
+        nonlocal requests, requested_at, pending_advisor_log, pending_resume_note
+        nonlocal wait_fresh_after_monotonic, wait_fresh_timeout, wait_fresh_min_wait, wait_fresh_change
         game._check_stop()
         apply_pending_base_instruction()
         if wait_fresh_after_monotonic is not None:
             wait_fn = getattr(game, "wait_for_fresh_frame", None)
             if callable(wait_fn):
-                wait_fn(wait_fresh_after_monotonic, timeout=wait_fresh_timeout)
+                try:
+                    wait_fn(
+                        wait_fresh_after_monotonic,
+                        timeout=wait_fresh_timeout,
+                        min_wait=wait_fresh_min_wait,
+                        wait_for_change=wait_fresh_change,
+                    )
+                except TypeError:
+                    wait_fn(wait_fresh_after_monotonic, timeout=wait_fresh_timeout)
             wait_fresh_after_monotonic = None
-            wait_fresh_timeout = UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
+            wait_fresh_timeout = ui_move_timeout
+            wait_fresh_min_wait = ui_move_min_wait
+            wait_fresh_change = False
         obs, metadata = game.observe()
         _emit_hook(runtime_hooks, "on_frame", obs, metadata)
         if advisor_enabled:
@@ -592,7 +684,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     if await_fresh_frame_after_executing:
                         wait_fresh_after_monotonic = time.monotonic()
                         wait_fresh_timeout = await_fresh_frame_timeout
+                        wait_fresh_min_wait = await_fresh_frame_min_wait
+                        wait_fresh_change = await_fresh_frame_wait_change
                         await_fresh_frame_after_executing = False
+                        await_fresh_frame_wait_change = False
 
                 if advisor_future is not None and advisor_future.done():
                     reason = advisor_trigger_reason or "unknown"
@@ -768,24 +863,38 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
                     queued = None
                     game._check_stop()
                     active_timing = {}
+                    pre_click_delay_at = None
                     if defer_obs_for_ui_sync:
+                        held_before = getattr(game, "active_keys", ())
                         action, reordered = _normalize_ui_click_batch(
-                            action, getattr(game, "active_keys", ()),
+                            action,
+                            held_before,
+                            hover_slices=ui_hover_slices,
                         )
                         active_record["ui_cursor_sync"] = True
                         if reordered:
                             active_record["ui_click_reordered"] = True
+                        if ui_click_pre_delay > 0:
+                            pause_idx = _find_ui_pre_click_pause_slice(action, held_before)
+                            if pause_idx is not None:
+                                pre_click_delay_at = (pause_idx, ui_click_pre_delay)
+                        has_click_or_scroll = _batch_has_mouse_click_or_scroll(action)
                         await_fresh_frame_after_executing = True
                         await_fresh_frame_timeout = (
-                            UI_CURSOR_SYNC_CLICK_FRESH_FRAME_TIMEOUT_SECONDS
-                            if _batch_has_mouse_click(action)
-                            else UI_CURSOR_SYNC_FRESH_FRAME_TIMEOUT_SECONDS
+                            ui_click_timeout if has_click_or_scroll else ui_move_timeout
+                        )
+                        await_fresh_frame_min_wait = (
+                            ui_click_min_wait if has_click_or_scroll else ui_move_min_wait
+                        )
+                        await_fresh_frame_wait_change = bool(
+                            ui_click_wait_change and has_click_or_scroll
                         )
                     handoff = {} if latency is None else dict(continuity=continuity, next_requested_at=requested_at,
                                                              predicted_latency=latency.seconds)
                     executing = action_executor.submit(_execute_batch, game, action, active_timing,
                                                         args.handoff_release_keys, pending,
-                                                        abort_wait=is_any_paused, **handoff)
+                                                        abort_wait=is_any_paused,
+                                                        pre_click_delay_at=pre_click_delay_at, **handoff)
                     active_record["action_status"] = "executing"
 
                 flush_records()

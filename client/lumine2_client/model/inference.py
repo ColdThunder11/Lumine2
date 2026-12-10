@@ -155,6 +155,10 @@ def set_target_frame_size(spec):
     return _TARGET_FRAME_SIZE
 
 
+def get_target_frame_size():
+    return _TARGET_FRAME_SIZE
+
+
 if os.environ.get("LUMINE_FRAME_SIZE"):
     _TARGET_FRAME_SIZE = parse_frame_size(os.environ["LUMINE_FRAME_SIZE"])
 
