@@ -63,6 +63,7 @@ def _fp8_scatter_gemv_kernel(
     M, N, V, K,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     HAS_PRED: tl.constexpr, OUT_FP32: tl.constexpr, USE_FP16: tl.constexpr,
+    IS_INT8: tl.constexpr = False,
 ):
     if HAS_PRED:
         if not tl.load(PRED_FLAG):
@@ -86,10 +87,12 @@ def _fp8_scatter_gemv_kernel(
         w_raw = tl.load(
             W + cols_i64[:, None] * K + kk[None, :],
             mask=col_mask[:, None] & k_mask[None, :],
-            other=0.0,
+            other=0 if IS_INT8 else 0.0,
             eviction_policy="evict_first",
         )
-        if USE_FP16:
+        if IS_INT8:
+            acc = tl.dot(x, tl.trans(w_raw.to(tl.bfloat16)), acc=acc, out_dtype=tl.float32)
+        elif USE_FP16:
             acc = tl.dot(x.to(tl.float16), tl.trans(w_raw.to(tl.float16)), acc=acc, out_dtype=tl.float32)
         else:
             weight = _dq_e4m3_bf16(w_raw)
@@ -189,7 +192,7 @@ def _nvfp4_scatter_gemv_u32_kernel(
         p = tl.reshape((pu[:, :, None] >> bshift[None, None, :]) & 255, (BLOCK_N, HALF_K)).to(tl.uint8)
         sb = tl.reshape((su[:, :, None] >> bshift[None, None, :]) & 255, (BLOCK_N, GROUPS_K)).to(tl.uint8)
 
-        scale_g = sb.to(tl.float8e4nv, bitcast=True).to(tl.float32) * global_scale
+        scale_g = _dq_e4m3_bf16(sb).to(tl.float32) * global_scale
         scale_half = tl.reshape(tl.broadcast_to(scale_g[:, :, None], (BLOCK_N, GROUPS_K, 8)), (BLOCK_N, HALF_K))
         w_even = (_decode_e2m1_f32(p & 15) * scale_half).to(tl.bfloat16)
         w_odd = (_decode_e2m1_f32((p >> 4) & 15) * scale_half).to(tl.bfloat16)
@@ -279,7 +282,7 @@ def _nvfp4_scatter_gemv_kernel(
             other=0,
             eviction_policy="evict_first",
         )
-        scale_g = sb.to(tl.float8e4nv, bitcast=True).to(tl.float32) * global_scale
+        scale_g = _dq_e4m3_bf16(sb).to(tl.float32) * global_scale
         scale_half = tl.reshape(tl.broadcast_to(scale_g[:, :, None], (BLOCK_N, GROUPS_K, 8)), (BLOCK_N, HALF_K))
 
         w_even = (_decode_e2m1_f32(p & 15) * scale_half).to(tl.bfloat16)
@@ -430,8 +433,8 @@ class MixedPrecisionLMHead:
         stored in page-locked host RAM and read zero-copy over PCIe via
         ``cudaHostGetDevicePointer`` so they occupy zero GPU VRAM.
         """
-        if lm_fp8.ndim != 2 or lm_fp8.dtype != torch.float8_e4m3fn or not lm_fp8.is_cuda:
-            raise ValueError("MixedPrecisionLMHead requires a 2D CUDA float8_e4m3fn lm_head")
+        if lm_fp8.ndim != 2 or lm_fp8.dtype not in (torch.float8_e4m3fn, torch.int8) or not lm_fp8.is_cuda:
+            raise ValueError("MixedPrecisionLMHead requires a 2D CUDA float8_e4m3fn or int8 lm_head")
         vocab, hidden = lm_fp8.shape
         if hidden % GROUP_SIZE != 0:
             raise ValueError(f"MixedPrecisionLMHead requires hidden % {GROUP_SIZE} == 0, got {hidden}")
@@ -564,16 +567,18 @@ class MixedPrecisionLMHead:
                 self.hot_s.reshape(-1).index_select(0, local_hot).contiguous(),
             )
         # Fallback if a requested token resides in the cold NVFP4 partition.
+        is_int8 = self.hot_w.dtype == torch.int8
         ids_cpu = vocab_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1)
         n = int(ids_cpu.numel())
-        out_w = torch.empty((n, self.hidden), dtype=torch.uint8, device=self.device)
+        out_w = torch.empty((n, self.hidden), dtype=(torch.int8 if is_int8 else torch.uint8), device=self.device)
         out_s = torch.empty((n,), dtype=torch.float32, device=self.device)
         hot_rows = self._vocab_to_hot_cpu.index_select(0, ids_cpu)
         in_hot = hot_rows >= 0
         if bool(in_hot.any()):
             pos = in_hot.nonzero(as_tuple=False).reshape(-1).to(self.device)
             src = hot_rows[in_hot].to(device=self.device, dtype=torch.long)
-            out_w.index_copy_(0, pos, self.hot_w.view(torch.uint8).index_select(0, src))
+            hot_src = self.hot_w if is_int8 else self.hot_w.view(torch.uint8)
+            out_w.index_copy_(0, pos, hot_src.index_select(0, src))
             out_s.index_copy_(0, pos, self.hot_s.reshape(-1).index_select(0, src))
         in_cold = ~in_hot
         if bool(in_cold.any()):
@@ -590,11 +595,16 @@ class MixedPrecisionLMHead:
             bs = c_scale.view(torch.float8_e4m3fn).float().unsqueeze(-1)
             w_f32 = (q * bs * self.cold_global_scale).reshape(-1, self.hidden)
             row_amax = w_f32.abs().amax(dim=1).clamp_min(1e-12)
-            row_s = row_amax / 448.0
-            row_q = (w_f32 / row_s.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-            out_w.index_copy_(0, pos, row_q.view(torch.uint8))
+            if is_int8:
+                row_s = row_amax / 127.0
+                row_q = torch.round(w_f32 / row_s.unsqueeze(1)).clamp(-127, 127).to(torch.int8)
+                out_w.index_copy_(0, pos, row_q)
+            else:
+                row_s = row_amax / 448.0
+                row_q = (w_f32 / row_s.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                out_w.index_copy_(0, pos, row_q.view(torch.uint8))
             out_s.index_copy_(0, pos, row_s)
-        return out_w.view(torch.float8_e4m3fn), out_s
+        return (out_w if is_int8 else out_w.view(torch.float8_e4m3fn)), out_s
 
     def project_hot_into_(
         self,
@@ -620,6 +630,7 @@ class MixedPrecisionLMHead:
         n_stages = 2 if profile.is_rocm else 3
         has_pred = pred_flag is not None
         out_fp32 = out2d.dtype == torch.float32
+        is_int8 = self.hot_w.dtype == torch.int8
         _fp8_scatter_gemv_kernel[(triton.cdiv(rows, 16), triton.cdiv(self.n_hot, 64))](
             x2d, self.hot_w, self.hot_s, self.hot_ids,
             pred_flag if has_pred else out2d,
@@ -627,6 +638,7 @@ class MixedPrecisionLMHead:
             rows, self.n_hot, self.vocab, self.hidden,
             BLOCK_M=16, BLOCK_N=64, BLOCK_K=block_k,
             HAS_PRED=has_pred, OUT_FP32=out_fp32, USE_FP16=use_fp16,
+            IS_INT8=is_int8,
             num_warps=4, num_stages=n_stages,
         )
 

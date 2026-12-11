@@ -166,11 +166,12 @@ SETTINGS: tuple[Setting, ...] = (
        "Skip the startup Triton warmup (first requests will JIT-compile).",
        "跳过启动时的 Triton 预热；最初的请求将触发即时编译（JIT）。", advanced=True),
     # ── kernels and hardware ─────────────────────────────────────────────────
-    _s("NVFP4_MODE", "str", "native", HARDWARE,
-       "NVFP4 checkpoint execution: native requires SM120 and a working native kernel; "
-       "reference explicitly selects the slower dequantization reference path.",
-       "NVFP4 检查点执行模式：native 要求 SM120 和可用的原生内核；reference 显式选择较慢的反量化参考路径。",
-       choices=("native", "reference"), custom=True),
+    _s("NVFP4_MODE", "str", "auto", HARDWARE,
+       "NVFP4 checkpoint execution: auto selects native W4A4+W4A16 on SM120 and portable "
+       "Triton W4A16 on SM89/non-SM120 CUDA GPUs; native requires SM120; w4a16 forces "
+       "portable W4A16; reference explicitly selects the slower tile reference path.",
+       "NVFP4 检查点执行模式：auto 在 SM120（RTX 50 系）自动走原生 W4A4+W4A16，在 SM89（RTX 40 系）等非 SM120 卡自动走高速便携 Triton W4A16；native 强制 SM120 原生；w4a16 强制便携 W4A16；reference 为慢速参考路径。",
+       choices=("auto", "native", "w4a16", "reference"), custom=True),
     _s("NVFP4_DECODE_W4A16", "bool", "1", HARDWARE,
        "Use fast Split-K swizzled-scale W4A16 GEMV during decode (M <= 16) when NVFP4_MODE=native, "
        "keeping Prefill on SM120 native W4A4. Eliminates 4-bit activation error during decode and is ~2.6-3.2x faster on SM120 with zero extra VRAM.",

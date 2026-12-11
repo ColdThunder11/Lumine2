@@ -18,7 +18,7 @@ set "IDLE_RESET_SECS=3600"
 set "UNIFIED_DECODE_GRAPH=1"
 set "PREFILL_CHUNK=1024"
 set "VIT_FP8_OPT=1"
-set "MTP_LOCAL_MAX_CHUNK=256"
+set "MTP_LOCAL_MAX_CHUNK=1024"
 set "PYTORCH_ALLOC_CONF=max_split_size_mb:128"
 rem -------------------------------------------------------------------
 
@@ -54,7 +54,20 @@ set "SERVER_DIR=%~dp0server"
 set "PYTHON=%SERVER_DIR%\.venv-windows\Scripts\python.exe"
 if not exist "%SERVER_DIR%\.venv-windows" set "PYTHON=%SERVER_DIR%\.venv\Scripts\python.exe"
 set "LAUNCHER=%SERVER_DIR%\start_nvfp4.ps1"
-title Lumine 2 Server - NVFP4 (port %PORT%)
+set "MODEL_FMT=FP8/NVFP4 (RTX 40/50-series)"
+if exist "%MODEL_PATH%\lumine2_nvfp4_quant_config.json" goto :fmt_ok
+if exist "%MODEL_PATH%\lumine2_quant_config.json" (
+    set "LAUNCHER=%SERVER_DIR%\start.ps1"
+    set "PINNED_EMBED_OFFLOAD=1"
+    set "MODEL_FMT=INT8/W4A16 (RTX 30-series)"
+    goto :fmt_ok
+)
+echo [ERROR] MODEL_PATH has no recognized quantized format marker: "%MODEL_PATH%"
+echo         Expected lumine2_nvfp4_quant_config.json (RTX 40/50-series) or lumine2_quant_config.json (RTX 30-series).
+pause
+exit /b 1
+:fmt_ok
+title Lumine 2 Server - %MODEL_FMT% (port %PORT%)
 
 if not exist "%PYTHON%" (
     echo [ERROR] Server environment not found: "%PYTHON%"
@@ -69,14 +82,8 @@ if not exist "%MODEL_PATH%\config.json" (
     exit /b 1
 )
 
-if not exist "%MODEL_PATH%\lumine2_nvfp4_quant_config.json" (
-    echo [ERROR] MODEL_PATH has no NVFP4 format marker: "%MODEL_PATH%"
-    echo         Select the FP8/NVFP4 checkpoint exported by the quantization notebook.
-    pause
-    exit /b 1
-)
 if not exist "%LAUNCHER%" (
-    echo [ERROR] NVFP4 launcher not found: "%LAUNCHER%"
+    echo [ERROR] Server launcher not found: "%LAUNCHER%"
     pause
     exit /b 1
 )

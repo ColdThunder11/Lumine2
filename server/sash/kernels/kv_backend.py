@@ -214,6 +214,7 @@ class PagedFP8Backend(KVCacheBackend):
     kind = "paged_fp8"
     kv_dtype_name = "paged_fp8"
     is_sm90_contig_fp8 = False
+    _pool_dtype = torch.float8_e4m3fn
 
     def __init__(
         self,
@@ -228,15 +229,21 @@ class PagedFP8Backend(KVCacheBackend):
         chunk_tokens: int = 16384,
     ):
         super().__init__(arch, q_heads, kv_heads, head_dim, dtype)
-        if arch.is_sm120:
+        if arch.is_sm120 and self._pool_dtype == torch.float8_e4m3fn:
             from sash.kernels import sm120_fmha
             self.uses_sm120_prefill = sm120_fmha.is_available()
         self.uses_triton_fp8_prefill = (
             not self.uses_sm120_prefill
-            and (arch.is_rocm or arch.capability >= (8, 9))
+            and (
+                self._pool_dtype == torch.bfloat16
+                or arch.is_rocm
+                or arch.capability >= (8, 9)
+            )
             and (head_dim & (head_dim - 1)) == 0
         )
-        self.triton_prefill_use_fp8_dot = arch.supports_fp8_mm
+        self.triton_prefill_use_fp8_dot = (
+            arch.supports_fp8_mm and self._pool_dtype == torch.float8_e4m3fn
+        )
         self.dynamic = bool(dynamic)
         self._req_init_tokens = max(128, int(init_tokens))
         self._req_chunk_tokens = max(128, int(chunk_tokens))
@@ -274,10 +281,12 @@ class PagedFP8Backend(KVCacheBackend):
                 layer_idx: torch.tensor([kc.data_ptr(), vc.data_ptr()], dtype=torch.int64, device=device)
                 for layer_idx, (kc, vc) in ex.kv.items()
             }
-            cur_mb = sum(kc.numel() + vc.numel() for kc, vc in ex.kv.values()) / (1024 * 1024)
-            max_mb = (len(ex.kv) * 2 * max_seq_len * self.kv_heads * self.head_dim) / (1024 * 1024)
+            elem_bytes = 2 if self._pool_dtype == torch.bfloat16 else 1
+            cur_mb = sum((kc.numel() + vc.numel()) * elem_bytes for kc, vc in ex.kv.values()) / (1024 * 1024)
+            max_mb = (len(ex.kv) * 2 * max_seq_len * self.kv_heads * self.head_dim * elem_bytes) / (1024 * 1024)
+            label = "BF16" if self._pool_dtype == torch.bfloat16 else "FP8"
             print(
-                f"[kv] dynamic on-demand paged FP8 enabled: init={self._cur_cap_tokens} / "
+                f"[kv] dynamic on-demand paged {label} enabled: init={self._cur_cap_tokens} / "
                 f"max={max_seq_len} tokens, chunk={self._chunk_tokens} "
                 f"({cur_mb:.0f} MiB / {max_mb:.0f} MiB max; ~{max_mb - cur_mb:.0f} MiB saved at startup)",
                 flush=True,
@@ -297,9 +306,9 @@ class PagedFP8Backend(KVCacheBackend):
             alloc_len = max_seq_len
         return [
             _pkv.alloc_paged_pool(alloc_len, self.kv_heads, self.head_dim,
-                                  torch.float8_e4m3fn, device),
+                                  self._pool_dtype, device),
             _pkv.alloc_paged_pool(alloc_len, self.kv_heads, self.head_dim,
-                                  torch.float8_e4m3fn, device),
+                                  self._pool_dtype, device),
         ]
 
     def _resize_pools(self, ex, target_tokens: int, *, copy_pages: int) -> None:
@@ -322,7 +331,7 @@ class PagedFP8Backend(KVCacheBackend):
             for slot in (0, 1):
                 old_t = pair[slot]
                 new_t = _pkv.alloc_paged_pool(
-                    target_tokens, self.kv_heads, self.head_dim, torch.float8_e4m3fn, dev
+                    target_tokens, self.kv_heads, self.head_dim, self._pool_dtype, dev
                 )
                 if copy_pages > 0:
                     n_copy = min(copy_pages, old_t.shape[0], new_t.shape[0])
@@ -341,11 +350,13 @@ class PagedFP8Backend(KVCacheBackend):
             pf_gcache.clear()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        cur_mb = sum(kc.numel() + vc.numel() for kc, vc in ex.kv.values()) / (1024 * 1024)
-        max_mb = (len(ex.kv) * 2 * self.max_seq_len * self.kv_heads * self.head_dim) / (1024 * 1024)
+        elem_bytes = 2 if self._pool_dtype == torch.bfloat16 else 1
+        cur_mb = sum((kc.numel() + vc.numel()) * elem_bytes for kc, vc in ex.kv.values()) / (1024 * 1024)
+        max_mb = (len(ex.kv) * 2 * self.max_seq_len * self.kv_heads * self.head_dim * elem_bytes) / (1024 * 1024)
         verb = "grew" if target_tokens > old_cap else "shrank"
+        label = "BF16" if self._pool_dtype == torch.bfloat16 else "FP8"
         print(
-            f"[kv] dynamic paged FP8 pool {verb}: {old_cap} -> {target_tokens} tokens "
+            f"[kv] dynamic paged {label} pool {verb}: {old_cap} -> {target_tokens} tokens "
             f"({cur_mb:.0f} MiB / {max_mb:.0f} MiB max)",
             flush=True,
         )
@@ -435,8 +446,11 @@ class PagedFP8Backend(KVCacheBackend):
                     dtype=torch.int32, device=k_new.device,
                 )
         kc, vc = ex.kv[layer_idx]
-        _pkv.paged_append(kc, None, k_new[0].to(torch.float8_e4m3fn), fi=ex._pf_fi)
-        _pkv.paged_append(vc, None, v_new[0].to(torch.float8_e4m3fn), fi=ex._pf_fi)
+        is_bf16 = self._pool_dtype == torch.bfloat16
+        _pkv.paged_append(kc, None, k_new[0].to(self._pool_dtype), fi=ex._pf_fi)
+        _pkv.paged_append(vc, None, v_new[0].to(self._pool_dtype), fi=ex._pf_fi)
+        if is_bf16 and kv_start == 0:
+            return flash_attn_func(q, k_new, v_new, causal=True)
         if self.uses_sm120_prefill:
             qf = q[0].to(torch.float8_e4m3fn)
             nc = ex._pf_ranges.shape[0]
@@ -472,18 +486,19 @@ class PagedFP8Backend(KVCacheBackend):
     ) -> torch.Tensor:
         from sash.kernels import paged_kv as _pkv
 
+        is_bf16 = self._pool_dtype == torch.bfloat16
         if self.dynamic:
             ptr_box = ex._kv_ptr_boxes[layer_idx]
-            _pkv.paged_append_kv_ptr(ptr_box, kv_len_dev, k_new[0], v_new[0], self.kv_heads)
+            _pkv.paged_append_kv_ptr(ptr_box, kv_len_dev, k_new[0], v_new[0], self.kv_heads, is_bf16=is_bf16)
             return _pkv.fused_decode_attn_fp8_paged_ptr(
-                q, ptr_box, kv_len_dev, self.kv_heads, self.sm_scale, nsplit=self.nsplit,
+                q, ptr_box, kv_len_dev, self.kv_heads, self.sm_scale, nsplit=self.nsplit, is_bf16=is_bf16,
             )
         kc, vc = ex.kv[layer_idx]
         T = q.shape[1]
         if layer_idx == ex.kv_first_attn:
             ex._dec_fi = _pkv._append_flat_idx(kv_len_dev, T, self.kv_heads, _pkv.PAGE_SIZE, k_new.device)
-        _pkv.paged_append(kc, kv_len_dev, k_new[0].to(torch.float8_e4m3fn), fi=ex._dec_fi)
-        _pkv.paged_append(vc, kv_len_dev, v_new[0].to(torch.float8_e4m3fn), fi=ex._dec_fi)
+        _pkv.paged_append(kc, kv_len_dev, k_new[0].to(self._pool_dtype), fi=ex._dec_fi)
+        _pkv.paged_append(vc, kv_len_dev, v_new[0].to(self._pool_dtype), fi=ex._dec_fi)
         return _pkv.fused_decode_attn_fp8_paged(
             q, kc, vc, kv_len_dev, self.kv_heads, self.sm_scale, nsplit=self.nsplit,
         )
@@ -501,6 +516,14 @@ class PagedFP8Backend(KVCacheBackend):
     def snapshot_state(self, ex, seq_len: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
         from sash.kernels import paged_kv as _pkv
 
+        if self._pool_dtype == torch.bfloat16:
+            return [
+                (
+                    _pkv.paged_gather_tokens(kc, 0, seq_len).to("cpu", copy=True),
+                    _pkv.paged_gather_tokens(vc, 0, seq_len).to("cpu", copy=True),
+                )
+                for kc, vc in (ex.kv[i] for i in sorted(ex.kv))
+            ]
         return [
             (
                 _pkv.paged_gather_tokens(kc, 0, seq_len).view(torch.uint8).cpu(),
@@ -514,11 +537,15 @@ class PagedFP8Backend(KVCacheBackend):
 
         if snap:
             self.ensure_capacity(ex, int(snap[0][0].shape[1]))
-        for (kc, vc), (k_bytes, v_bytes) in zip((ex.kv[i] for i in sorted(ex.kv)), snap):
-            n = k_bytes.shape[1]
+        for (kc, vc), (k_saved, v_saved) in zip((ex.kv[i] for i in sorted(ex.kv)), snap):
+            n = k_saved.shape[1]
             fi = _pkv._tok_flat(0, n, self.kv_heads, _pkv.PAGE_SIZE, kc.device)
-            _pkv.paged_append(kc, None, k_bytes[0].to(kc.device).view(torch.float8_e4m3fn), fi=fi)
-            _pkv.paged_append(vc, None, v_bytes[0].to(vc.device).view(torch.float8_e4m3fn), fi=fi)
+            if self._pool_dtype == torch.bfloat16:
+                _pkv.paged_append(kc, None, k_saved[0].to(device=kc.device, dtype=torch.bfloat16), fi=fi)
+                _pkv.paged_append(vc, None, v_saved[0].to(device=vc.device, dtype=torch.bfloat16), fi=fi)
+            else:
+                _pkv.paged_append(kc, None, k_saved[0].to(kc.device).view(torch.float8_e4m3fn), fi=fi)
+                _pkv.paged_append(vc, None, v_saved[0].to(vc.device).view(torch.float8_e4m3fn), fi=fi)
 
     def warmup_slide(self, ex) -> None:
         """Warm paged FP8 KV slide & spin-back specializations (aligned & intra-page unaligned)."""
@@ -546,6 +573,19 @@ class PagedFP8Backend(KVCacheBackend):
                 o_s = torch.empty((t_q * nc, self.q_heads, self.head_dim), dtype=self.dtype, device=dev)
                 lse = torch.empty((t_q * nc, self.q_heads), dtype=torch.float32, device=dev)
                 _pkv.merge_split_kv(o_s, lse, t_q, nc)
+
+
+class PagedBF16Backend(PagedFP8Backend):
+    """Dynamic on-demand paged-HND BF16 KV cache for Ampere (SM8x) and KV_CACHE_DTYPE=bf16.
+
+    Allocates ``init_tokens`` (default 16K = ~512 MiB vs ~4.0 GiB static at 128K) at startup,
+    grows in ``chunk_tokens`` increments without recapturing CUDA Graphs via fixed pointer
+    boxes, and shrinks back on reset. Saves ~3.5 GiB VRAM on 12 GB RTX 30-series GPUs.
+    """
+
+    kind = "paged_bf16"
+    kv_dtype_name = "bf16"
+    _pool_dtype = torch.bfloat16
 
 
 class ContigBF16Backend(KVCacheBackend):
@@ -639,6 +679,11 @@ def make_kv_backend(
     if kv_cache_dtype not in KV_CACHE_DTYPES:
         raise ValueError(f"KV_CACHE_DTYPE={kv_cache_dtype!r}; use one of {', '.join(KV_CACHE_DTYPES)}")
     if kv_cache_dtype == "bf16" or arch.kv_backend_kind == "contig_bf16":
+        if dynamic_kv:
+            return PagedBF16Backend(
+                arch, q_heads, kv_heads, head_dim, dtype,
+                dynamic=True, init_tokens=dynamic_init_tokens, chunk_tokens=dynamic_chunk_tokens,
+            )
         return ContigBF16Backend(arch, q_heads, kv_heads, head_dim, dtype)
     if arch.kv_backend_kind == "sm90_contig_fp8_vt":
         return SM90ContigFP8VTBackend(arch, q_heads, kv_heads, head_dim, dtype)

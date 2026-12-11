@@ -112,34 +112,43 @@ def _paged_append_kv_ptr_kernel(
     sk_t, sk_h, sv_t, sv_h,
     S_PAGE, S_HEAD, S_TOK,
     D: tl.constexpr, PAGE: tl.constexpr,
+    IS_BF16: tl.constexpr = False,
 ):
-    """Graph-safe fused FP8 K+V append reading live pool pointers from a fixed int64[2] box."""
+    """Graph-safe fused FP8 or BF16 K+V append reading live pool pointers from a fixed int64[2] box."""
     t = tl.program_id(0)
     h = tl.program_id(1)
-    kc = tl.load(PTR_BOX + 0).to(tl.pointer_type(tl.float8e4nv))
-    vc = tl.load(PTR_BOX + 1).to(tl.pointer_type(tl.float8e4nv))
     tok = tl.load(KVSEQ).to(tl.int64) + t.to(tl.int64)
     pg = tok // PAGE
     off = tok % PAGE
     d = tl.arange(0, D)
     dst_off = pg * S_PAGE + h.to(tl.int64) * S_HEAD + off * S_TOK + d.to(tl.int64)
-    k_val = tl.load(K_NEW + t.to(tl.int64) * sk_t + h.to(tl.int64) * sk_h + d.to(tl.int64)).to(tl.float32)
-    v_val = tl.load(V_NEW + t.to(tl.int64) * sv_t + h.to(tl.int64) * sv_h + d.to(tl.int64)).to(tl.float32)
-    k_fp8 = tl.clamp(k_val, -448.0, 448.0).to(tl.float8e4nv)
-    v_fp8 = tl.clamp(v_val, -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(kc + dst_off, k_fp8)
-    tl.store(vc + dst_off, v_fp8)
+    if IS_BF16:
+        kc = tl.load(PTR_BOX + 0).to(tl.pointer_type(tl.bfloat16))
+        vc = tl.load(PTR_BOX + 1).to(tl.pointer_type(tl.bfloat16))
+        k_val = tl.load(K_NEW + t.to(tl.int64) * sk_t + h.to(tl.int64) * sk_h + d.to(tl.int64)).to(tl.bfloat16)
+        v_val = tl.load(V_NEW + t.to(tl.int64) * sv_t + h.to(tl.int64) * sv_h + d.to(tl.int64)).to(tl.bfloat16)
+        tl.store(kc + dst_off, k_val)
+        tl.store(vc + dst_off, v_val)
+    else:
+        kc = tl.load(PTR_BOX + 0).to(tl.pointer_type(tl.float8e4nv))
+        vc = tl.load(PTR_BOX + 1).to(tl.pointer_type(tl.float8e4nv))
+        k_val = tl.load(K_NEW + t.to(tl.int64) * sk_t + h.to(tl.int64) * sk_h + d.to(tl.int64)).to(tl.float32)
+        v_val = tl.load(V_NEW + t.to(tl.int64) * sv_t + h.to(tl.int64) * sv_h + d.to(tl.int64)).to(tl.float32)
+        k_fp8 = tl.clamp(k_val, -448.0, 448.0).to(tl.float8e4nv)
+        v_fp8 = tl.clamp(v_val, -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(kc + dst_off, k_fp8)
+        tl.store(vc + dst_off, v_fp8)
 
 
-def paged_append_kv_ptr(ptr_box, kv_seq, k_new, v_new, n_kv_heads, page=PAGE_SIZE):
-    """Fused graph-safe FP8 K+V append through fixed-address int64[2] pool pointer box."""
+def paged_append_kv_ptr(ptr_box, kv_seq, k_new, v_new, n_kv_heads, page=PAGE_SIZE, *, is_bf16: bool = False):
+    """Fused graph-safe FP8/BF16 K+V append through fixed-address int64[2] pool pointer box."""
     T, KVH, D = k_new.shape
     s_page = n_kv_heads * page * D
     s_head = page * D
     _paged_append_kv_ptr_kernel[(T, KVH)](
         ptr_box, kv_seq, k_new, v_new,
         k_new.stride(0), k_new.stride(1), v_new.stride(0), v_new.stride(1),
-        s_page, s_head, D, D=D, PAGE=page, num_warps=4,
+        s_page, s_head, D, D=D, PAGE=page, IS_BF16=is_bf16, num_warps=4,
     )
 
 
@@ -156,6 +165,7 @@ def _decode_attn_split_kernel_fp8_paged(
     sp_s, sp_h, sp_m, sl_s, sl_h, SCALE,
     T: tl.constexpr, G: tl.constexpr, M: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr, NSPLIT: tl.constexpr, PAGE: tl.constexpr,
+    IS_BF16: tl.constexpr = False,
 ):
     h  = tl.program_id(0)
     sp = tl.program_id(1)
@@ -182,20 +192,22 @@ def _decode_attn_split_kernel_fp8_paged(
         page = key // PAGE
         off  = key % PAGE
         valid = key[None, :] <= (kv + tpos)[:, None]
-        k = _dq_e4m3_bf16(tl.load(
+        k_raw = tl.load(
             KC + page[:, None] * skc_pg + h * skc_h + off[:, None] * skc_t + d[None, :],
             mask=(key < total)[:, None], other=0.0, eviction_policy="evict_first",
-        ))
+        )
+        k = k_raw.to(tl.bfloat16) if IS_BF16 else _dq_e4m3_bf16(k_raw)
         s = tl.dot(q, tl.trans(k)) * SCALE
         s = tl.where(valid, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
         p = tl.exp(s - m_new[:, None])
         p = tl.where(valid, p, 0.0)
-        v = _dq_e4m3_bf16(tl.load(
+        v_raw = tl.load(
             VC + page[:, None] * svc_pg + h * svc_h + off[:, None] * svc_t + d[None, :],
             mask=(key < total)[:, None], other=0.0, eviction_policy="evict_first",
-        ))
+        )
+        v = v_raw.to(tl.bfloat16) if IS_BF16 else _dq_e4m3_bf16(v_raw)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
@@ -209,11 +221,12 @@ def _decode_attn_split_kernel_fp8_paged(
 
 def fused_decode_attn_fp8_paged(q, kpool, vpool, kv_seq, n_kv_heads, scale,
                                 nsplit=32, block_n=64, _ws={}):
-    """Same output/semantics as kernels.fused_decode_attn but K/V are FP8 HND paged pools."""
+    """Same output/semantics as kernels.fused_decode_attn for FP8 or BF16 HND paged pools."""
     _, T, QH, D = q.shape
     PAGE = kpool.shape[2]
     G = QH // n_kv_heads
     M = T * G
+    is_bf16 = kpool.dtype == torch.bfloat16
     key = (nsplit, n_kv_heads, M, D, q.device)
     ws = _ws.get(key)
     if ws is None:
@@ -229,7 +242,7 @@ def fused_decode_attn_fp8_paged(q, kpool, vpool, kv_seq, n_kv_heads, scale,
         vpool.stride(0), vpool.stride(1), vpool.stride(2),
         part.stride(0), part.stride(1), part.stride(2), lse.stride(0), lse.stride(1),
         SCALE=scale, T=T, G=G, M=M, D=D, BLOCK_M=max(16, triton.next_power_of_2(M)),
-        BLOCK_N=block_n, NSPLIT=nsplit, PAGE=PAGE,
+        BLOCK_N=block_n, NSPLIT=nsplit, PAGE=PAGE, IS_BF16=is_bf16,
         num_warps=4, num_stages=2)
     _decode_attn_combine_kernel[(n_kv_heads, M)](
         part, lse, out,
@@ -246,12 +259,17 @@ def _decode_attn_split_kernel_fp8_paged_ptr(
     sp_s, sp_h, sp_m, sl_s, sl_h, SCALE,
     T: tl.constexpr, G: tl.constexpr, M: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr, NSPLIT: tl.constexpr, PAGE: tl.constexpr,
+    IS_BF16: tl.constexpr = False,
 ):
-    """Graph-safe paged FP8 decode attention dereferencing live K/V pool pointers from PTR_BOX."""
+    """Graph-safe paged FP8/BF16 decode attention dereferencing live K/V pool pointers from PTR_BOX."""
     h  = tl.program_id(0)
     sp = tl.program_id(1)
-    KC = tl.load(PTR_BOX + 0).to(tl.pointer_type(tl.float8e4nv))
-    VC = tl.load(PTR_BOX + 1).to(tl.pointer_type(tl.float8e4nv))
+    if IS_BF16:
+        KC = tl.load(PTR_BOX + 0).to(tl.pointer_type(tl.bfloat16))
+        VC = tl.load(PTR_BOX + 1).to(tl.pointer_type(tl.bfloat16))
+    else:
+        KC = tl.load(PTR_BOX + 0).to(tl.pointer_type(tl.float8e4nv))
+        VC = tl.load(PTR_BOX + 1).to(tl.pointer_type(tl.float8e4nv))
     kv = tl.load(KVSEQ).to(tl.int32)
     total = kv + T
     nblk = tl.cdiv(total, BLOCK_N)
@@ -275,20 +293,22 @@ def _decode_attn_split_kernel_fp8_paged_ptr(
         page = key // PAGE
         off  = key % PAGE
         valid = key[None, :] <= (kv + tpos)[:, None]
-        k = _dq_e4m3_bf16(tl.load(
+        k_raw = tl.load(
             KC + page[:, None] * skc_pg + h * skc_h + off[:, None] * skc_t + d[None, :],
             mask=(key < total)[:, None], other=0.0, eviction_policy="evict_first",
-        ))
+        )
+        k = k_raw.to(tl.bfloat16) if IS_BF16 else _dq_e4m3_bf16(k_raw)
         s = tl.dot(q, tl.trans(k)) * SCALE
         s = tl.where(valid, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.exp(m_i - m_new))
         p = tl.exp(s - m_new[:, None])
         p = tl.where(valid, p, 0.0)
-        v = _dq_e4m3_bf16(tl.load(
+        v_raw = tl.load(
             VC + page[:, None] * svc_pg + h * svc_h + off[:, None] * svc_t + d[None, :],
             mask=(key < total)[:, None], other=0.0, eviction_policy="evict_first",
-        ))
+        )
+        v = v_raw.to(tl.bfloat16) if IS_BF16 else _dq_e4m3_bf16(v_raw)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
@@ -301,8 +321,8 @@ def _decode_attn_split_kernel_fp8_paged_ptr(
 
 
 def fused_decode_attn_fp8_paged_ptr(q, ptr_box, kv_seq, n_kv_heads, scale,
-                                    page=PAGE_SIZE, nsplit=32, block_n=64, _ws={}):
-    """Graph-safe paged FP8 decode attention using fixed-address int64[2] pool pointer box."""
+                                    page=PAGE_SIZE, nsplit=32, block_n=64, _ws={}, *, is_bf16: bool = False):
+    """Graph-safe paged FP8/BF16 decode attention using fixed-address int64[2] pool pointer box."""
     _, T, QH, D = q.shape
     G = QH // n_kv_heads
     M = T * G
@@ -323,7 +343,7 @@ def fused_decode_attn_fp8_paged_ptr(q, ptr_box, kv_seq, n_kv_heads, scale,
         s_page, s_head, D,
         part.stride(0), part.stride(1), part.stride(2), lse.stride(0), lse.stride(1),
         SCALE=scale, T=T, G=G, M=M, D=D, BLOCK_M=max(16, triton.next_power_of_2(M)),
-        BLOCK_N=block_n, NSPLIT=nsplit, PAGE=page,
+        BLOCK_N=block_n, NSPLIT=nsplit, PAGE=page, IS_BF16=is_bf16,
         num_warps=4, num_stages=2)
     _decode_attn_combine_kernel[(n_kv_heads, M)](
         part, lse, out,

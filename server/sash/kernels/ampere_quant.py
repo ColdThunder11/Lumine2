@@ -346,6 +346,7 @@ def _int8w_bf16a_kernel(
             w_base + offs_k[None, :] * stride_wk,
             mask=(offs_n[:, None] < N) & (offs_k[None, :] < K),
             other=0,
+            eviction_policy="evict_first",
         ).to(tl.bfloat16)
         acc = tl.dot(x, tl.trans(w), acc=acc, out_dtype=tl.float32)
 
@@ -459,15 +460,15 @@ def int8_linear_w8a8(
 
 @triton.jit
 def _int4w_bf16a_decode_kernel(
-    X_ptr, W_ptr, S_ptr, Out_ptr,
+    X_ptr, W_U32_ptr, S_ptr, Out_ptr,
     M, N, K,
     stride_xm, stride_xk,
-    stride_wn, stride_wk,
+    stride_wn_u32,
     stride_sn, stride_sk,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     SPLIT_K: tl.constexpr,
 ):
-    """Split-K W4A16 g128 GEMV/GEMM for M <= 16 using even/odd K split dot."""
+    """Coalesced uint32 Split-K W4A16 g128 GEMV/GEMM for M <= 16 (8 nibbles/u32, evict_first)."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     offs_m = tl.arange(0, BLOCK_M)
@@ -481,23 +482,24 @@ def _int4w_bf16a_decode_kernel(
     g_end = tl.minimum(g_start + g_per, num_groups)
 
     x_base = X_ptr + offs_m[:, None] * stride_xm
-    w_base = W_ptr + offs_n[:, None] * stride_wn
+    w_base = W_U32_ptr + offs_n[:, None].to(tl.int64) * stride_wn_u32
     s_base = S_ptr + offs_n * stride_sn
+    offs_u = tl.max_contiguous(tl.multiple_of(tl.arange(0, 16), 16), 16)
+    bshift = (tl.arange(0, 4) * 8).to(tl.uint32)
     offs_b = tl.arange(0, 64)
 
     for g in tl.range(g_start, g_end):
-        kb = g * 64 + offs_b
-        k_even = kb * 2
-        k_odd = k_even + 1
-
-        p = tl.load(w_base + kb[None, :] * stride_wk, mask=mask_n[:, None], other=0x88)
-        sc = tl.load(s_base + g * stride_sk, mask=mask_n, other=1.0).to(tl.bfloat16)
+        ku = g * 16 + offs_u
+        pu = tl.load(w_base + ku[None, :], mask=mask_n[:, None], other=0x88888888, eviction_policy="evict_first")
+        p = tl.reshape((pu[:, :, None] >> bshift[None, None, :]) & 255, (BLOCK_N, 64)).to(tl.uint8)
+        sc = tl.load(s_base + g * stride_sk, mask=mask_n, other=1.0, eviction_policy="evict_first").to(tl.bfloat16)
 
         w_lo = ((p & 0x0F).to(tl.int8) - 8).to(tl.bfloat16) * sc[:, None]
         w_hi = (((p >> 4) & 0x0F).to(tl.int8) - 8).to(tl.bfloat16) * sc[:, None]
 
+        k_even = (g * 64 + offs_b) * 2
         x_even = tl.load(x_base + k_even[None, :] * stride_xk, mask=offs_m[:, None] < M, other=0.0)
-        x_odd = tl.load(x_base + k_odd[None, :] * stride_xk, mask=offs_m[:, None] < M, other=0.0)
+        x_odd = tl.load(x_base + (k_even + 1)[None, :] * stride_xk, mask=offs_m[:, None] < M, other=0.0)
 
         acc = tl.dot(x_even, tl.trans(w_lo), acc=acc, out_dtype=tl.float32)
         acc = tl.dot(x_odd, tl.trans(w_hi), acc=acc, out_dtype=tl.float32)
@@ -665,11 +667,12 @@ def int4w_bf16a_gemm(
         bn, stages, warps, split_k = _INT4_DECODE_CONFIGS.get((n, k), (64, 3, 4, 1))
         if (k // GROUP_SIZE) < split_k:
             split_k = 1
+        w_u32 = w_packed.view(torch.uint32)
         if split_k == 1:
             _int4w_bf16a_decode_kernel[(triton.cdiv(n, bn), 1)](
-                x2d, w_packed, w_scale, out, m, n, k,
+                x2d, w_u32, w_scale, out, m, n, k,
                 x2d.stride(0), x2d.stride(1),
-                w_packed.stride(0), w_packed.stride(1),
+                w_u32.stride(0),
                 w_scale.stride(0), w_scale.stride(1),
                 BLOCK_M=16, BLOCK_N=bn, SPLIT_K=1,
                 num_stages=stages, num_warps=warps,
@@ -681,9 +684,9 @@ def int4w_bf16a_gemm(
                 part = torch.empty((split_k, m, n), dtype=torch.float32, device=x.device)
                 _SPLITK_SCRATCH[skey] = part
             _int4w_bf16a_decode_kernel[(triton.cdiv(n, bn), split_k)](
-                x2d, w_packed, w_scale, part, m, n, k,
+                x2d, w_u32, w_scale, part, m, n, k,
                 x2d.stride(0), x2d.stride(1),
-                w_packed.stride(0), w_packed.stride(1),
+                w_u32.stride(0),
                 w_scale.stride(0), w_scale.stride(1),
                 BLOCK_M=16, BLOCK_N=bn, SPLIT_K=split_k,
                 num_stages=stages, num_warps=warps,

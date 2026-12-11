@@ -306,7 +306,7 @@ def _use_tens_f32_fp8(M: int, K: int, N: int) -> bool:
         return True
     return M >= 64 and not (K == 4096 and N == 10304)
 
-_FP8_RAW_DTYPE = DTYPE if (_ARCH_PROFILE.is_sm120 and _ARCH_PROFILE.tp_size == 1) else torch.float32
+_FP8_RAW_DTYPE = DTYPE if ((_ARCH_PROFILE.is_sm120 or _ARCH_PROFILE.is_sm89) and _ARCH_PROFILE.tp_size == 1) else torch.float32
 
 def _fp8_mm_raw(x2d, w_fp8):
     return torch._scaled_mm(
@@ -620,10 +620,12 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         nvfp4_meta = validate_nvfp4_checkpoint(p_dir)
         nvfp4_hadamard = int(nvfp4_meta["mlp_quant"].get("hadamard_block") or 0)
         nvfp4_mode = config.get_str("NVFP4_MODE").strip().lower()
-        if nvfp4_mode not in ("native", "reference"):
-            raise ValueError("NVFP4_MODE must be 'native' or 'reference'")
+        if nvfp4_mode not in ("auto", "native", "w4a16", "reference"):
+            raise ValueError("NVFP4_MODE must be 'auto', 'native', 'w4a16', or 'reference'")
+        if nvfp4_mode == "auto":
+            nvfp4_mode = "native" if _ARCH_PROFILE.supports_nvfp4 else "w4a16"
         if nvfp4_mode == "native" and not _ARCH_PROFILE.supports_nvfp4:
-            raise RuntimeError("Native NVFP4 requires an SM120 CUDA GPU; use NVFP4_MODE=reference for debugging")
+            raise RuntimeError("Native NVFP4 requires an SM120 CUDA GPU; use NVFP4_MODE=w4a16 or auto on SM89/non-SM120 GPUs")
         nvfp4_decode_mode = (
             "decode_w4a16"
             if (nvfp4_mode == "native" and config.get_bool("NVFP4_DECODE_W4A16"))
@@ -833,31 +835,36 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.reason_draft_row_ids = None
     pin_cold_lm_head = config.get_bool("PINNED_COLD_LM_HEAD")
     if (config.get_bool("MIXED_LM_HEAD") or pin_cold_lm_head) and torch.device(DEVICE).type == "cuda":
-        if tp_size != 1 or use_ampere or getattr(w, "lm_fp8", None) is None:
-            print("[lm_head] MIXED_LM_HEAD=1 requires single-GPU FP8 lm_head; keeping resident head", flush=True)
-        elif w.lm_fp8 is getattr(w, "embed_fp8", None):
+        lm_src = getattr(w, "lm_q8", None) if use_ampere else getattr(w, "lm_fp8", None)
+        embed_src = getattr(w, "embed_q8", None) if use_ampere else getattr(w, "embed_fp8", None)
+        if tp_size != 1 or lm_src is None:
+            print("[lm_head] MIXED_LM_HEAD=1 requires single-GPU FP8/INT8 lm_head; keeping resident head", flush=True)
+        elif lm_src is embed_src:
             print("[lm_head] MIXED_LM_HEAD=1 skipped: tied lm_head shares GPU embed_tokens "
                   "(enable PINNED_EMBED_OFFLOAD=1 to save VRAM)", flush=True)
         else:
             from sash.kernels.mixed_lm_head import MixedPrecisionLMHead, select_default_hot_ids
             hot_ids = select_default_hot_ids(
-                w.lm_fp8.shape[0],
+                lm_src.shape[0],
                 draft_ids=getattr(w, "draft_ids", None),
                 reason_draft_ids=getattr(w, "reason_draft_ids", None),
             )
-            lm_mixed = MixedPrecisionLMHead.from_fp8(w.lm_fp8, w.lm_s, hot_ids, pin_cold=pin_cold_lm_head)
+            lm_mixed = MixedPrecisionLMHead.from_fp8(lm_src, w.lm_s, hot_ids, pin_cold=pin_cold_lm_head)
             w.lm_mixed = lm_mixed
             w.lm_fp8 = None
+            w.lm_q8 = None
             w.lm_s = None
-            if getattr(w, "draft_ids", None) is not None and getattr(w, "draft_lm_fp8", None) is None:
-                w.draft_lm_fp8 = lm_mixed.hot_w
+            draft_attr = "draft_lm_q8" if use_ampere else "draft_lm_fp8"
+            reason_attr = "reason_draft_lm_q8" if use_ampere else "reason_draft_lm_fp8"
+            if getattr(w, "draft_ids", None) is not None and getattr(w, draft_attr, None) is None:
+                setattr(w, draft_attr, lm_mixed.hot_w)
                 w.draft_lm_s = lm_mixed.hot_s
                 w.draft_row_ids = (
                     None if lm_mixed.is_exact_hot_order(w.draft_ids)
                     else lm_mixed.local_hot_indices(w.draft_ids)
                 )
-            if getattr(w, "reason_draft_ids", None) is not None and getattr(w, "reason_draft_lm_fp8", None) is None:
-                w.reason_draft_lm_fp8 = lm_mixed.hot_w
+            if getattr(w, "reason_draft_ids", None) is not None and getattr(w, reason_attr, None) is None:
+                setattr(w, reason_attr, lm_mixed.hot_w)
                 w.reason_draft_lm_s = lm_mixed.hot_s
                 w.reason_draft_row_ids = (
                     None if lm_mixed.is_exact_hot_order(w.reason_draft_ids)
@@ -867,8 +874,9 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 f"pinned host: {lm_mixed.cold_host_bytes / 1e6:.1f} MB"
                 if lm_mixed.cold_pinned else "GPU VRAM"
             )
-            print(f"[lm_head] mixed FP8/NVFP4 enabled "
-                  f"(hot={lm_mixed.n_hot} FP8, cold={lm_mixed.n_cold} NVFP4 [{cold_loc}]: "
+            hot_fmt = "INT8" if use_ampere else "FP8"
+            print(f"[lm_head] mixed {hot_fmt}/NVFP4 enabled "
+                  f"(hot={lm_mixed.n_hot} {hot_fmt}, cold={lm_mixed.n_cold} NVFP4 [{cold_loc}]: "
                   f"{lm_mixed.original_bytes / 1e6:.1f} MB -> {lm_mixed.resident_bytes / 1e6:.1f} MB VRAM, "
                   f"~{lm_mixed.saved_vram_bytes / 1e6:.1f} MB saved)", flush=True)
 
@@ -1231,6 +1239,28 @@ def _nvfp4_mlp(
     m = x.numel() // x.shape[-1]
     gate_nvfp4 = getattr(lw, "gate_nvfp4", None)
     down_nvfp4 = getattr(lw, "down_nvfp4", None)
+    if (
+        gate_nvfp4 is not None
+        and mode == "w4a16"
+        and x.is_cuda
+        and 1 <= m <= 16
+        and gate_nvfp4.shape[0] % 16 == 0
+        and gate_nvfp4.shape[1] % 64 == 0
+    ):
+        from sash.kernels import portable_nvfp4
+        down_needs_fwht = bool(down_nvfp4 is not None and down_nvfp4.hadamard_block == 16)
+        act = portable_nvfp4.portable_nvfp4_gate_up_silu(
+            x.reshape(m, -1),
+            gate_nvfp4,
+            lw.up_nvfp4,
+            apply_input_fwht16=(not input_already_fwht16),
+            apply_output_fwht16=down_needs_fwht,
+        )
+        if down_nvfp4 is not None:
+            return portable_nvfp4.portable_nvfp4_linear(
+                act, down_nvfp4, apply_hadamard=False,
+            ).reshape(*x.shape[:-1], down_nvfp4.shape[0])
+        return fp8w_bf16a_gemm(act.reshape(*x.shape[:-1], -1), lw.down_fp8, lw.down_s)
     if (
         gate_nvfp4 is not None
         and mode == "decode_w4a16"
@@ -1751,12 +1781,12 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
             return hidden_last, full
         tp_ctx.gather_vocab_half_bf16(half, 1, v_half)
         return hidden_last, None
-    if getattr(ex.w, "use_ampere_quant", False):
-        return hidden_last, int8w_bf16a_gemm(hidden_last, ex.w.lm_q8, ex.w.lm_s)  # [B, 1, VOCAB]
     if getattr(ex.w, "lm_mixed", None) is not None:
         if getattr(ex, "_prefill_hot_only", False):
             return hidden_last, ex.w.lm_mixed.forward_hot_only(hidden_last)  # [B, 1, VOCAB]
         return hidden_last, ex.w.lm_mixed.forward(hidden_last)  # [B, 1, VOCAB]
+    if getattr(ex.w, "use_ampere_quant", False):
+        return hidden_last, int8w_bf16a_gemm(hidden_last, ex.w.lm_q8, ex.w.lm_s)  # [B, 1, VOCAB]
     return hidden_last, fp8w_bf16a_gemm(hidden_last, ex.w.lm_fp8, ex.w.lm_s)  # [B, 1, VOCAB]
 
 # ── decode helpers ────────────────────────────────────────────────────────────
@@ -1868,7 +1898,7 @@ def decode_trunk_forward(x, w, ex, cos, sin):
             use_nvfp4
             and gate_nvfp4 is not None
             and gate_nvfp4.hadamard_block == 16
-            and nvfp4_dec_mode == "decode_w4a16"
+            and nvfp4_dec_mode in ("decode_w4a16", "w4a16")
             and gate_nvfp4.shape[0] % 16 == 0
             and gate_nvfp4.shape[1] % 64 == 0
         )
@@ -2393,10 +2423,10 @@ def _target_head(hidden, ex):
             return full
         tp_ctx.gather_vocab_half_bf16(half, rows, v_half)
         return half
-    if getattr(ex.w, "use_ampere_quant", False):
-        return int8w_bf16a_gemm(hidden, ex.w.lm_q8, ex.w.lm_s)
     if getattr(ex.w, "lm_mixed", None) is not None:
         return ex.w.lm_mixed.forward(hidden)
+    if getattr(ex.w, "use_ampere_quant", False):
+        return int8w_bf16a_gemm(hidden, ex.w.lm_q8, ex.w.lm_s)
     return fp8w_bf16a_gemm(hidden, ex.w.lm_fp8, ex.w.lm_s)
 
 

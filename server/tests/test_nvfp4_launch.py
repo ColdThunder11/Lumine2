@@ -20,7 +20,7 @@ from sash import config
 from sash.check_install import _run_native_nvfp4_smoke
 
 PRESET = {
-    "NVFP4_MODE": "native", "NVFP4_VRAM_BUDGET_GIB": "0",
+    "NVFP4_MODE": "auto", "NVFP4_VRAM_BUDGET_GIB": "0",
     "PINNED_EMBED_OFFLOAD": "1", "KV_CACHE_DTYPE": "fp8",
     "PREFILL_CHUNK": "512", "FUSED_FP8_DECODE": "1",
 }
@@ -31,17 +31,18 @@ CONTEXT_SETTINGS = ("MAX_LEN", "MTP_KV_LEN", "ACTION_WINDOW_FRAMES",
 class NVFP4ConfigTests(unittest.TestCase):
     def test_global_defaults_do_not_opt_into_a_vram_budget(self):
         self.assertEqual(config.get_float("NVFP4_VRAM_BUDGET_GIB", environ={}), 0)
-        self.assertEqual(config.get_str("NVFP4_MODE", environ={}), "native")
+        self.assertEqual(config.get_str("NVFP4_MODE", environ={}), "auto")
         self.assertEqual(config.get_int("PREFILL_CHUNK", environ={}), 2048)
         config.validate(PRESET)
 
     def test_mode_budget_and_prefill_validation(self):
-        for env in ({"NVFP4_MODE": "auto"}, {"NVFP4_VRAM_BUDGET_GIB": "-1"},
+        for env in ({"NVFP4_MODE": "bogus"}, {"NVFP4_VRAM_BUDGET_GIB": "-1"},
                     {"NVFP4_VRAM_BUDGET_GIB": "nan"}, {"NVFP4_VRAM_BUDGET_GIB": "inf"},
                     {"PREFILL_CHUNK": "0"}, {"PREFILL_CHUNK": "-1"}):
             with self.subTest(env=env), self.assertRaises(ValueError):
                 config.validate(env)
-        config.validate({"NVFP4_MODE": "reference", "NVFP4_VRAM_BUDGET_GIB": "8.5"})
+        for mode in ("auto", "native", "w4a16", "reference"):
+            config.validate({"NVFP4_MODE": mode, "NVFP4_VRAM_BUDGET_GIB": "8.5"})
 
 
 class NativeNVFP4SmokeTests(unittest.TestCase):

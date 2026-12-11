@@ -233,7 +233,12 @@ def _reference_linear(x: torch.Tensor, weight: NVFP4Weight, *, apply_hadamard: b
 
 def _nvfp4_linear_impl(x_bf16: torch.Tensor, weight: NVFP4Weight, *, mode: str, apply_hadamard: bool) -> torch.Tensor:
     m, k = _check_input(x_bf16, weight)
-    if mode in ("reference", "w4a16"):
+    if mode == "w4a16":
+        if x_bf16.is_cuda:
+            from . import portable_nvfp4
+            return portable_nvfp4.portable_nvfp4_linear(x_bf16, weight, apply_hadamard=apply_hadamard)
+        return _reference_linear(x_bf16, weight, apply_hadamard=apply_hadamard)
+    if mode == "reference":
         return _reference_linear(x_bf16, weight, apply_hadamard=apply_hadamard)
     if mode not in ("native", "decode_w4a16"):
         raise ValueError(f"Unknown NVFP4 mode {mode!r}; expected native, decode_w4a16, reference or w4a16")

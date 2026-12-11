@@ -82,13 +82,34 @@ class ArchProfileTests(unittest.TestCase):
         previous_fields.pop("supports_nvfp4")
         self.assertFalse(ap.ArchProfile(**previous_fields).supports_nvfp4)
 
+    def test_sm89_ada_capability_defaults(self):
+        prof = ap.resolve_arch_profile((8, 9), sm_count=128, kv_heads=4, env={})
+        self.assertEqual(prof.arch_name, "sm89")
+        self.assertTrue(prof.is_sm89)
+        self.assertFalse(prof.is_sm90)
+        self.assertFalse(prof.is_sm120)
+        self.assertFalse(prof.is_sm8x)
+        self.assertTrue(prof.supports_fp8_mm)
+        self.assertFalse(prof.supports_nvfp4)
+        self.assertFalse(prof.use_fast_accum)
+        self.assertEqual(prof.kv_backend_kind, "paged_fp8")
+        self.assertEqual(prof.draft_block_h, 256)
+        self.assertTrue(prof.draft_use_fp16)
+        self.assertTrue(prof.unified_decode_graph)
+        self.assertTrue(prof.vit_fp8_opt)
+        self.assertFalse(prof.fused_fp8_decode)
+        backend = make_kv_backend(prof, 16, 4, 256, torch.bfloat16)
+        self.assertIsInstance(backend, PagedFP8Backend)
+        self.assertFalse(backend.uses_sm120_prefill)
+
     def test_generic_capability_defaults(self):
-        for cap in ((8, 9), None):
+        for cap in ((10, 0), None):
             with self.subTest(cap=cap):
                 prof = ap.resolve_arch_profile(cap, sm_count=128, kv_heads=4, env={})
                 self.assertEqual(prof.arch_name, "generic")
                 self.assertFalse(prof.is_sm90)
                 self.assertFalse(prof.is_sm120)
+                self.assertFalse(prof.is_sm89)
                 self.assertFalse(prof.use_fast_accum)
                 self.assertEqual(prof.kv_backend_kind, "paged_fp8")
                 self.assertEqual(prof.vit_attn_mode, "fa_varlen")

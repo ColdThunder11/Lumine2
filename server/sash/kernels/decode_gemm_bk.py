@@ -493,7 +493,8 @@ def gdn_norm4_fp8_row(out4: torch.Tensor, z: torch.Tensor, normw: torch.Tensor, 
 
 
 def _fp8a_shape_cfg(n: int, k: int, device, default):
-    if get_arch_profile(device).is_sm120:
+    prof = get_arch_profile(device)
+    if prof.is_sm120 or prof.is_sm89:
         return _SM120_FP8A_SHAPE_CONFIGS.get((n, k), default)
     return _SM90_FP8A_SHAPE_CONFIGS.get((n, k), default)
 
@@ -555,7 +556,7 @@ def fp8w_bf16a_gemm(x, w_fp8, w_scale):
         f16a_cfg = None
         if _is_sm90_device(x.device):
             f16a_cfg = _SM90_SHAPE_CONFIGS.get((n, k))
-        elif get_arch_profile(x.device).is_sm120:
+        elif get_arch_profile(x.device).is_sm120 or get_arch_profile(x.device).is_sm89:
             f16a_cfg = _SM120_FP16A_SHAPE_CONFIGS.get((m, n, k))
         if f16a_cfg is not None:
             assert w_fp8.dtype == torch.float8_e4m3fn

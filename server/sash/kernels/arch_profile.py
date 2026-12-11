@@ -122,6 +122,10 @@ class ArchProfile:
         return (not self.is_rocm) and self.capability == (12, 0)
 
     @property
+    def is_sm89(self) -> bool:
+        return (not self.is_rocm) and self.capability == (8, 9)
+
+    @property
     def is_sm8x(self) -> bool:
         return (not self.is_rocm) and self.capability[0] == 8 and self.capability[1] < 9
 
@@ -139,13 +143,17 @@ def resolve_arch_profile(
     cap = capability if capability is not None else (0, 0)
     is_90 = (not is_rocm) and cap == (9, 0)
     is_120 = (not is_rocm) and cap == (12, 0)
+    is_89 = (not is_rocm) and cap == (8, 9)
     is_8x = (not is_rocm) and cap[0] == 8 and cap[1] < 9
 
     if is_rocm:
         arch_name = "rocm"
         fp8_mm = bool(supports_fp8_mm) if supports_fp8_mm is not None else False
     else:
-        arch_name = "sm90" if is_90 else ("sm120" if is_120 else ("sm8x" if is_8x else "generic"))
+        arch_name = (
+            "sm90" if is_90
+            else ("sm120" if is_120 else ("sm89" if is_89 else ("sm8x" if is_8x else "generic")))
+        )
         fp8_mm = bool(supports_fp8_mm) if supports_fp8_mm is not None else (cap >= (8, 9))
     tp_size = config.get_int("TP_SIZE", environ=env)
     if tp_size not in (1, 2):
@@ -169,12 +177,12 @@ def resolve_arch_profile(
         kv_backend_kind=kv_backend_kind,
         decode_nsplit=decode_nsplit,
         gdn_bv=8 if is_90 else 16,
-        draft_block_h=256 if (is_90 or is_120) else 128,
-        draft_use_fp16=(is_90 or is_120),
+        draft_block_h=256 if (is_90 or is_120 or is_89) else 128,
+        draft_use_fp16=(is_90 or is_120 or is_89),
         vit_attn_mode="sm90_split96_wgmma" if is_90 else "fa_varlen",
-        unified_decode_graph=config.get_bool("UNIFIED_DECODE_GRAPH", is_90 or tp_size == 2, environ=env),
+        unified_decode_graph=config.get_bool("UNIFIED_DECODE_GRAPH", is_90 or is_89 or tp_size == 2, environ=env),
         fused_fp8_decode=config.get_bool("FUSED_FP8_DECODE", is_90, environ=env),
-        vit_fp8_opt=config.get_bool("VIT_FP8_OPT", is_90, environ=env),
+        vit_fp8_opt=config.get_bool("VIT_FP8_OPT", is_90 or is_89, environ=env),
         tp_size=tp_size,
         is_rocm=is_rocm,
         supports_fp8_mm=fp8_mm,

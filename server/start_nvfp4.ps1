@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $defaults = @{
-    NVFP4_MODE = 'native'; NVFP4_VRAM_BUDGET_GIB = '0'
+    NVFP4_MODE = 'auto'; NVFP4_VRAM_BUDGET_GIB = '0'
     PINNED_EMBED_OFFLOAD = '1'; KV_CACHE_DTYPE = 'fp8'
     PREFILL_CHUNK = '512'
     FUSED_FP8_DECODE = '1'
