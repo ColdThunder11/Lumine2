@@ -390,7 +390,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt,
     current_system_prompt = system_prompt
     advisor_enabled = bool(advisor is not None and advisor.enabled)
     is_2d_game = str(getattr(args, "game_type", "3d") or "3d").strip().lower() == "2d"
-    ui_cursor_sync = False if is_2d_game else bool(getattr(args, "ui_cursor_sync", True))
+    ui_cursor_sync = False if is_2d_game else bool(getattr(args, "ui_cursor_sync", False))
     sync_cfg_fn = getattr(game, "ui_cursor_sync_settings", None)
     if callable(sync_cfg_fn):
         ui_move_timeout, ui_click_timeout, ui_click_wait_change = sync_cfg_fn()

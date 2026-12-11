@@ -237,7 +237,7 @@ Each game entry in `client/config.json` may declare `"game_type": "3d"` or `"2d"
 }
 ```
 
-- **`"3d"`**: Supports closed-loop UI cursor sync (`--ui-cursor-sync`), which activates only when the game is in a free-cursor 2D menu/map (zero added wait during 3D camera gameplay) and applies the 200 ms pre-click buffer in cloud mode.
+- **`"3d"`**: Supports closed-loop UI cursor sync (`--ui-cursor-sync`, off by default; recommended when UI mouse moves are infrequent), which activates only when the game is in a free-cursor 2D menu/map (zero added wait during 3D camera gameplay) and applies the 200 ms pre-click buffer in cloud mode.
 - **`"2d"`**: Forces `ui_cursor_sync = false` and disables the UI sync toggle in the Web Console so 2D games never incur unnecessary per-step sync delays.
 
 ### 8.2 Cloud Advisor (Anti-Stuck Guidance)

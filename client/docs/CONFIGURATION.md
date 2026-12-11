@@ -250,8 +250,8 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
     </tr>
     <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--ui-cursor-sync</code> / <code>--no-ui-cursor-sync</code></td>
-      <td valign="top" style="overflow-wrap: anywhere;">Enable/disable 2D UI closed-loop cursor sync for 3D games (always off for <code>game_type="2d"</code>)</td>
-      <td valign="top" style="overflow-wrap: anywhere;">From <code>config.json</code> (enabled)</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Enable/disable 2D UI closed-loop cursor sync for 3D games (recommended when UI mouse moves are infrequent; always off for <code>game_type="2d"</code>)</td>
+      <td valign="top" style="overflow-wrap: anywhere;">From <code>config.json</code> (disabled)</td>
     </tr>
     <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--web</code> / <code>--web-host</code> / <code>--web-port</code> / <code>--no-browser</code></td>

@@ -250,8 +250,8 @@
     </tr>
     <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--ui-cursor-sync</code> / <code>--no-ui-cursor-sync</code></td>
-      <td valign="top" style="overflow-wrap: anywhere;">开启或关闭 3D 游戏 2D 界面的 UI 光标闭环同步（<code>game_type="2d"</code> 时强制关闭）</td>
-      <td valign="top" style="overflow-wrap: anywhere;">读取 <code>config.json</code>（默认开启）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">开启或关闭 3D 游戏 2D 界面的 UI 光标闭环同步（UI 鼠标移动动作占比不多时推荐开启；<code>game_type="2d"</code> 时强制关闭）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">读取 <code>config.json</code>（默认关闭）</td>
     </tr>
     <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--web</code> / <code>--web-host</code> / <code>--web-port</code> / <code>--no-browser</code></td>

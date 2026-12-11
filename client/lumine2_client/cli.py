@@ -79,7 +79,8 @@ def parse_args(argv=None):
                              "overrides mouse_scale in config.json")
     parser.add_argument("--ui-cursor-sync", action=argparse.BooleanOptionalAction, default=None,
                         help="Wait for UI cursor moves/clicks to finish and capture a fresh frame "
-                             "before the next inference to prevent stale-cursor overshoot (default: enabled)")
+                             "before the next inference to prevent stale-cursor overshoot "
+                             "(default: disabled; recommended when UI mouse moves are infrequent)")
     parser.add_argument("--user-mouse-pause-ms", type=float, default=1000.0,
                         help="Pause agent for N ms after physical user mouse input (0 disables; default: %(default)s)")
     parser.add_argument("--execution-data-path", type=Path)

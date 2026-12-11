@@ -202,7 +202,7 @@ def apply_config(args, known_games):
     elif "ui_cursor_sync" in config:
         args.ui_cursor_sync = bool(config["ui_cursor_sync"])
     else:
-        args.ui_cursor_sync = True
+        args.ui_cursor_sync = False
     base_advisor = game_config.get("advisor", config.get("advisor"))
     args.advisor = AdvisorSettings.resolve(
         base_advisor,

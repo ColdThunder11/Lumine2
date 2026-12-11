@@ -1286,8 +1286,8 @@
             </div>
             <div class="field full">
               <label id="uiCursorSyncLabel" class="check-line">
-                <input id="uiCursorSyncCheck" type="checkbox" checked />
-                <span id="uiCursorSyncText">UI 鼠标闭环同步（推荐开启，等待光标移动生效后再截帧，避免点偏与来回震荡）</span>
+                <input id="uiCursorSyncCheck" type="checkbox" />
+                <span id="uiCursorSyncText">UI 鼠标闭环同步（UI 鼠标移动动作占比不多时推荐开启，等待光标移动生效后再截帧，避免点偏与来回震荡）</span>
               </label>
             </div>
             <div class="advisor-box">
@@ -1771,7 +1771,7 @@ function syncUiCursorSyncState() {
     if (textEl) textEl.textContent = "UI 鼠标闭环同步（当前为 2D 游戏，已禁用以避免操作延迟）";
   } else {
     check.disabled = active;
-    if (textEl) textEl.textContent = "UI 鼠标闭环同步（推荐开启，等待光标移动生效后再截帧，避免点偏与来回震荡）";
+    if (textEl) textEl.textContent = "UI 鼠标闭环同步（UI 鼠标移动动作占比不多时推荐开启，等待光标移动生效后再截帧，避免点偏与来回震荡）";
   }
   if (labelEl) labelEl.classList.toggle("is-disabled", is2d || active);
 }
@@ -1977,7 +1977,7 @@ function onGameSelected(pushTarget = true) {
       : (app.defaults.advisor_pause_while_waiting !== undefined ? Boolean(app.defaults.advisor_pause_while_waiting) : true);
     $("uiCursorSyncCheck").checked = g.ui_cursor_sync !== undefined
       ? Boolean(g.ui_cursor_sync)
-      : (app.defaults.ui_cursor_sync !== undefined ? Boolean(app.defaults.ui_cursor_sync) : true);
+      : (app.defaults.ui_cursor_sync !== undefined ? Boolean(app.defaults.ui_cursor_sync) : false);
     syncAdvisorControlsState();
   syncUiCursorSyncState();
     updateAdvancedSummary();
@@ -2913,14 +2913,14 @@ async function handleStart() {
     const rawAddr = ($("roverAddressInput").value || "").trim();
     if (rawAddr && rawAddr.toLowerCase() !== "auto") {
       if (inputMethod === "rover_usb") {
-        payload.platform_options = { rover: { serial_port: rawAddr } };
+        payload.platform_options = { ...(payload.platform_options || {}), rover: { serial_port: rawAddr } };
       } else {
         const parts = rawAddr.split(":");
         const roverOpt = { host: parts[0].trim() };
         if (parts.length === 2 && /^\d+$/.test(parts[1].trim())) {
           roverOpt.port = Number(parts[1].trim());
         }
-        payload.platform_options = { rover: roverOpt };
+        payload.platform_options = { ...(payload.platform_options || {}), rover: roverOpt };
       }
     }
   }

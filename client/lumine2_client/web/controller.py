@@ -254,7 +254,7 @@ class WebSessionController:
             "advisor_api_key": session_args.advisor.api_key or "",
             "advisor_reasoning_effort": session_args.advisor.reasoning_effort or "",
             "advisor_pause_while_waiting": bool(session_args.advisor.pause_while_waiting),
-            "ui_cursor_sync": bool(getattr(session_args, "ui_cursor_sync", True)),
+            "ui_cursor_sync": bool(getattr(session_args, "ui_cursor_sync", False)),
             "platform_options": opts,
             "rover_address": rover_address,
             "browser_cdp_url": str(browser_opts.get("cdp_url") or "http://127.0.0.1:9222"),
@@ -301,7 +301,7 @@ class WebSessionController:
         top_ui_cursor_sync = (
             bool(self.base_args.ui_cursor_sync)
             if getattr(self.base_args, "ui_cursor_sync", None) is not None
-            else bool(cfg.get("ui_cursor_sync", True))
+            else bool(cfg.get("ui_cursor_sync", False))
         )
         entries: list[dict[str, Any]] = []
         for game in known_games:
@@ -323,7 +323,7 @@ class WebSessionController:
                 else (
                     bool(self.base_args.ui_cursor_sync)
                     if getattr(self.base_args, "ui_cursor_sync", None) is not None
-                    else bool(gcfg.get("ui_cursor_sync", cfg.get("ui_cursor_sync", True)))
+                    else bool(gcfg.get("ui_cursor_sync", cfg.get("ui_cursor_sync", False)))
                 )
             )
             g_advisor = AdvisorSettings.resolve(
