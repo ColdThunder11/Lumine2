@@ -220,6 +220,7 @@ class RoverInputConfig:
     pid: int = DEFAULT_ROVER_PID
     timeout: float = 1.5
     keepalive_ms: int = 200
+    min_frame_interval_ms: float = 2.0
     verify_ping: bool = True
 
     def __post_init__(self) -> None:
@@ -233,6 +234,10 @@ class RoverInputConfig:
             raise ValueError(f"rover.timeout must be in (0, 30], got {self.timeout!r}")
         if self.keepalive_ms < 0 or self.keepalive_ms > 5000:
             raise ValueError(f"rover.keepalive_ms must be in 0..5000, got {self.keepalive_ms!r}")
+        if self.min_frame_interval_ms < 0 or self.min_frame_interval_ms > 50:
+            raise ValueError(
+                f"rover.min_frame_interval_ms must be in 0..50, got {self.min_frame_interval_ms!r}"
+            )
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "RoverInputConfig":
@@ -242,7 +247,8 @@ class RoverInputConfig:
             raise ValueError("platform_options.rover must be a JSON object")
         allowed = {
             "serial_port", "baudrate", "host", "port", "discovery_port",
-            "discovery_timeout", "vid", "pid", "timeout", "keepalive_ms", "verify_ping",
+            "discovery_timeout", "vid", "pid", "timeout", "keepalive_ms",
+            "min_frame_interval_ms", "verify_ping",
         }
         unknown = set(raw) - allowed
         if unknown:
@@ -273,6 +279,8 @@ class RoverInputConfig:
             kwargs["timeout"] = float(raw["timeout"])
         if "keepalive_ms" in raw and raw["keepalive_ms"] is not None:
             kwargs["keepalive_ms"] = int(raw["keepalive_ms"])
+        if "min_frame_interval_ms" in raw and raw["min_frame_interval_ms"] is not None:
+            kwargs["min_frame_interval_ms"] = float(raw["min_frame_interval_ms"])
         if "verify_ping" in raw and raw["verify_ping"] is not None:
             if not isinstance(raw["verify_ping"], bool):
                 raise ValueError("rover.verify_ping must be a boolean")
@@ -390,9 +398,22 @@ class _Win32SerialLink(RoverLink):
     GENERIC_WRITE = 0x40000000
     OPEN_EXISTING = 3
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    SETRTS = 3
+    CLRRTS = 4
     SETDTR = 5
     CLRDTR = 6
+    PURGE_TXABORT = 0x0001
+    PURGE_RXABORT = 0x0002
+    PURGE_TXCLEAR = 0x0004
     PURGE_RXCLEAR = 0x0008
+    PURGE_ALL = PURGE_TXABORT | PURGE_RXABORT | PURGE_TXCLEAR | PURGE_RXCLEAR
+    # Raw 8N1 binary DCB flags:
+    #   fBinary=1 (bit 0), fDtrControl=DTR_CONTROL_ENABLE (1 << 4),
+    #   fRtsControl=RTS_CONTROL_ENABLE (1 << 12).
+    # Explicitly clears fOutX, fInX, fOutxCtsFlow, fOutxDsrFlow, fDsrSensitivity,
+    # fNull, fParity, and fAbortOnError so binary frames containing 0x00/0x11/0x13
+    # can never stall usbser.sys TX/RX.
+    DCB_RAW_8N1_FBITS = 0x00000001 | (1 << 4) | (1 << 12)
 
     class _COMMTIMEOUTS(ctypes.Structure):
         _fields_ = [
@@ -453,36 +474,66 @@ class _Win32SerialLink(RoverLink):
         self._k32.EscapeCommFunction.restype = wintypes.BOOL
         self._k32.PurgeComm.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         self._k32.PurgeComm.restype = wintypes.BOOL
+        self._k32.ClearCommError.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        self._k32.ClearCommError.restype = wintypes.BOOL
 
         dev_path = port if port.startswith("\\\\.\\") else f"\\\\.\\{port}"
-        handle = self._k32.CreateFileW(
-            dev_path,
-            self.GENERIC_READ | self.GENERIC_WRITE,
-            0,
-            None,
-            self.OPEN_EXISTING,
-            0,
-            None,
-        )
-        if not handle or handle == self.INVALID_HANDLE_VALUE:
-            raise ctypes.WinError(ctypes.get_last_error())
+        handle = None
+        last_err = 0
+        # Retry briefly on ERROR_ACCESS_DENIED (5) / ERROR_GEN_FAILURE (31) which usbser.sys
+        # can transiently return right after auto-discovery closes the same COM port.
+        for attempt in range(4):
+            handle = self._k32.CreateFileW(
+                dev_path,
+                self.GENERIC_READ | self.GENERIC_WRITE,
+                0,
+                None,
+                self.OPEN_EXISTING,
+                0,
+                None,
+            )
+            if handle and handle != self.INVALID_HANDLE_VALUE:
+                break
+            last_err = ctypes.get_last_error()
+            if last_err not in (5, 31) or attempt == 3:
+                raise ctypes.WinError(last_err)
+            time.sleep(0.05)
         self._handle = handle
         self._timeout = float(timeout)
         try:
             dcb = self._DCB()
             dcb.DCBlength = ctypes.sizeof(self._DCB)
-            if self._k32.GetCommState(self._handle, ctypes.byref(dcb)):
-                dcb.BaudRate = int(baudrate)
-                dcb.ByteSize = 8
-                dcb.Parity = 0
-                dcb.StopBits = 0
-                self._k32.SetCommState(self._handle, ctypes.byref(dcb))
+            if not self._k32.GetCommState(self._handle, ctypes.byref(dcb)):
+                dcb = self._DCB(DCBlength=ctypes.sizeof(self._DCB))
+            dcb.BaudRate = int(baudrate)
+            dcb.fBits = self.DCB_RAW_8N1_FBITS
+            dcb.ByteSize = 8
+            dcb.Parity = 0
+            dcb.StopBits = 0
+            dcb.XonLim = 2048
+            dcb.XoffLim = 512
+            dcb.XonChar = b"\x11"
+            dcb.XoffChar = b"\x13"
+            if not self._k32.SetCommState(self._handle, ctypes.byref(dcb)):
+                raise ctypes.WinError(ctypes.get_last_error())
             self._apply_timeout(timeout)
             self._k32.EscapeCommFunction(self._handle, self.SETDTR)
-            self._k32.PurgeComm(self._handle, self.PURGE_RXCLEAR)
+            self._k32.EscapeCommFunction(self._handle, self.SETRTS)
+            self._clear_comm_errors()
+            self._k32.PurgeComm(self._handle, self.PURGE_ALL)
         except Exception:
             self.close()
             raise
+
+    def _clear_comm_errors(self) -> None:
+        from ctypes import wintypes
+
+        if getattr(self, "_handle", None):
+            errs = wintypes.DWORD(0)
+            try:
+                self._k32.ClearCommError(self._handle, ctypes.byref(errs), None)
+            except Exception:
+                pass
 
     def _apply_timeout(self, timeout: float) -> None:
         ms = max(10, int(timeout * 1000))
@@ -500,8 +551,11 @@ class _Win32SerialLink(RoverLink):
 
         written = wintypes.DWORD(0)
         if not self._k32.WriteFile(self._handle, data, len(data), ctypes.byref(written), None):
-            raise ctypes.WinError(ctypes.get_last_error())
+            err = ctypes.get_last_error()
+            self._clear_comm_errors()
+            raise ctypes.WinError(err)
         if written.value != len(data):
+            self._clear_comm_errors()
             raise OSError(f"Short serial write ({written.value}/{len(data)} bytes)")
 
     def read_exact(self, n: int, *, timeout: float | None = None) -> bytes:
@@ -517,7 +571,9 @@ class _Win32SerialLink(RoverLink):
                 chunk = (ctypes.c_char * need)()
                 got = wintypes.DWORD(0)
                 if not self._k32.ReadFile(self._handle, chunk, need, ctypes.byref(got), None):
-                    raise ctypes.WinError(ctypes.get_last_error())
+                    err = ctypes.get_last_error()
+                    self._clear_comm_errors()
+                    raise ctypes.WinError(err)
                 if got.value > 0:
                     buf.extend(bytes(chunk[: got.value]))
                     continue
@@ -532,6 +588,7 @@ class _Win32SerialLink(RoverLink):
         if getattr(self, "_handle", None):
             try:
                 self._k32.EscapeCommFunction(self._handle, self.CLRDTR)
+                self._k32.EscapeCommFunction(self._handle, self.CLRRTS)
             except Exception:
                 pass
             try:
@@ -901,6 +958,7 @@ class RoverInputActuator(InputActuator):
 
         self._lock = threading.Lock()
         self._link: RoverLink | None = link
+        self._external_link = link is not None
         self._connected_address: str | None = None
         self._connected_vid: int | None = None
         self._connected_pid: int | None = None
@@ -908,6 +966,7 @@ class RoverInputActuator(InputActuator):
         self._pressed_keys: set[str] = set()
         self._pressed_buttons: set[str] = set()
         self._last_tx_monotonic = 0.0
+        self._last_hid_tx_monotonic = 0.0
         self._stop_keepalive = threading.Event()
         self._keepalive_thread: threading.Thread | None = None
         # Adaptive closed-loop UI cursor gain (screen pixels per USB HID mickey).
@@ -930,6 +989,17 @@ class RoverInputActuator(InputActuator):
         val = self._seq
         self._seq = (self._seq + 1) & 0xFF
         return val
+
+    def _invalidate_link_locked(self) -> None:
+        link = self._link
+        self._link = None
+        self._connected_address = None
+        self._last_hid_tx_monotonic = 0.0
+        if link is not None and not self._external_link:
+            try:
+                link.close()
+            except Exception:
+                pass
 
     def _resolve_and_open_locked(self) -> RoverLink:
         if self._link is not None:
@@ -956,7 +1026,33 @@ class RoverInputActuator(InputActuator):
             else:
                 self._connected_vid = cfg.vid
                 self._connected_pid = cfg.pid
-            link = self._serial_opener(port, baudrate=cfg.baudrate, timeout=cfg.timeout)
+            try:
+                link = self._serial_opener(port, baudrate=cfg.baudrate, timeout=cfg.timeout)
+            except OSError as open_exc:
+                # If a remembered COM port disappeared after replugging (e.g. COM8 -> COM9),
+                # fall back to VID/PID auto-discovery before failing.
+                if cfg.serial_port and getattr(open_exc, "winerror", None) in (2, 3, 1167):
+                    devices = self._usb_discover_fn(
+                        vid=cfg.vid,
+                        pid=cfg.pid,
+                        verify_ping=cfg.verify_ping,
+                        timeout=min(cfg.timeout, 1.0),
+                    )
+                    if devices and devices[0].serial_port and devices[0].serial_port.upper() != port.upper():
+                        fallback_port = devices[0].serial_port
+                        print(
+                            f"[RoverInput] Configured serial port {port} is unavailable; "
+                            f"switching to auto-detected {fallback_port}.",
+                            flush=True,
+                        )
+                        port = fallback_port
+                        self._connected_vid = devices[0].vid or cfg.vid
+                        self._connected_pid = devices[0].pid or cfg.pid
+                        link = self._serial_opener(port, baudrate=cfg.baudrate, timeout=cfg.timeout)
+                    else:
+                        raise
+                else:
+                    raise
             try:
                 if cfg.verify_ping:
                     rtt_ms, status = ping_rover_link(link, seq=self._next_seq_locked(), timeout=cfg.timeout)
@@ -1043,9 +1139,12 @@ class RoverInputActuator(InputActuator):
                             buttons=self._button_mask_locked(),
                         )
                         self._link.write(frame)
-                        self._last_tx_monotonic = time.monotonic()
-                    except Exception:
-                        pass
+                        now_mono = time.monotonic()
+                        self._last_tx_monotonic = now_mono
+                        self._last_hid_tx_monotonic = now_mono
+                    except Exception as exc:
+                        print(f"[RoverInput] Keepalive write failed ({exc}); marking link for reconnect.", flush=True)
+                        self._invalidate_link_locked()
 
         self._keepalive_thread = threading.Thread(
             target=_loop, name=f"rover-keepalive-{self.mode}", daemon=True,
@@ -1058,10 +1157,39 @@ class RoverInputActuator(InputActuator):
             self._resolve_and_open_locked()
             return self._connected_address or self.mode
 
-    def _send_locked(self, frame: bytes) -> bool:
+    def reconnect(self) -> str:
+        """Close any stale link and establish a fresh RoverInput connection."""
+        with self._lock:
+            self._pressed_keys.clear()
+            self._pressed_buttons.clear()
+            self._invalidate_link_locked()
+            self._resolve_and_open_locked()
+            return self._connected_address or self.mode
+
+    def _pace_hid_frame_locked(self) -> None:
+        min_gap_s = self.config.min_frame_interval_ms / 1000.0
+        if min_gap_s <= 0 or self._external_link or self._last_hid_tx_monotonic <= 0:
+            return
+        remaining = min_gap_s - (time.monotonic() - self._last_hid_tx_monotonic)
+        if remaining > 0:
+            time.sleep(remaining)
+
+    def _send_locked(self, frame: bytes, *, allow_reconnect: bool = True) -> bool:
         link = self._resolve_and_open_locked()
-        link.write(frame)
-        self._last_tx_monotonic = time.monotonic()
+        self._pace_hid_frame_locked()
+        try:
+            link.write(frame)
+        except (OSError, TimeoutError, ConnectionError) as exc:
+            if not allow_reconnect or self._external_link:
+                self._invalidate_link_locked()
+                raise
+            print(f"[RoverInput] Link write failed ({exc}); reconnecting once...", flush=True)
+            self._invalidate_link_locked()
+            link = self._resolve_and_open_locked()
+            link.write(frame)
+        now_mono = time.monotonic()
+        self._last_tx_monotonic = now_mono
+        self._last_hid_tx_monotonic = now_mono
         return True
 
     def _button_mask_locked(self) -> int:
@@ -1241,8 +1369,12 @@ class RoverInputActuator(InputActuator):
                 # Avoid spamming 50 Hz CMD_RELEASE_ALL packets while idle/paused.
                 return True
             try:
-                self._send_locked(pack_rover_frame(CMD_RELEASE_ALL, seq=self._next_seq_locked()))
+                self._send_locked(
+                    pack_rover_frame(CMD_RELEASE_ALL, seq=self._next_seq_locked()),
+                    allow_reconnect=False,
+                )
             except Exception:
+                self._invalidate_link_locked()
                 return False
             return True
 

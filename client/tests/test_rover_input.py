@@ -30,6 +30,7 @@ from lumine2_client.env.rover_input import (
     RoverInputActuator,
     RoverInputConfig,
     RoverLink,
+    _Win32SerialLink,
     discover_rover_network,
     discover_rover_usb,
     encode_rover_keys,
@@ -413,6 +414,75 @@ class RoverActuatorAndIntegrationTests(unittest.TestCase):
                 self.assertEqual(res_all["devices"][1]["address"], "192.168.1.200:9000")
         finally:
             controller.shutdown()
+
+    def test_win32_serial_dcb_flags_disable_flow_control_and_null_stripping(self):
+        fbits = _Win32SerialLink.DCB_RAW_8N1_FBITS
+        # fBinary=1 (bit 0), DTR_CONTROL_ENABLE (bits 4..5 == 1), RTS_CONTROL_ENABLE (bits 12..13 == 1).
+        self.assertEqual(fbits & 0x1, 1)
+        self.assertEqual((fbits >> 4) & 0x3, 1)
+        self.assertEqual((fbits >> 12) & 0x3, 1)
+        # fParity(1), fOutxCtsFlow(2), fOutxDsrFlow(3), fDsrSensitivity(6),
+        # fOutX(8), fInX(9), fErrorChar(10), fNull(11), fAbortOnError(14) must all be 0.
+        for bit in (1, 2, 3, 6, 8, 9, 10, 11, 14):
+            self.assertEqual((fbits >> bit) & 0x1, 0, f"DCB bit {bit} must be cleared for raw binary CDC")
+
+    def test_actuator_auto_reconnects_on_transient_write_failure_and_stale_port_fallback(self):
+        class _FlakyLink(_FakeRoverLink):
+            def __init__(self, fail_after_ping: bool = False) -> None:
+                super().__init__(respond_ping=True, status=0)
+                self._fail_after_ping = fail_after_ping
+
+            def write(self, data: bytes) -> None:
+                if self._fail_after_ping and data[2] != CMD_PING:
+                    raise OSError("Simulated USB CDC disconnect")
+                super().write(data)
+
+        links: list[_FlakyLink] = []
+
+        def opener(port: str, **_):
+            if port == "COM20":
+                err = FileNotFoundError(2, "The system cannot find the file specified")
+                err.winerror = 2
+                raise err
+            link = _FlakyLink(fail_after_ping=(len(links) == 0))
+            links.append(link)
+            return link
+
+        actuator = RoverInputActuator(
+            "usb",
+            RoverInputConfig(serial_port="COM20", keepalive_ms=0, min_frame_interval_ms=0, verify_ping=True),
+            usb_discover_fn=lambda **_: [DiscoveredRoverDevice(mode="usb", address="COM21", serial_port="COM21")],
+            serial_opener=opener,
+        )
+        try:
+            # Stale configured COM20 falls back cleanly to auto-detected COM21.
+            self.assertEqual(actuator.connect(), "COM21")
+            self.assertEqual(len(links), 1)
+            # First key write fails on links[0] -> invalidates links[0], reconnects links[1], succeeds.
+            self.assertTrue(actuator.set_key("w", True))
+            self.assertEqual(len(links), 2)
+            self.assertTrue(links[0].closed)
+            self.assertIn(CMD_KEY_STATE, [p[2] for p in links[1].sent])
+
+            # Broken link during release_all invalidates the link instead of staying wedged.
+            links[1]._fail_after_ping = True
+            self.assertFalse(actuator.release_all({"w"}))
+            self.assertIsNone(actuator._link)
+        finally:
+            actuator.close()
+
+    def test_windows_backend_recover_from_error_only_reconnects_rover_input_errors(self):
+        win_usb = WindowsPlatformBackend(
+            BackendConfig(platform="windows", input_method="rover_usb", capture_method="window")
+        )
+        reconnected = []
+        win_usb.actuator.reconnect = lambda: (reconnected.append(True) or "COM8")
+        self.assertTrue(win_usb.recover_from_error(OSError("WriteFile failed"), None, None))
+        self.assertEqual(len(reconnected), 1)
+        self.assertTrue(win_usb.recover_from_error(RuntimeError("Input mouse movement failed"), None, None))
+        self.assertEqual(len(reconnected), 2)
+        self.assertFalse(win_usb.recover_from_error(RuntimeError("The selected game window has closed"), None, None))
+        self.assertEqual(len(reconnected), 2)
 
 
 if __name__ == "__main__":

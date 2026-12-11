@@ -859,6 +859,31 @@ class WindowsPlatformBackend(PlatformBackend):
             mapper.reset_tracking()
         self.initialize_cursor_position(target, mapper, env._inputs, env=env)
 
+    def recover_from_error(self, exc: BaseException, target: TargetInfo | None, env: Any) -> bool:
+        """Reconnect RoverInput hardware links after transient USB CDC or LAN TCP dropouts."""
+        if self.config.input_method not in ROVER_INPUT_METHODS:
+            return False
+        if isinstance(exc, (OSError, TimeoutError, ConnectionError)):
+            recoverable = True
+        elif isinstance(exc, RuntimeError):
+            msg = str(exc).lower()
+            recoverable = ("roverinput" in msg) or ("serial" in msg) or msg.startswith("input ")
+        else:
+            recoverable = False
+        if not recoverable:
+            return False
+        reconnect = getattr(self.actuator, "reconnect", None)
+        if not callable(reconnect):
+            return False
+        reconnect()
+        guard = getattr(env, "input_guard", None) if env is not None else None
+        if guard is not None and hasattr(guard, "add_ignored_vid_pid"):
+            cvid = getattr(self.actuator, "connected_vid", None)
+            cpid = getattr(self.actuator, "connected_pid", None)
+            if cvid is not None and cpid is not None:
+                guard.add_ignored_vid_pid(cvid, cpid)
+        return True
+
     def continuity_focus_token(self, target: TargetInfo | None) -> Any:
         import win32gui
 
