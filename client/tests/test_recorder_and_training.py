@@ -475,7 +475,7 @@ class TestTrainingPipeline(unittest.TestCase):
             summary = pack_upload_bundle.pack_bundle(prep, bundle_zip)
             self.assertTrue(summary["ok"])
             self.assertEqual(summary["unique_frames_verified"], 2)
-            self.assertEqual(summary["embedded_code_files"], 6)
+            self.assertEqual(summary["embedded_code_files"], len(pack_upload_bundle._EMBEDDED_CODE_FILES))
 
             # Extract into a brand-new simulated Linux/Colab directory and verify path resolution
             extracted = root / "colab_ssd"
@@ -625,8 +625,8 @@ class TestTrainingPipeline(unittest.TestCase):
             (10, 12, 1.25),  # action-only turn
         ])
 
-        # Selective gradient checkpointing layer selection & VRAM auto-resolution.
-        self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=96.0), 0.625)
+        # Selective gradient checkpointing layer selection & VRAM auto-resolution (80G+ focus).
+        self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=96.0), 0.65)
         self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=80.0), 0.75)
         self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=48.0), 1.0)
         self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=24.0), 1.0)
@@ -635,6 +635,312 @@ class TestTrainingPipeline(unittest.TestCase):
         self.assertEqual(train_lora.select_checkpointed_layer_indices(32, 0.25), {0, 4, 8, 12, 16, 20, 24, 28})
         self.assertEqual(train_lora.select_checkpointed_layer_indices(32, 0.0), set())
         self.assertEqual(len(train_lora.select_checkpointed_layer_indices(32, 1.0)), 32)
+
+    def test_train_lora_mtp_cli_and_bundle_inclusion(self):
+        args = train_lora.parse_args([
+            "--base-model", "LumineResearch/Lumine2",
+            "--train-file", "train.jsonl",
+            "--output-dir", "out_lora",
+            "--train-mtp",
+            "--mtp-lr", "4e-5",
+            "--mtp-hops", "3",
+            "--mtp-kl-weight", "0.85",
+        ])
+        self.assertTrue(args.train_mtp)
+        self.assertAlmostEqual(args.mtp_lr, 4e-5)
+        self.assertEqual(args.mtp_hops, 3)
+        self.assertAlmostEqual(args.mtp_kl_weight, 0.85)
+        self.assertIn("training/mtp_align.py", pack_upload_bundle._EMBEDDED_CODE_FILES)
+
+    def test_mtp_align_forward_3hop_distillation_and_merge_override(self):
+        try:
+            import torch
+            import torch.nn as nn
+            import torch.nn.functional as F
+            from safetensors import safe_open
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("torch/safetensors not installed in this environment")
+
+        import mtp_align
+
+        torch.manual_seed(123)
+        hidden, inter, qh, kvh, hd, vocab = 64, 128, 4, 2, 16, 96
+        mtp = mtp_align.Qwen3_5MTPModule(
+            hidden_size=hidden,
+            intermediate_size=inter,
+            num_attention_heads=qh,
+            num_key_value_heads=kvh,
+            head_dim=hd,
+            partial_rotary_factor=0.25,
+            rms_norm_eps=1e-6,
+        )
+        exported = mtp.export_state_dict_bf16()
+        self.assertEqual(tuple(sorted(exported.keys())), mtp_align.MTP_TENSOR_KEYS)
+
+        # Verify 3-hop alignment loss produces finite gradients on all 15 MTP tensors,
+        # leaves trunk tensors untouched, and reduces loss over optimization steps.
+        seq_len = 24
+        embed = nn.Embedding(vocab, hidden)
+        lm_head = nn.Linear(hidden, vocab, bias=False)
+        for p in (*embed.parameters(), *lm_head.parameters()):
+            p.requires_grad_(False)
+
+        input_ids = torch.randint(0, vocab, (1, seq_len), dtype=torch.long)
+        trunk_hidden = torch.randn(1, seq_len, hidden, requires_grad=True)
+        # Supervised assistant spans: thought span [8..13] (2-hop, T=0.75) and action span [17..22] (3-hop, T=1.0).
+        pred_indices = torch.tensor([8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22], dtype=torch.long)
+        target_labels = input_ids[0, pred_indices + 1]
+        target_weights = torch.full((pred_indices.numel(),), 1.25, dtype=torch.float32)
+        target_is_thought = torch.tensor([True] * 6 + [False] * 6, dtype=torch.bool)
+        trunk_logits_sup = lm_head(trunk_hidden[0, pred_indices]).detach().requires_grad_(True)
+
+        opt = torch.optim.AdamW(mtp.parameters(), lr=3e-3)
+        losses = []
+        for step_i in range(4):
+            opt.zero_grad(set_to_none=True)
+            loss, metrics = mtp_align.compute_mtp_alignment_loss(
+                mtp,
+                lm_head,
+                embed,
+                input_ids=input_ids,
+                trunk_hidden=trunk_hidden,
+                trunk_logits_sup=trunk_logits_sup,
+                pred_indices=pred_indices,
+                target_labels=target_labels,
+                target_weights=target_weights,
+                is_thought_mask=target_is_thought,
+                mtp_hops=3,
+                mtp_reasoning_hops=2,
+                mtp_action_temp=1.0,
+                mtp_reasoning_temp=0.75,
+                kl_weight=0.8,
+                kl_chunk_size=4,
+            )
+            self.assertTrue(torch.isfinite(loss).item())
+            self.assertIn("hop1_top1", metrics)
+            self.assertIn("hop2_top1", metrics)
+            self.assertIn("hop3_top1", metrics)
+            loss.backward()
+            if step_i == 0:
+                self.assertIsNone(trunk_hidden.grad)
+                self.assertIsNone(trunk_logits_sup.grad)
+                for name, p in mtp.named_parameters():
+                    self.assertIsNotNone(p.grad, f"Missing gradient on mtp.{name}")
+                    self.assertTrue(torch.isfinite(p.grad).all(), f"Non-finite gradient on mtp.{name}")
+            opt.step()
+            losses.append(float(loss.detach()))
+        self.assertLess(losses[-1], losses[0], f"Expected MTP loss to decrease: {losses}")
+
+        # Verify merge_lora overrides stale base mtp.* with aligned adapter mtp_weights.safetensors
+        # (both single-adapter and weighted multi-adapter).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "base"
+            out_dir = root / "merged"
+            ad1 = root / "adapter1"
+            ad2 = root / "adapter2"
+            for d in (base_dir, out_dir, ad1, ad2):
+                d.mkdir(parents=True, exist_ok=True)
+
+            base_mtp = {k: torch.zeros_like(v) for k, v in exported.items()}
+            save_file({"trunk.weight": torch.ones(4, 4, dtype=torch.bfloat16), **base_mtp}, str(base_dir / "model-00001-of-00001.safetensors"))
+            save_file({"trunk.weight": torch.ones(4, 4, dtype=torch.bfloat16)}, str(out_dir / "model-00001-of-00001.safetensors"))
+            (out_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {"total_size": 32}, "weight_map": {"trunk.weight": "model-00001-of-00001.safetensors"}}),
+                encoding="utf-8",
+            )
+            mtp_a1 = {k: torch.full_like(v, 2.0) for k, v in exported.items()}
+            mtp_a2 = {k: torch.full_like(v, 6.0) for k, v in exported.items()}
+            save_file(mtp_a1, str(ad1 / mtp_align.MTP_WEIGHTS_FILENAME))
+            save_file(mtp_a2, str(ad2 / mtp_align.MTP_WEIGHTS_FILENAME))
+
+            # Weighted average: 0.75 * 2.0 + 0.25 * 6.0 = 3.0
+            combined = merge_lora.load_aligned_mtp_tensors([(str(ad1), 0.75), (str(ad2), 0.25)])
+            self.assertEqual(set(combined.keys()), set(mtp_align.MTP_TENSOR_KEYS))
+            self.assertTrue(torch.allclose(combined["mtp.fc.weight"].float(), torch.full_like(exported["mtp.fc.weight"], 3.0).float()))
+
+            preserved = merge_lora.preserve_extra_base_assets(base_dir, out_dir, override_tensors=combined)
+            self.assertEqual(tuple(preserved), mtp_align.MTP_TENSOR_KEYS)
+            with safe_open(str(out_dir / "model-extra-preserved.safetensors"), framework="pt", device="cpu") as f:
+                saved_fc = f.get_tensor("mtp.fc.weight")
+                self.assertTrue(torch.allclose(saved_fc.float(), torch.full_like(saved_fc, 3.0).float()))
+            idx_after = json.loads((out_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+            self.assertEqual(idx_after["weight_map"]["mtp.fc.weight"], "model-extra-preserved.safetensors")
+
+            # Verify attenuated single-adapter weight (<1.0) interpolates against base_dir mtp.* tensors!
+            base_mtp_ones = {k: torch.full_like(v, 10.0) for k, v in exported.items()}
+            save_file(
+                {"trunk.weight": torch.ones(4, 4, dtype=torch.bfloat16), **base_mtp_ones},
+                str(base_dir / "model-00001-of-00001.safetensors"),
+            )
+            # 0.25 * 2.0 (ad1) + 0.75 * 10.0 (base) = 8.0
+            interp_single = merge_lora.load_aligned_mtp_tensors([(str(ad1), 0.25)], base_dir=base_dir)
+            self.assertTrue(
+                torch.allclose(
+                    interp_single["mtp.fc.weight"].float(),
+                    torch.full_like(exported["mtp.fc.weight"], 8.0).float(),
+                )
+            )
+
+    def test_sawtooth_context_burn_in_packing_budget_trim_and_token_norm(self):
+        import ast
+
+        act = format_action_string(12, 0, 0, [["W"]] * 6)
+        # Episode of 20 steps: thoughts at s0 and s11; actions everywhere else.
+        ep = []
+        for i in range(20):
+            ep.append({
+                "step": i,
+                "ts": 100.0 + i * 0.2,
+                "frame_abs": f"/frames/{i:06d}.jpg",
+                "instruction": "推进游戏主线剧情",
+                "action_text": act,
+                "thought": (f"第{i}步关键路线规划" if i in (0, 11) else ""),
+                "game": "arknights_endfield_cn",
+                "session_id": "sess_saw",
+                "source": "human",
+            })
+
+        # 1) prepare_dataset.build_sft_samples matches SASH ReasoningHistory sawtooth compaction & <history_rounds>=15
+        samples = prepare_dataset.build_sft_samples(
+            [ep],
+            action_window_frames=8,
+            reasoning_history_rounds=6,
+            prompt_history_rounds=15,
+            sawtooth_context=True,
+        )
+        self.assertEqual(len(samples), 20)
+        self.assertIn("最多 15 轮曾触发思考的历史记录", samples[0]["system_prompt"])
+        # At s11 (thought turn): history has protected [s0] + sliding continuous actions [s4..s10] (7 frames -> 8 with s11)
+        self.assertEqual(
+            [h["frame_path"] for h in samples[11]["history"]],
+            ["/frames/000000.jpg"] + [f"/frames/{j:06d}.jpg" for j in range(4, 11)],
+        )
+        # At s12 (immediately AFTER thought s11): SASH sawtooth clears s1..s10, leaving ONLY protected thoughts [s0, s11]!
+        self.assertEqual(
+            [h["frame_path"] for h in samples[12]["history"]],
+            ["/frames/000000.jpg", "/frames/000011.jpg"],
+        )
+        # At s14: protected thoughts [s0, s11] + new continuous segment [s12, s13]
+        self.assertEqual(
+            [h["frame_path"] for h in samples[14]["history"]],
+            ["/frames/000000.jpg", "/frames/000011.jpg", "/frames/000012.jpg", "/frames/000013.jpg"],
+        )
+
+        # 2) Even if fed legacy non-sawtooth samples (with <history_rounds>=6), train_lora.pack_episode_rows
+        #    reconstructs exact sawtooth segments, prepends continuous burn-in frames, and rewrites prompt rounds -> 15!
+        legacy_samples = prepare_dataset.build_sft_samples(
+            [ep],
+            action_window_frames=6,
+            reasoning_history_rounds=6,
+            prompt_history_rounds=6,
+            sawtooth_context=False,
+        )
+        self.assertIn("最多 6 轮曾触发思考的历史记录", legacy_samples[0]["system_prompt"])
+
+        packed = train_lora.pack_episode_rows(
+            legacy_samples,
+            pack_turns=4,
+            sawtooth_context=True,
+            context_prefix_frames=4,
+            min_prefix_frames=None,
+            reasoning_history_rounds=6,
+            align_prompt_history_rounds=15,
+            seed=42,
+        )
+        # Segments:
+        # - Seg A [s0]: 1 chunk (s0, sup=1)
+        # - Seg B [s1..s11] (11 turns): 3 chunks -> [s1..s4] (sup=4, burn=0), [s5..s8] (sup=4, burn=4: s1..s4), [s9..s11] (sup=3, burn=4: s5..s8)
+        # - Seg C [s12..s19] (8 turns): 2 chunks -> [s12..s15] (sup=4, burn=0), [s16..s19] (sup=4, burn=4: s12..s15)
+        self.assertEqual(len(packed), 6)
+        self.assertEqual(sum(r["supervise_turns"] for r in packed), 20)
+        self.assertIn("最多 15 轮曾触发思考的历史记录", packed[0]["system_prompt"])
+
+        # Mid-segment chunk [s5..s8] MUST carry 4 continuous burn-in frames [s1..s4] after thought [s0] (zero blind gap!)
+        chunk_b2 = packed[2]
+        self.assertEqual(chunk_b2["current_frame"], "/frames/000008.jpg")
+        self.assertEqual(chunk_b2["supervise_turns"], 4)
+        self.assertEqual(chunk_b2["burn_in_turns"], 4)
+        self.assertEqual(
+            [h["frame_path"] for h in chunk_b2["history"]],
+            ["/frames/000000.jpg"] + [f"/frames/{j:06d}.jpg" for j in range(1, 8)],
+        )
+
+        # Post-compaction chunk [s12..s15] MUST NOT leak s1..s10; sees only thoughts [s0, s11] + [s12..s14]
+        chunk_c1 = packed[4]
+        self.assertEqual(chunk_c1["current_frame"], "/frames/000015.jpg")
+        self.assertEqual(chunk_c1["supervise_turns"], 4)
+        self.assertEqual(chunk_c1["burn_in_turns"], 0)
+        self.assertEqual(
+            [h["frame_path"] for h in chunk_c1["history"]],
+            ["/frames/000000.jpg", "/frames/000011.jpg", "/frames/000012.jpg", "/frames/000013.jpg", "/frames/000014.jpg"],
+        )
+
+        # Variable-window sampling varies burn-in length across seeds while keeping total packed count & supervised turns invariant.
+        packed_var1 = train_lora.pack_episode_rows(
+            legacy_samples, pack_turns=4, sawtooth_context=True,
+            context_prefix_frames=6, min_prefix_frames=2, seed=7,
+        )
+        packed_var2 = train_lora.pack_episode_rows(
+            legacy_samples, pack_turns=4, sawtooth_context=True,
+            context_prefix_frames=6, min_prefix_frames=2, seed=99,
+        )
+        self.assertEqual(len(packed_var1), len(packed))
+        self.assertEqual(len(packed_var2), len(packed))
+        self.assertEqual(sum(r["supervise_turns"] for r in packed_var1), 20)
+        for r in packed_var1:
+            if r["burn_in_turns"] > 0:
+                self.assertGreaterEqual(r["burn_in_turns"], 2)
+                self.assertLessEqual(r["burn_in_turns"], 6)
+
+        # 3) trim_history_to_budget protects newest 2 plan thoughts first, then slides oldest burn-in actions,
+        #    and leaves supervised turns untouched until prefix is empty.
+        hist_budget = [
+            {"frame_path": "t0", "assistant": "<|thought_start|>old0<|thought_end|>", "has_thought": True},
+            {"frame_path": "t1", "assistant": "<|thought_start|>old1<|thought_end|>", "has_thought": True},
+            {"frame_path": "t2", "assistant": "<|thought_start|>plan<|thought_end|>", "has_thought": True},
+            {"frame_path": "b0", "assistant": act, "has_thought": False},
+            {"frame_path": "b1", "assistant": act, "has_thought": False},
+            {"frame_path": "s0", "assistant": act, "has_thought": False},
+            {"frame_path": "s1", "assistant": act, "has_thought": False},
+        ]
+        # supervise_turns=3 -> s0, s1 + current_frame are supervised (sup_hist=2).
+        h1, sup1 = train_lora.trim_history_to_budget(hist_budget, supervise_turns=3, keep_recent_thoughts=2)
+        self.assertEqual([x["frame_path"] for x in h1], ["t1", "t2", "b0", "b1", "s0", "s1"])
+        self.assertEqual(sup1, 3)
+        h2, sup2 = train_lora.trim_history_to_budget(h1, supervise_turns=sup1, keep_recent_thoughts=2)
+        self.assertEqual([x["frame_path"] for x in h2], ["t1", "t2", "b1", "s0", "s1"])
+        self.assertEqual(sup2, 3)
+        h3, sup3 = train_lora.trim_history_to_budget(h2, supervise_turns=sup2, keep_recent_thoughts=2)
+        self.assertEqual([x["frame_path"] for x in h3], ["t1", "t2", "s0", "s1"])
+        self.assertEqual(sup3, 3)
+        h4, sup4 = train_lora.trim_history_to_budget(h3, supervise_turns=sup3, keep_recent_thoughts=2)
+        self.assertEqual([x["frame_path"] for x in h4], ["t2", "s0", "s1"])
+        self.assertEqual(sup4, 3)
+
+        # 4) Token-level grad_accum window denominator eliminates 10x tail inflation.
+        fake_batches = [
+            {"target_weights": [1.25] * 100},  # full 8-turn chunk (denom = 125.0)
+            {"target_weights": [1.25] * 10},   # 1-turn tail chunk (denom = 12.5)
+            {"target_weights": [2.0] * 20},    # leftover final micro-batch (denom = 40.0)
+        ]
+        windows = list(train_lora.iter_grad_accum_windows(fake_batches, grad_accum=2))
+        self.assertEqual([len(w) for w in windows], [2, 1])
+        self.assertAlmostEqual(train_lora.compute_window_token_denom(windows[0]), 137.5)
+        self.assertAlmostEqual(train_lora.compute_window_token_denom(windows[1]), 40.0)
+
+        # 5) Validate Lumine2_Colab_LoRA_SFT.ipynb JSON structure and Python AST of every code cell.
+        nb_path = REPO_ROOT / "colab" / "Lumine2_Colab_LoRA_SFT.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+        self.assertGreaterEqual(len(code_cells), 8)
+        for ci, cell in enumerate(code_cells):
+            lines = [
+                ((ln[: len(ln) - len(ln.lstrip())] + "pass") if ln.lstrip().startswith("!") else ln)
+                for ln in "".join(cell.get("source", [])).splitlines()
+            ]
+            ast.parse("\n".join(lines), filename=f"Lumine2_Colab_LoRA_SFT_cell_{ci}.py")
 
 
 if __name__ == "__main__":
