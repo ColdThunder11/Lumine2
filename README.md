@@ -20,9 +20,10 @@ Inspired by [DeSinc's fork](https://github.com/DeSinc/Lumine2) and related proje
 
 | Model | Download | Notes |
 | :--- | :---: | ---: |
-| Lumine2-CN-FP8-NVFP4-GPTQ-V4 | [Google Drive](https://drive.google.com/drive/folders/18mvKQFdHd_sqJvAwO5dRXpD3kQmbVVzG?usp=sharing) | For RTX 50-series GPUs |
-| Lumine2-CN-FP8-NVFP4-GPTQ-V5-Anime | [Google Drive](https://drive.google.com/drive/folders/1e0DKZUla3aGA8JqirgWEkjA6FkFQCGfN?usp=sharing) | For RTX 50-series GPUs, optimized for anime games via LoRA SFT on a small amount of additional anime game data |
-| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=sharing) | For RTX 30/40-series GPUs |
+| Lumine2-CN-FP8-NVFP4-GPTQ-V5.1-Anime | [Hugging Face](https://huggingface.co/ColdThunder11/Lumine2/tree/main/Lumine2-CN-FP8-NVFP4-GPTQ-V5.1-Anime) | For RTX 50/40-series GPUs, optimized for anime games via LoRA SFT on a small amount of additional anime game data |
+| Lumine2-CN-INT8-W4A16-GPTQ-V5.1-Anime | [Hugging Face](https://huggingface.co/ColdThunder11/Lumine2/tree/main/Lumine2-CN-INT8-W4A16-GPTQ-V5.1-Anime) | For RTX 30-series GPUs, optimized for anime games via LoRA SFT on a small amount of additional anime game data |
+| Lumine2-CN-FP8-NVFP4-GPTQ-V4 | [Google Drive](https://drive.google.com/drive/folders/18mvKQFdHd_sqJvAwO5dRXpD3kQmbVVzG?usp=sharing) | For RTX 50-series GPUs, quantized version of the base model |
+| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=sharing) | For RTX 30-series GPUs, quantized version of the base model |
 
 #### One-Click Launchers & Operating Modes
 
@@ -33,7 +34,6 @@ Put your local quantized model directory path in `model_path.txt` at the reposit
 | **`start_server.bat`** | Native Windows NVFP4 inference server (default port `8003`, recommended) |
 | **`start_server_lowvram.bat`** | Extra low-VRAM preset (`PINNED_VIT_OFFLOAD=1`, `MIXED_LM_HEAD=1`, `MTP_KV_LEN=4096`, `PYTORCH_ALLOC_CONF=max_split_size_mb:128`, keeping full 128K context for co-running heavy 3D games on 16 GB GPUs) |
 | **`start_client_web.bat`** | **Web Console** (`http://127.0.0.1:8004`, default `1280x720`): visual game/platform/input/capture picker, live task hot-update, live preview, E2E/Prefill/Decode latency & process VRAM monitors, in-UI Cloud Advisor setup, auto-restores last session |
-| **`start_client_web_960x540.bat`** | `960x540` low-latency Web Console (~42% fewer visual tokens for faster prefill) |
 | **`start_client.bat`** / **`start_client_960x540.bat`** | CLI client (`1280x720` / `960x540`) |
 | **`start_chrome_cdp.bat`** | Dedicated Chrome/Edge with `--remote-debugging-port=9222` and occlusion throttling disabled for **Browser CDP background web cloud gaming** (e.g. Cloud Wuthering Waves / Endfield—no Administrator rights, zero host mouse/keyboard stealing, flicker-free 720p viewport lock) |
 

@@ -19,9 +19,10 @@
 本fork从[DeSinc的fork](https://github.com/DeSinc/Lumine2)和各个项目的启发，优化了截图和输入模块，并且提供了更小的量化版本模型的推理支持，目标是为16G显存的显卡提供单机运行模型和游戏的能力，默认启动脚本为5070Ti配置，将显存占用控制在10GB以内来留出一定显存给游戏运行。
 | 模型 | 下载地址 | 备注 |
 | :--- | :---: | ---: |
-| Lumine2-CN-FP8-NVFP4-GPTQ-V4 | [Google Drive](https://drive.google.com/drive/folders/18mvKQFdHd_sqJvAwO5dRXpD3kQmbVVzG?usp=sharing) | 供50系显卡使用 |
-| Lumine2-CN-FP8-NVFP4-GPTQ-V5-Anime | [Google Drive](https://drive.google.com/drive/folders/1e0DKZUla3aGA8JqirgWEkjA6FkFQCGfN?usp=sharing) | 供50系显卡使用，为二游优化，使用了少量其他二游数据进行LoRA SFT |
-| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=sharing) | 供30-40系显卡使用 |
+| Lumine2-CN-FP8-NVFP4-GPTQ-V5.1-Anime | [Hugging Face](https://huggingface.co/ColdThunder11/Lumine2/tree/main/Lumine2-CN-FP8-NVFP4-GPTQ-V5.1-Anime) | 供50、40系显卡使用，为二游优化，使用了少量其他二游数据进行LoRA SFT |
+| Lumine2-CN-INT8-W4A16-GPTQ-V5.1-Anime | [Hugging Face](https://huggingface.co/ColdThunder11/Lumine2/tree/main/Lumine2-CN-INT8-W4A16-GPTQ-V5.1-Anime) | 供30系显卡使用，为二游优化，使用了少量其他二游数据进行LoRA SFT |
+| Lumine2-CN-FP8-NVFP4-GPTQ-V4 | [Google Drive](https://drive.google.com/drive/folders/18mvKQFdHd_sqJvAwO5dRXpD3kQmbVVzG?usp=sharing) | 供50系显卡使用，原版的量化版本 |
+| Lumine2-CN-INT8-W4A16-GPTQ | [Google Drive](https://drive.google.com/drive/folders/1IY0JQIc4GX9sFxL_xI9ObXv6LSDgUuPL?usp=sharing) | 供30系显卡使用，原版的量化版 |
 
 #### 一键启动脚本与各运行模式速览
 
@@ -32,7 +33,6 @@
 | **`start_server.bat`** | 启动原生 Windows NVFP4 推理服务（默认端口 `8003`，推荐首选） |
 | **`start_server_lowvram.bat`** | 极限低显存服务端预设（开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1`、`MTP_KV_LEN=4096` 与 `PYTORCH_ALLOC_CONF=max_split_size_mb:128`，保留完整 128K 上下文，适合 16 GB 单卡同跑大型 3D 游戏） |
 | **`start_client_web.bat`** | 启动 **Web 控制台**（`http://127.0.0.1:8004`，默认 `1280x720`）：支持可视化选游戏/平台/输入/抓屏、热改任务目标、实时画面、E2E/Prefill/Decode 耗时与进程显存监控、页面内配置云端 Advisor、自动记忆上次参数 |
-| **`start_client_web_960x540.bat`** | 启动 `960x540` 低延迟版 Web 控制台（视觉 token 约少 42%，Prefill 更快） |
 | **`start_client.bat`** / **`start_client_960x540.bat`** | 启动 CLI 命令行客户端（`1280x720` / `960x540`） |
 | **`start_chrome_cdp.bat`** | 启动带 `--remote-debugging-port=9222` 且关闭后台节流的独立 Chrome/Edge，用于 **Browser CDP 网页云游戏后台挂机模式**（如《云·鸣潮》《云·终末地》等，不抢本机键鼠、免管理员权限、无闪烁锁 720p） |
 
