@@ -32,7 +32,7 @@ Put your local quantized model directory path in `model_path.txt` at the reposit
 | Script | Mode & Purpose |
 | --- | --- |
 | **`start_server.bat`** | Native Windows NVFP4 inference server (default port `8003`, recommended) |
-| **`start_server_lowvram.bat`** | Extra low-VRAM preset (`PINNED_VIT_OFFLOAD=1`, `MIXED_LM_HEAD=1`, `MTP_KV_LEN=4096`, `PYTORCH_ALLOC_CONF=max_split_size_mb:128`, keeping full 128K context for co-running heavy 3D games on 16 GB GPUs) |
+| **`start_server_lowvram.bat`** | Extra low-VRAM preset (`PINNED_VIT_OFFLOAD=1`, `MIXED_LM_HEAD=1`, `MTP_KV_LEN=8192`, `PYTORCH_ALLOC_CONF=max_split_size_mb:128`, keeping full 128K context for co-running heavy 3D games on 16 GB GPUs) |
 | **`start_client_web.bat`** | **Web Console** (`http://127.0.0.1:8004`, default `1280x720`): visual game/platform/input/capture picker, live task hot-update, live preview, E2E/Prefill/Decode latency & process VRAM monitors, in-UI Cloud Advisor setup, auto-restores last session |
 | **`start_client.bat`** / **`start_client_960x540.bat`** | CLI client (`1280x720` / `960x540`) |
 | **`start_chrome_cdp.bat`** | Dedicated Chrome/Edge with `--remote-debugging-port=9222` and occlusion throttling disabled for **Browser CDP background web cloud gaming** (e.g. Cloud Wuthering Waves / Endfield—no Administrator rights, zero host mouse/keyboard stealing, flicker-free 720p viewport lock) |

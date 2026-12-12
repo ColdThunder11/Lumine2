@@ -562,6 +562,9 @@ def _do_reset(source: str = "api"):
         # switching to a game with a different frame size never leaks or collides with old caches.
         pf_gcache = getattr(_executor, "_prefill_graph_cache", None)
         if pf_gcache:
+            reset_entries = getattr(engine, "_reset_graph_entries", None)
+            if callable(reset_entries):
+                reset_entries(list(pf_gcache.values()))
             pf_gcache.clear()
         pf_failed = getattr(_executor, "_prefill_graph_failed_keys", None)
         if pf_failed:
@@ -1750,6 +1753,43 @@ def _clear_action_frames(source: str = "action_clear") -> int:
     return dropped
 
 
+def _mtp_active_reserve() -> int:
+    """Headroom (in MTP KV entries) reserved for active turns after the reasoning prefix.
+
+    Prevents ``reasoning_prefix_turns * 256`` from pinning ``mtp_seq`` at ``mtp_max_len``
+    (e.g., under small ``MTP_KV_LEN`` or large ``--reasoning-history-rounds``), which would
+    otherwise starve ``_populate_mtp_prefill_chunk`` of space for the current frame.
+    """
+    max_len = int(getattr(_executor, "mtp_max_len", 0) or 0)
+    if max_len <= 0:
+        return 0
+    chunk = max(256, int(config.get_int("MTP_LOCAL_MAX_CHUNK") or 1024))
+    # Room for the kept previous action turn + current frame prefill + decode steps.
+    desired = 2 * chunk + 512
+    return min(max_len // 2, desired)
+
+
+def _trim_reasoning_prefix_mtp(reserve: int) -> bool:
+    """Drop oldest reasoning-prefix MTP spans (KV untouched) until ``reserve`` entries stay free.
+
+    MUST only be called at a reasoning boundary before ``snapshot_reasoning_state()``
+    so the saved reasoning ``mtp_seq`` cursor matches the trimmed prefix.
+    """
+    max_len = int(getattr(_executor, "mtp_max_len", 0) or 0)
+    if max_len <= 0 or reserve <= 0:
+        return False
+    budget = max(0, max_len - reserve)
+    trimmed = False
+    for _j in range(len(_state.turn_mtp_counts)):
+        if sum(_state.turn_mtp_counts) <= budget:
+            break
+        _mc = _state.turn_mtp_counts[_j]
+        if _mc > 0 and _executor.evict_mtp_span(sum(_state.turn_mtp_counts[:_j]), _mc, rope_count=0):
+            _state.turn_mtp_counts[_j] = 0
+            trimmed = True
+    return trimmed
+
+
 def _compact_reasoning() -> None:
     """Fold a new thought into the reasoning prefix: clear actions, prefill R_new, slide oldest, checkpoint."""
     pending = _state.pending_reasoning_turn
@@ -1773,6 +1813,8 @@ def _compact_reasoning() -> None:
         raise RuntimeError(
             f"Compacted reasoning turn ({n_tok} tokens at pos {_state.req.pos}) exceeds max_len={_executor.max_len}"
         )
+    # Ensure R_new itself has room for its 256-entry MTP prefill before prefilling.
+    _trim_reasoning_prefix_mtp(reserve=256)
     kv_before = _state.req.pos
     rope_before = _state.req.rope_pos
     mtp_before = getattr(_executor, "_mtp_seq_cpu", None)
@@ -1801,6 +1843,8 @@ def _compact_reasoning() -> None:
     expired = max(0, len(_state.turn_kv_counts) - _reasoning_history_rounds)
     if expired > 0:
         _slide_reasoning_turns(0, expired)
+    # Keep headroom for upcoming action turns' MTP local prefill + decode steps.
+    _trim_reasoning_prefix_mtp(reserve=_mtp_active_reserve())
     context = _state.reasoning_context
     if context is not None and len(context.reasoning) > len(_state.turn_kv_counts):
         del context.reasoning[:len(context.reasoning) - len(_state.turn_kv_counts)]

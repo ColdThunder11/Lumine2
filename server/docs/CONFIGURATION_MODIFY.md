@@ -20,6 +20,8 @@
 | `PINNED_VIT_OFFLOAD` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭**。开启（`1`）后，将 ViT 各层及 merger 大权重矩阵驻留在锁页主机内存中，在图像预填充期间通过独立 copy stream 与 2-slot GPU 双缓冲按层流式加载（Qwen3.5-9B 约省 **~400 MiB** 显存，输出比特等价，开启时自动跳过 ViT CUDA Graph）。 |
 | `MIXED_LM_HEAD` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭**。开启（`1`）后，将高频与动作词表（`draft_ids ∪ reason_draft_ids`，9B 默认 65,536 行）保留为精确 **FP8**，其余冷门词表行在加载时分块量化为 **group-16 NVFP4**（9B 默认约省 **~312 MiB**，配合 `REASONING_DRAFT_VOCAB=0` 约省 **~416 MiB**）。单卡 FP8 生效，完整兼容 CUDA Graph 与 `ACTION_GRAMMAR` 稀疏动作头。 |
 | `PINNED_COLD_LM_HEAD` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭**（高级可选项）。配合 `MIXED_LM_HEAD=1` 将冷门词表的 NVFP4 行零拷贝驻留到锁页主机内存（`cudaHostGetDevicePointer`），9B 模型可在 `MIXED_LM_HEAD=1` 基础上额外再省 **~400 MiB** 显存；纯动作步零 PCIe 流量、兼容 CUDA Graph，但思考步每次解码需经 PCIe 读取冷词表（约 +30 ms/步），仅建议极限压显存时手动开启。 |
+| `GDN_BF16_ROLLBACK` | `bool` | `1` | Kernels & Hardware（高级） | **默认开启**。将 24 层 GDN 的 3 份投机解码回滚快照（`rec0`/`rec1`/`rec2`）存为 **BF16**，而主循环状态累加器 `rec_in` 仍保持完整 **FP32**，直接节省约 **72 MiB** 常驻显存并将投机回滚快照读写带宽减半（可设 `0` 恢复全 FP32 快照）。 |
+| `PREFILL_CUDA_GRAPH` | `bool` | `0` | Kernels & Hardware（高级） | **默认关闭（实验性，Windows WDDM 不建议开启）**。单卡 SM120 上针对 720p（`896`/`960` 定长桶）与 540p（`544`/`576` 定长桶）单帧轮次捕获 32 层 LLM Prefill CUDA Graph；在 Windows WDDM + 思考压缩/动态 KV 扩容缩容时反复销毁重建图池易触发与 ViT CUDA Graph 冲突的 `cudaErrorIllegalAddress` 崩溃，且空载仅快 ~1.3 ms，建议保持关闭。 |
 
 ---
 
@@ -39,7 +41,7 @@
 3. **如仍需降低预填充峰值、MTP 缓存与分配器碎片**（以上各项已在 `start_server_lowvram.bat` 默认启用）：
    ```powershell
    $env:PREFILL_CHUNK = "1024"
-   $env:MTP_KV_LEN = "4096"
+   $env:MTP_KV_LEN = "8192"
    $env:PYTORCH_ALLOC_CONF = "max_split_size_mb:128"
    ```
 4. **极限压显存（可选，再省 ~400 MiB，但会拖慢思考步解码）**：
@@ -53,4 +55,4 @@
 
 - [model_path.txt](../../model_path.txt)：Windows 一键启动脚本 [start_server.bat](../../start_server.bat) 与 [start_server_lowvram.bat](../../start_server_lowvram.bat) 均会从该文件的首个非空、非注释行读取 `MODEL_PATH`（模型本地目录路径）。
 - [start_server.bat](../../start_server.bat) 与 [start_server_lowvram.bat](../../start_server_lowvram.bat)：默认启用 `UNIFIED_DECODE_GRAPH=1`、`PREFILL_CHUNK=1024`、`VIT_FP8_OPT=1`、`PYTORCH_ALLOC_CONF=max_split_size_mb:128`（720p 单帧一次完成预填充、合并解码 CUDA Graph，并开启 SM120 融合 FP8 ViT epilogue）。
-- [start_server_lowvram.bat](../../start_server_lowvram.bat)：低显存启动脚本，在 `start_nvfp4.ps1` 基础上自动开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1` 与 `MTP_KV_LEN=4096`，同时保留完整默认上下文长度（128K KV / 120 帧 / 15 轮思考历史）。
+- [start_server_lowvram.bat](../../start_server_lowvram.bat)：低显存启动脚本，在 `start_nvfp4.ps1` 基础上自动开启 `PINNED_VIT_OFFLOAD=1`、`MIXED_LM_HEAD=1` 与 `MTP_KV_LEN=8192`，同时保留完整默认上下文长度（128K KV / 120 帧 / 15 轮思考历史）。

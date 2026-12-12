@@ -158,11 +158,11 @@ def _conditional_gdn_rollback_layer_kernel(
         idx = base + off + tl.arange(0, BLOCK)
         m = idx < REC_NUMEL
         if k == 0:
-            v = tl.load(Rec0_ptr + idx, mask=m)
+            v = tl.load(Rec0_ptr + idx, mask=m).to(RecIn_ptr.dtype.element_ty)
         elif k == 1:
-            v = tl.load(Rec1_ptr + idx, mask=m)
+            v = tl.load(Rec1_ptr + idx, mask=m).to(RecIn_ptr.dtype.element_ty)
         else:
-            v = tl.load(Rec2_ptr + idx, mask=m)
+            v = tl.load(Rec2_ptr + idx, mask=m).to(RecIn_ptr.dtype.element_ty)
         tl.store(RecIn_ptr + idx, v, mask=m)
 
     c_start = pid * BLOCK

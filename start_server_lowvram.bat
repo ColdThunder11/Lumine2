@@ -3,7 +3,7 @@ setlocal
 rem ===================================================================
 rem  Lumine 2 Server - extra low-VRAM launcher for native Windows
 rem
-rem  Enables PINNED_VIT_OFFLOAD=1, MIXED_LM_HEAD=1, MTP_KV_LEN=4096 and
+rem  Enables PINNED_VIT_OFFLOAD=1, MIXED_LM_HEAD=1, MTP_KV_LEN=8192 and
 rem  PYTORCH_ALLOC_CONF=max_split_size_mb:128 while keeping the full default
 rem  context window (128K KV cache / 120 frames / 15 rounds).
 rem
@@ -28,7 +28,7 @@ rem -------------------------------------------------------------------
 rem ---- Extra low-VRAM overrides -------------------------------------
 set "PINNED_VIT_OFFLOAD=1"
 set "MIXED_LM_HEAD=1"
-set "MTP_KV_LEN=4096"
+set "MTP_KV_LEN=8192"
 set "PYTORCH_ALLOC_CONF=max_split_size_mb:128"
 rem -------------------------------------------------------------------
 

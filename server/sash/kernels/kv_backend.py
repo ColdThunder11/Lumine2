@@ -347,6 +347,12 @@ class PagedFP8Backend(KVCacheBackend):
         self._pool_version += 1
         pf_gcache = getattr(ex, "_prefill_graph_cache", None)
         if pf_gcache:
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            for _ent in list(pf_gcache.values()):
+                _g = getattr(_ent, "graph", None)
+                if _g is not None and hasattr(_g, "reset"):
+                    _g.reset()
             pf_gcache.clear()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
@@ -400,19 +406,41 @@ class PagedFP8Backend(KVCacheBackend):
 
     def prepare_prefill_graph_meta(
         self, ex, kv_start: int, T: int, device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Ensure KV capacity and compute per-turn (fi, kv_tile_ranges, nc) outside CUDA Graph replay."""
+        *, t_bucket: int | None = None, fixed_nc: int | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+        """Ensure KV capacity and compute per-turn (fi, kv_tile_ranges, nc) outside CUDA Graph replay.
+
+        When ``t_bucket`` (>= ``T``) is specified, ``fi`` has static length ``t_bucket * kv_heads``
+        writing real tokens into ``[kv_start, kv_start + T)`` and routing trailing padded tokens
+        ``[T, t_bucket)`` into spare pool slots strictly past ``seqlens_kv = kv_start + T``.
+        When ``fixed_nc`` is specified, split-KV tile ranges are right-padded with empty
+        ``[nt, nt]`` ranges so a single captured graph serves all context lengths without recapture.
+        """
         from sash.kernels import paged_kv as _pkv
 
+        t_alloc = T if t_bucket is None else max(int(t_bucket), T)
         end = kv_start + T
         self.ensure_capacity(ex, end + 64)
-        fi = _pkv._tok_flat(kv_start, T, self.kv_heads, _pkv.PAGE_SIZE, device)
+        first_kc = ex.kv.get(ex.kv_first_attn, (None,))[0] if getattr(ex, "kv", None) else None
+        pool_cap = int(first_kc.shape[0] * _pkv.PAGE_SIZE) if first_kc is not None else self._cur_cap_tokens
+        if t_alloc > T and end >= pool_cap:
+            return None, None, 0
+        if t_alloc > T and kv_start + t_alloc > pool_cap:
+            tok = torch.arange(kv_start, kv_start + t_alloc, device=device, dtype=torch.int64).clamp_max(pool_cap - 1)
+            h = torch.arange(self.kv_heads, device=device, dtype=torch.int64)
+            page = _pkv.PAGE_SIZE
+            fi = ((tok // page)[:, None] * (self.kv_heads * page) + h[None, :] * page + (tok % page)[:, None]).reshape(-1)
+        else:
+            fi = _pkv._tok_flat(kv_start, t_alloc, self.kv_heads, _pkv.PAGE_SIZE, device)
+        max_chunks = int(fixed_nc) if fixed_nc is not None and fixed_nc >= 1 else (1 << 30)
         b = ex._pkv_split_bounds(
             [T], [end], self.q_heads, True, _pkv.PAGE_SIZE,
-            ex._sm_count, 0, 1 << 30, ex._pkv_gqa_pack(self.q_heads, self.kv_heads, 128),
+            ex._sm_count, 0, max_chunks, ex._pkv_gqa_pack(self.q_heads, self.kv_heads, 128),
         )
         nt = (end + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE
-        pts = b[0] if b is not None else [0, nt]
+        pts = list(b[0]) if b is not None else [0, nt]
+        if fixed_nc is not None and int(fixed_nc) > (len(pts) - 1):
+            pts.extend([nt] * (int(fixed_nc) - (len(pts) - 1)))
         ranges = torch.tensor(
             [[pts[c], pts[c + 1]] for c in range(len(pts) - 1)],
             dtype=torch.int32, device=device,

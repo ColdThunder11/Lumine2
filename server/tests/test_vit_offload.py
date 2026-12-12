@@ -38,6 +38,8 @@ def _load_vit_engine_helpers(device: torch.device):
     source = (ROOT / "sash/engine.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     fn_names = {
+        "_reset_graph_entries",
+        "clear_runtime_shape_caches",
         "_vit_cache_put",
         "_vit_rope",
         "_vit_pos_embed",
@@ -455,6 +457,56 @@ class ViTOffloadTests(unittest.TestCase):
             self.assertGreater(w_on.vit.streaming_offload.offloaded_bytes, 0)
             self.assertGreater(w_on.vit.streaming_offload.saved_vram_bytes, 0)
             del w_on
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_vit_graph_reset_does_not_leak_shared_pool_vram(self):
+        dev = torch.device("cuda:0")
+        ns = _load_vit_engine_helpers(dev)
+        vit_forward = ns["vit_forward"]
+        clear_caches = ns["clear_runtime_shape_caches"]
+        shared_pool = ns["_shared_graph_pool"](dev)
+
+        # Hold a permanent graph in _shared_graph_pool (matching mtp_graph/spec_preamble_graph).
+        px = torch.zeros((256, 256), dtype=torch.bfloat16, device=dev)
+        py = torch.empty_like(px)
+        pst = torch.cuda.Stream(device=dev)
+        pst.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(pst):
+            _ = px + 1
+        pst.synchronize()
+        perm_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(perm_graph, pool=shared_pool, stream=pst):
+            py.copy_(px + 1)
+
+        # Stub _vit_forward_eager with a realistic ~28 MiB intermediate allocation per capture.
+        def _fake_vit_eager(pixels, grid, vit_w):
+            a = pixels * 2.0
+            b = pixels * 3.0
+            return a + b
+
+        ns["_vit_forward_eager"] = _fake_vit_eager
+        vit_w = SimpleNamespace()
+        pixels = torch.zeros((3520, 4096), dtype=torch.bfloat16, device=dev)
+        grid = torch.tensor([[1, 44, 80]], dtype=torch.long)
+
+        # Capture once to establish steady-state baseline, then repeat capture/clear 12x.
+        _ = vit_forward(pixels, grid, vit_w)
+        clear_caches(vit_w)
+        torch.cuda.synchronize()
+        base_res = torch.cuda.memory_reserved(dev)
+
+        for _ in range(12):
+            _ = vit_forward(pixels, grid, vit_w)
+            clear_caches(vit_w)
+        torch.cuda.synchronize()
+        after_res = torch.cuda.memory_reserved(dev)
+
+        perm_graph.reset()
+        del perm_graph
+        torch.cuda.empty_cache()
+
+        # Previously leaked ~84 MiB per reset (>1 GiB over 12 resets); must stay bounded (~0 MiB).
+        self.assertLessEqual(after_res - base_res, 64 * 1024 * 1024)
 
 
 if __name__ == "__main__":

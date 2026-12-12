@@ -68,11 +68,11 @@ def _gdn_t4_kernel(
         # ht0/ht1/ht2 into h0, so skipping tok3 avoids dead compute and a 48 MB
         # HBM write across the 24 GDN layers.
         if i_t == 0:
-            tl.store(ht0 + st_off, b_h, mask=mask_h)
+            tl.store(ht0 + st_off, b_h.to(ht0.dtype.element_ty), mask=mask_h)
         elif i_t == 1:
-            tl.store(ht1 + st_off, b_h, mask=mask_h)
+            tl.store(ht1 + st_off, b_h.to(ht1.dtype.element_ty), mask=mask_h)
         elif i_t == 2:
-            tl.store(ht2 + st_off, b_h, mask=mask_h)
+            tl.store(ht2 + st_off, b_h.to(ht2.dtype.element_ty), mask=mask_h)
         else:
             tl.store(h0 + st_off, b_h, mask=mask_h)
 

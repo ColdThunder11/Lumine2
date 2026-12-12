@@ -1182,6 +1182,7 @@ def dn_prefill(h_in, sa, lw, ex, i, return_scaled: bool = False):
     iqkv, iz, ib = lw.in_split
     qkv, z, b, a = out.split([iqkv, iz, ib, ib], dim=-1)
     conv, rec_in, *_ = ex.dn[i]
+    pf_real_len = getattr(ex, "_pf_real_len", None) if getattr(ex, "_prefill_graph_active", False) else None
     if (
         config.get_bool("GDN_PREFILL_GVA")
         and qkv.is_cuda
@@ -1192,6 +1193,7 @@ def dn_prefill(h_in, sa, lw, ex, i, return_scaled: bool = False):
         out, _ = gdn_prefill_gva_fla(
             qkv, lw.conv_w, conv, b, a, lw.A_log, lw.dt, rec_in,
             hk=LOCAL_DN_KEY_HEADS, hv=LOCAL_DN_VAL_HEADS, dim=DN_DIM,
+            real_len_dev=pf_real_len,
         )
     else:
         qkv_t    = qkv.transpose(1, 2)
@@ -1481,39 +1483,122 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
         ex._mtp_seq_cpu += M
     return M
 
-PREFILL_GRAPH_MAX_SHAPES = 3
+PREFILL_GRAPH_MAX_SHAPES = 1
+PREFILL_GRAPH_FIXED_NC = 4
+PREFILL_GRAPH_BUCKET_540P = 544
+PREFILL_GRAPH_BUCKET_540P_EXT = 576
+PREFILL_GRAPH_BUCKET_720P = 896
+PREFILL_GRAPH_BUCKET_720P_EXT = 960
 
 
 class _PrefillGraphEntry:
     __slots__ = (
         "graph",
+        "t_bucket",
+        "nc",
         "x_buf",
         "cos_buf",
         "sin_buf",
         "fi_buf",
         "ranges_buf",
         "cu_q_buf",
+        "real_len_buf",
         "o_scratch",
         "lse_scratch",
     )
 
-    def __init__(self, graph, x_buf, cos_buf, sin_buf, fi_buf, ranges_buf, cu_q_buf, o_scratch, lse_scratch):
+    def __init__(
+        self,
+        graph,
+        t_bucket: int,
+        nc: int,
+        x_buf,
+        cos_buf,
+        sin_buf,
+        fi_buf,
+        ranges_buf,
+        cu_q_buf,
+        real_len_buf,
+        o_scratch,
+        lse_scratch,
+    ):
         self.graph = graph
+        self.t_bucket = t_bucket
+        self.nc = nc
         self.x_buf = x_buf
         self.cos_buf = cos_buf
         self.sin_buf = sin_buf
         self.fi_buf = fi_buf
         self.ranges_buf = ranges_buf
         self.cu_q_buf = cu_q_buf
+        self.real_len_buf = real_len_buf
         self.o_scratch = o_scratch
         self.lse_scratch = lse_scratch
 
 
+def _single_frame_prefill_graph_bucket(T: int, has_vis: bool) -> int | None:
+    """Map single-frame 540p (~523 tok) and 720p (~893 tok) prefill turns to a tight tile-aligned bucket.
+
+    Standard 720p turns (880 visual + 10..16 framing = 890..896) fit inside 896 = 7 * 128,
+    avoiding an extra 128-row Tensor Core CTA wave across all 32 layers. Turns with extra
+    advisor/user prompt tokens (897..960) map to 960. Likewise 540p (510 visual + 10..34)
+    maps to 544 (17 * 32), with 545..576 mapping to 576.
+    """
+    if not has_vis:
+        return None
+    if 480 <= T <= PREFILL_GRAPH_BUCKET_540P:
+        return PREFILL_GRAPH_BUCKET_540P
+    if PREFILL_GRAPH_BUCKET_540P < T <= PREFILL_GRAPH_BUCKET_540P_EXT:
+        return PREFILL_GRAPH_BUCKET_540P_EXT
+    if 840 <= T <= PREFILL_GRAPH_BUCKET_720P:
+        return PREFILL_GRAPH_BUCKET_720P
+    if PREFILL_GRAPH_BUCKET_720P < T <= PREFILL_GRAPH_BUCKET_720P_EXT:
+        return PREFILL_GRAPH_BUCKET_720P_EXT
+    return None
+
+
 def _is_single_frame_prefill_graph_shape(T: int, has_vis: bool) -> bool:
     """Match single-frame 540p (~523 tok) and 720p (~893 tok) prefill turns."""
-    if not has_vis:
-        return False
-    return (480 <= T <= 560) or (850 <= T <= 930)
+    return _single_frame_prefill_graph_bucket(T, has_vis) is not None
+
+
+def _stage_prefill_graph_inputs(
+    *,
+    x_buf: torch.Tensor,
+    cos_buf: torch.Tensor,
+    sin_buf: torch.Tensor,
+    fi_buf: torch.Tensor,
+    ranges_buf: torch.Tensor,
+    cu_q_buf: torch.Tensor,
+    real_len_buf: torch.Tensor,
+    o_scratch: torch.Tensor,
+    lse_scratch: torch.Tensor,
+    kv_seqlens: torch.Tensor,
+    x: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    fi: torch.Tensor,
+    ranges: torch.Tensor,
+    kv_start: int,
+    T: int,
+    t_bucket: int,
+    nc: int,
+) -> None:
+    x_buf[:, :T, :].copy_(x)
+    cos_buf[:T].copy_(rope_cos)
+    sin_buf[:T].copy_(rope_sin)
+    if T < t_bucket:
+        x_buf[:, T:, :].zero_()
+        cos_buf[T:].fill_(1.0)
+        sin_buf[T:].zero_()
+        o_scratch[T * nc :].zero_()
+        lse_scratch[T * nc :].fill_(-float("inf"))
+    fi_buf.copy_(fi)
+    ranges_buf.copy_(ranges)
+    cu_q_buf[0] = 0
+    cu_q_buf[1] = T
+    real_len_buf.fill_(T)
+    kv_seqlens.fill_(kv_start + T)
 
 
 def _prefill_layers_maybe_graph(
@@ -1526,14 +1611,17 @@ def _prefill_layers_maybe_graph(
     keep_tail: int = 1,
     has_vis: bool = False,
 ) -> torch.Tensor:
-    """Run all 32 prefill layers via a lazy-captured CUDA Graph for single-frame 720p/540p turns."""
+    """Run all 32 prefill layers via a single bucket-padded CUDA Graph for single-frame 720p/540p turns."""
     B, T, D = x.shape
+    t_bucket = _single_frame_prefill_graph_bucket(T, has_vis)
     can_graph = (
         B == 1
+        and t_bucket is not None
         and x.is_cuda
-        and T <= PREFILL_CHUNK
-        and _is_single_frame_prefill_graph_shape(T, has_vis)
+        and t_bucket <= PREFILL_CHUNK
         and config.get_bool("PREFILL_CUDA_GRAPH")
+        and config.get_bool("GDN_PREFILL_GVA")
+        and 1 <= DN_CONV <= 8
         and getattr(ex, "tp_ctx", None) is None
         and not getattr(ex.w, "use_ampere_quant", False)
         and getattr(ex.kv_backend, "uses_sm120_prefill", False)
@@ -1545,9 +1633,14 @@ def _prefill_layers_maybe_graph(
     if not can_graph:
         return _prefill_layers(x, ex, rope_cos, rope_sin, kv_start, keep_tail=keep_tail)
 
-    fi, ranges, nc = ex.kv_backend.prepare_prefill_graph_meta(ex, kv_start, T, x.device)
+    fi, ranges, nc = ex.kv_backend.prepare_prefill_graph_meta(
+        ex, kv_start, T, x.device, t_bucket=t_bucket, fixed_nc=PREFILL_GRAPH_FIXED_NC,
+    )
+    if fi is None or ranges is None:
+        return _prefill_layers(x, ex, rope_cos, rope_sin, kv_start, keep_tail=keep_tail)
     pool_ver = int(getattr(ex.kv_backend, "_pool_version", 0))
-    key = (T, int(keep_tail), nc, pool_ver, x.dtype, rope_cos.dtype)
+    rope_width = int(rope_cos.shape[-1])
+    key = (t_bucket, nc, pool_ver, x.dtype, rope_cos.dtype, rope_width)
 
     failed = getattr(ex, "_prefill_graph_failed_keys", None)
     if failed is None:
@@ -1561,9 +1654,12 @@ def _prefill_layers_maybe_graph(
 
     entry = cache.get(key)
     if entry is None:
-        # Evict oldest slot before capturing so VRAM stays bounded.
+        # Evict oldest slot before capturing so VRAM stays bounded to 1 resolution bucket.
         while len(cache) >= PREFILL_GRAPH_MAX_SHAPES:
             _, evicted = cache.popitem(last=False)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(evicted.x_buf.device)
+            evicted.graph.reset()
             del evicted
             torch.cuda.empty_cache()
 
@@ -1572,28 +1668,35 @@ def _prefill_layers_maybe_graph(
         orig_cu_q = ex._pf_cu_q
         orig_fi = getattr(ex, "_pf_fi", None)
         orig_ranges = getattr(ex, "_pf_ranges", None)
+        orig_real_len = getattr(ex, "_pf_real_len", None)
         try:
             with torch.inference_mode(False), torch.no_grad():
-                x_buf = torch.empty((1, T, D), dtype=x.dtype, device=dev)
-                cos_buf = torch.empty(rope_cos.shape, dtype=rope_cos.dtype, device=dev)
-                sin_buf = torch.empty(rope_sin.shape, dtype=rope_sin.dtype, device=dev)
+                x_buf = torch.zeros((1, t_bucket, D), dtype=x.dtype, device=dev)
+                cos_buf = torch.ones((t_bucket, rope_width), dtype=rope_cos.dtype, device=dev)
+                sin_buf = torch.zeros((t_bucket, rope_width), dtype=rope_sin.dtype, device=dev)
                 fi_buf = torch.empty_like(fi)
                 ranges_buf = torch.empty_like(ranges)
                 cu_q_buf = torch.tensor([0, T], dtype=torch.int32, device=dev)
-                o_scratch = torch.empty((T * nc, LOCAL_Q_HEADS, HEAD_DIM), dtype=x.dtype, device=dev)
-                lse_scratch = torch.empty((T * nc, LOCAL_Q_HEADS), dtype=torch.float32, device=dev)
+                real_len_buf = torch.tensor([T], dtype=torch.int32, device=dev)
+                o_scratch = torch.zeros((t_bucket * nc, LOCAL_Q_HEADS, HEAD_DIM), dtype=x.dtype, device=dev)
+                lse_scratch = torch.full((t_bucket * nc, LOCAL_Q_HEADS), -float("inf"), dtype=torch.float32, device=dev)
 
-                x_buf.copy_(x)
-                cos_buf.copy_(rope_cos)
-                sin_buf.copy_(rope_sin)
-                fi_buf.copy_(fi)
-                ranges_buf.copy_(ranges)
-                ex.kv_seqlens.fill_(kv_start + T)
+                _stage_prefill_graph_inputs(
+                    x_buf=x_buf, cos_buf=cos_buf, sin_buf=sin_buf,
+                    fi_buf=fi_buf, ranges_buf=ranges_buf,
+                    cu_q_buf=cu_q_buf, real_len_buf=real_len_buf,
+                    o_scratch=o_scratch, lse_scratch=lse_scratch,
+                    kv_seqlens=ex.kv_seqlens,
+                    x=x, rope_cos=rope_cos, rope_sin=rope_sin,
+                    fi=fi, ranges=ranges,
+                    kv_start=kv_start, T=T, t_bucket=t_bucket, nc=nc,
+                )
 
                 ex._prefill_graph_active = True
                 ex._pf_cu_q = cu_q_buf
                 ex._pf_fi = fi_buf
                 ex._pf_ranges = ranges_buf
+                ex._pf_real_len = real_len_buf
                 ex._pf_graph_o_scratch = o_scratch
                 ex._pf_graph_lse_scratch = lse_scratch
 
@@ -1601,10 +1704,14 @@ def _prefill_layers_maybe_graph(
                 cur_stream = torch.cuda.current_stream(device=dev)
                 cap_stream.wait_stream(cur_stream)
                 with torch.cuda.stream(cap_stream):
-                    # 1 warmup pass on cap_stream compiles any uncached kernels (e.g. first 540p turn).
-                    _prefill_layers(x_buf, ex, cos_buf, sin_buf, kv_start, keep_tail=keep_tail)
+                    # 1 warmup pass on cap_stream compiles any uncached kernels for t_bucket.
+                    _prefill_layers(x_buf, ex, cos_buf, sin_buf, kv_start, keep_tail=t_bucket)
                     # Restore pre-request GDN states & x_buf before recording the graph.
-                    x_buf.copy_(x)
+                    x_buf[:, :T, :].copy_(x)
+                    if T < t_bucket:
+                        x_buf[:, T:, :].zero_()
+                        o_scratch[T * nc :].zero_()
+                        lse_scratch[T * nc :].fill_(-float("inf"))
                     for i, (c_s, r_s) in dn_snap.items():
                         ex.dn[i][0].copy_(c_s)
                         ex.dn[i][1].copy_(r_s)
@@ -1616,36 +1723,44 @@ def _prefill_layers_maybe_graph(
                 graph = torch.cuda.CUDAGraph()
                 private_pool = torch.cuda.graphs.graph_pool_handle()
                 with torch.cuda.graph(graph, pool=private_pool, stream=cap_stream):
-                    _prefill_layers(x_buf, ex, cos_buf, sin_buf, kv_start, keep_tail=keep_tail)
+                    _prefill_layers(x_buf, ex, cos_buf, sin_buf, kv_start, keep_tail=t_bucket)
                 cur_stream.wait_stream(cap_stream)
                 torch.cuda.synchronize(dev)
 
             entry = _PrefillGraphEntry(
                 graph=graph,
+                t_bucket=t_bucket,
+                nc=nc,
                 x_buf=x_buf,
                 cos_buf=cos_buf,
                 sin_buf=sin_buf,
                 fi_buf=fi_buf,
                 ranges_buf=ranges_buf,
                 cu_q_buf=cu_q_buf,
+                real_len_buf=real_len_buf,
                 o_scratch=o_scratch,
                 lse_scratch=lse_scratch,
             )
             cache[key] = entry
             print(
-                f"[Prefill graph] captured T={T} nc={nc} keep_tail={keep_tail} pool_v={pool_ver}, "
+                f"[Prefill graph] captured bucket={t_bucket} (T_init={T}) nc={nc} pool_v={pool_ver}, "
                 f"cached_shapes={len(cache)}/{PREFILL_GRAPH_MAX_SHAPES}",
                 flush=True,
             )
         except Exception as exc:
             failed.add(key)
-            print(f"[Prefill graph] capture fallback to eager for T={T} nc={nc}: {type(exc).__name__}: {exc}", flush=True)
+            print(
+                f"[Prefill graph] capture fallback to eager for bucket={t_bucket} (T={T}) nc={nc}: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
             entry = None
         finally:
             ex._prefill_graph_active = False
             ex._pf_cu_q = orig_cu_q
             ex._pf_fi = orig_fi
             ex._pf_ranges = orig_ranges
+            ex._pf_real_len = orig_real_len
             ex._pf_graph_o_scratch = None
             ex._pf_graph_lse_scratch = None
             for i, (c_s, r_s) in dn_snap.items():
@@ -1658,14 +1773,18 @@ def _prefill_layers_maybe_graph(
     else:
         cache.move_to_end(key)
 
-    entry.x_buf.copy_(x)
-    entry.cos_buf.copy_(rope_cos)
-    entry.sin_buf.copy_(rope_sin)
-    entry.fi_buf.copy_(fi)
-    entry.ranges_buf.copy_(ranges)
-    ex.kv_seqlens.fill_(kv_start + T)
+    _stage_prefill_graph_inputs(
+        x_buf=entry.x_buf, cos_buf=entry.cos_buf, sin_buf=entry.sin_buf,
+        fi_buf=entry.fi_buf, ranges_buf=entry.ranges_buf,
+        cu_q_buf=entry.cu_q_buf, real_len_buf=entry.real_len_buf,
+        o_scratch=entry.o_scratch, lse_scratch=entry.lse_scratch,
+        kv_seqlens=ex.kv_seqlens,
+        x=x, rope_cos=rope_cos, rope_sin=rope_sin,
+        fi=fi, ranges=ranges,
+        kv_start=kv_start, T=T, t_bucket=t_bucket, nc=nc,
+    )
     entry.graph.replay()
-    return entry.x_buf
+    return entry.x_buf[:, :T, :]
 
 
 def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
@@ -2182,6 +2301,27 @@ _vit_rope_cache: dict = {}
 _vit_pos_cache:  dict = {}
 
 
+def _reset_graph_entries(entries) -> None:
+    """Explicitly reset CUDA graphs before dropping references so private pools release VRAM."""
+    graphs = []
+    for entry in entries:
+        g = getattr(entry, "graph", None)
+        if g is None and isinstance(entry, tuple) and entry:
+            g = entry[0]
+        if g is not None and hasattr(g, "reset"):
+            graphs.append(g)
+    if graphs and torch.cuda.is_available():
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+    for g in graphs:
+        try:
+            g.reset()
+        except Exception:
+            pass
+
+
 def clear_runtime_shape_caches(vit_w=None) -> None:
     """Release resolution/shape-keyed GPU workspaces and CUDA graphs across game switches."""
     _vit_rope_cache.clear()
@@ -2189,6 +2329,7 @@ def clear_runtime_shape_caches(vit_w=None) -> None:
     if vit_w is not None:
         gcache = getattr(vit_w, "_cuda_graph_cache", None)
         if gcache is not None:
+            _reset_graph_entries(list(gcache.values()))
             gcache.clear()
     try:
         from sash.kernels.vit_fp8 import clear_vit_fp8_ws
@@ -2378,7 +2519,10 @@ def vit_forward(pixel_values, grid_thw, vit_w):
     if entry is None:
         while len(cache) >= VIT_GRAPH_MAX_SHAPES:
             evicted_key, evicted_entry = cache.popitem(last=False)
+            _reset_graph_entries((evicted_entry,))
             del evicted_entry
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             print(f"[ViT graph] evicted LRU grid={evicted_key[0]}", flush=True)
         static_pixels = torch.empty_like(pixel_values)
         static_pixels.copy_(pixel_values)
@@ -2392,8 +2536,12 @@ def vit_forward(pixel_values, grid_thw, vit_w):
         static_output = torch.empty_like(warm_out)
         del warm_out
         graph = torch.cuda.CUDAGraph()
-        pool = _shared_graph_pool(pixel_values.device)
-        with torch.cuda.graph(graph, pool=pool, stream=stream):
+        # Use a per-entry private pool instead of _shared_graph_pool: ViT graphs are
+        # evicted on resolution switches and full resets, whereas _shared_graph_pool is
+        # permanently pinned by mtp_graph/spec_preamble_graph and leaks reserved segments
+        # whenever fresh capture streams allocate into it.
+        private_pool = torch.cuda.graphs.graph_pool_handle()
+        with torch.cuda.graph(graph, pool=private_pool, stream=stream):
             output = _vit_forward_eager(static_pixels, cpu_grid, vit_w)
             static_output.copy_(output)
         entry = (graph, static_pixels, static_output)
@@ -2503,30 +2651,33 @@ class GraphExecutor:
         self._use_sm90_fp8_kv = self.kv_backend.is_sm90_contig_fp8
         self._sm90_kv_dtype = self.kv_backend.kv_dtype_name
         self._sm90_fp8_nsplit = self.kv_backend.nsplit
-        self.kv_seq      = torch.zeros(1, dtype=torch.int32, device=DEVICE)  # shared across all attn layers
-        self.kv, self.dn = {}, {}
-        for i in range(N_LAYERS):
-            if i in ATTN_LAYERS:
-                self.kv[i] = self.kv_backend.alloc(max_len, DEVICE)
-            else:
-                qkv_inner = (LOCAL_DN_KEY_HEADS * 2 + LOCAL_DN_VAL_HEADS) * DN_DIM
-                conv      = torch.zeros(1, DN_CONV - 1, qkv_inner, dtype=DTYPE, device=DEVICE).permute(0, 2, 1)
-                rec_in    = torch.zeros(1, LOCAL_DN_VAL_HEADS, DN_DIM, DN_DIM, dtype=torch.float32, device=DEVICE)
-                rec0      = torch.zeros_like(rec_in)
-                rec1      = torch.zeros_like(rec_in)
-                rec2      = torch.zeros_like(rec_in)
-                conv_mid0 = torch.zeros_like(conv)
-                conv_mid1 = torch.zeros_like(conv)
-                conv_mid2 = torch.zeros_like(conv)
-                # [0]=conv [1]=rec_in [2]=rec0 [3]=rec1 [4]=rec2 [5]=rec3 (unused)
-                # [6]=conv_mid0  [7]=conv_mid1  [8]=conv_mid2
-                # Preallocated rec0/1/2 live outside graph memory pools so r3/r2 decode
-                # graphs share one rollback buffer set instead of allocating duplicates.
-                self.dn[i] = [conv, rec_in, rec0, rec1, rec2, None, conv_mid0, conv_mid1, conv_mid2]
-        _al = sorted(ATTN_LAYERS)
-        self.kv_first_attn = _al[0] if _al else -1
-        self.kv_seqlens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
-        self.kv_backend.init_executor_state(self, max_len, DEVICE)
+        with torch.inference_mode(False):
+            self.kv_seq      = torch.zeros(1, dtype=torch.int32, device=DEVICE)  # shared across all attn layers
+            self.kv, self.dn = {}, {}
+            gdn_snap_dtype = DTYPE if config.get_bool("GDN_BF16_ROLLBACK") else torch.float32
+            self._gdn_snap_dtype = gdn_snap_dtype
+            for i in range(N_LAYERS):
+                if i in ATTN_LAYERS:
+                    self.kv[i] = self.kv_backend.alloc(max_len, DEVICE)
+                else:
+                    qkv_inner = (LOCAL_DN_KEY_HEADS * 2 + LOCAL_DN_VAL_HEADS) * DN_DIM
+                    conv      = torch.zeros(1, DN_CONV - 1, qkv_inner, dtype=DTYPE, device=DEVICE).permute(0, 2, 1)
+                    rec_in    = torch.zeros(1, LOCAL_DN_VAL_HEADS, DN_DIM, DN_DIM, dtype=torch.float32, device=DEVICE)
+                    rec0      = torch.zeros(1, LOCAL_DN_VAL_HEADS, DN_DIM, DN_DIM, dtype=gdn_snap_dtype, device=DEVICE)
+                    rec1      = torch.zeros_like(rec0)
+                    rec2      = torch.zeros_like(rec0)
+                    conv_mid0 = torch.zeros_like(conv)
+                    conv_mid1 = torch.zeros_like(conv)
+                    conv_mid2 = torch.zeros_like(conv)
+                    # [0]=conv [1]=rec_in [2]=rec0 [3]=rec1 [4]=rec2 [5]=rec3 (unused)
+                    # [6]=conv_mid0  [7]=conv_mid1  [8]=conv_mid2
+                    # Preallocated rec0/1/2 live outside graph memory pools so r3/r2 decode
+                    # graphs share one rollback buffer set instead of allocating duplicates.
+                    self.dn[i] = [conv, rec_in, rec0, rec1, rec2, None, conv_mid0, conv_mid1, conv_mid2]
+            _al = sorted(ATTN_LAYERS)
+            self.kv_first_attn = _al[0] if _al else -1
+            self.kv_seqlens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+            self.kv_backend.init_executor_state(self, max_len, DEVICE)
         rope_cos, rope_sin = build_rope(max_len)
         self.rope_cos  = rope_cos   # ring buffer: slot = pos % max_len
         self.rope_sin  = rope_sin
@@ -2628,6 +2779,7 @@ class GraphExecutor:
         if clear_shape_caches:
             pf_gcache = getattr(self, "_prefill_graph_cache", None)
             if pf_gcache:
+                _reset_graph_entries(list(pf_gcache.values()))
                 pf_gcache.clear()
             pf_failed = getattr(self, "_prefill_graph_failed_keys", None)
             if pf_failed:
@@ -2694,6 +2846,8 @@ class GraphExecutor:
         if getattr(self, "stream_copy", None) is not None:
             self.stream_copy.synchronize()
         self.kv_seq.fill_(checkpoint["kv_seq"])
+        if getattr(self, "kv_backend", None) is not None and hasattr(self.kv_backend, "shrink_if_needed"):
+            self.kv_backend.shrink_if_needed(self, checkpoint["kv_seq"])
         self.mtp_seq.fill_(checkpoint["mtp_seq"])
         self._mtp_seq_cpu = checkpoint["mtp_seq_cpu"]
         req.pos = checkpoint["pos"]

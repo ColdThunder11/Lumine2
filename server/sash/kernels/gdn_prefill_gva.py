@@ -96,7 +96,7 @@ def gdn_prefill_preprocess_gva(q, k, b, a, A_log, dt, ratio=2, eps=1e-6):
 def _fused_conv1d_preprocess_gva_kernel(
     QKV, W, INIT, B_in, A_in, ALOG, DT,
     QO, KO, VO, G_out, BETA_out,
-    T, T_PAD,
+    T, T_PAD, REAL_LEN_PTR,
     s_qkv_b, s_qkv_t, s_qkv_c,
     s_w_c, s_w_k,
     s_init_b, s_init_c, s_init_k,
@@ -106,11 +106,12 @@ def _fused_conv1d_preprocess_gva_kernel(
     HK: tl.constexpr, HV: tl.constexpr, D: tl.constexpr,
     RATIO: tl.constexpr, WIDTH: tl.constexpr, EPS: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    HAS_REAL_LEN: tl.constexpr = False,
 ):
     """Single-pass causal conv1d + SiLU + Q/K L2-norm + contiguous V + GDN g/beta.
 
-    When ``T_PAD > T`` (e.g. padded to FLA's native BT=64 boundary for a shared
-    CUDA Graph), positions ``[T, T_PAD)`` are zero-filled directly inside the same
+    When ``T_PAD > T`` (or ``HAS_REAL_LEN`` supplies a runtime device scalar ``t_real <= T_PAD``),
+    positions ``[t_real, T_PAD)`` are zero-filled directly inside the same
     pass: ``g=0, beta=0, q=k=v=0`` is an exact mathematical identity for the GDN
     state recurrence (``h_t = exp(0)*h_{t-1} + 0 = h_{t-1}``).
     """
@@ -118,8 +119,9 @@ def _fused_conv1d_preprocess_gva_kernel(
     pid_h = tl.program_id(1)
     pid_b = tl.program_id(2).to(tl.int64)
 
+    t_limit = tl.load(REAL_LEN_PTR) if HAS_REAL_LEN else T
     t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
-    t_mask = t_offs < T
+    t_mask = t_offs < t_limit
     pad_mask = t_offs < T_PAD
     d_offs = tl.arange(0, D)
     c_offs = (pid_h * D + d_offs).to(tl.int64)
@@ -207,6 +209,42 @@ def _fused_conv1d_preprocess_gva_kernel(
         )
 
 
+@triton.jit
+def _update_conv_state_tail_kernel(
+    QKV, CONV_STATE, REAL_LEN_PTR,
+    s_qkv_b, s_qkv_t, s_qkv_c,
+    s_cs_b, s_cs_c, s_cs_k,
+    CHANNELS,
+    KEEP: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Graph-safe conv_state tail update reading the runtime valid token count from REAL_LEN_PTR."""
+    pid_c = tl.program_id(0)
+    pid_b = tl.program_id(1).to(tl.int64)
+    c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < CHANNELS
+    t_real = tl.load(REAL_LEN_PTR).to(tl.int64)
+
+    qkv_base = QKV + pid_b * s_qkv_b + c_offs.to(tl.int64) * s_qkv_c
+    cs_base = CONV_STATE + pid_b * s_cs_b + c_offs.to(tl.int64) * s_cs_c
+
+    for k in tl.static_range(KEEP):
+        src_t = t_real - KEEP + k
+        from_qkv = src_t >= 0
+        q_val = tl.load(
+            qkv_base + tl.maximum(src_t, 0) * s_qkv_t,
+            mask=c_mask & from_qkv,
+            other=0.0,
+        )
+        old_k = tl.maximum(src_t + KEEP, 0)
+        c_val = tl.load(
+            cs_base + old_k * s_cs_k,
+            mask=c_mask & (~from_qkv),
+            other=0.0,
+        )
+        tl.store(cs_base + k * s_cs_k, tl.where(from_qkv, q_val, c_val), mask=c_mask)
+
+
 def gdn_conv1d_preprocess_prefill(
     qkv: torch.Tensor,
     conv_w: torch.Tensor,
@@ -221,12 +259,16 @@ def gdn_conv1d_preprocess_prefill(
     dim: int,
     eps: float = 1e-6,
     out: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    real_len_dev: torch.Tensor | None = None,
 ):
     """Fused GDN prefill conv1d + SiLU + state update + Q/K L2-norm + contiguous V + g/beta.
 
     When ``out=(qo, ko, vo, g, beta)`` is provided (e.g. static input buffers of a
     shared FLA CUDA Graph with length ``T_pad >= T``), writes directly into those
-    buffers and zero-pads ``[T, T_pad)`` in the same kernel pass.
+    buffers and zero-pads ``[T, T_pad)`` in the same kernel pass. When ``real_len_dev``
+    (1-element int32 CUDA scalar ``<= length``) is supplied inside a bucket-padded
+    full-model Prefill CUDA Graph, tokens ``[real_len_dev, t_pad)`` emit exact identity
+    zeros and ``conv_state`` commits the tail ending at ``real_len_dev``.
     """
     batch, length, channels = qkv.shape
     ratio = hv // hk
@@ -247,12 +289,13 @@ def gdn_conv1d_preprocess_prefill(
         g = torch.empty((batch, length, hv), dtype=torch.bfloat16, device=qkv.device)
         beta = torch.empty_like(g)
 
+    has_real_len = real_len_dev is not None
     block_t = 16
     grid = (triton.cdiv(t_pad, block_t), 2 * hk + hv, batch)
     _fused_conv1d_preprocess_gva_kernel[grid](
         qkv, w2d, conv_state, b, a, A_log, dt,
         qo, ko, vo, g, beta,
-        length, t_pad,
+        length, t_pad, real_len_dev if has_real_len else qkv,
         qkv.stride(0), qkv.stride(1), qkv.stride(2),
         w2d.stride(0), w2d.stride(1),
         conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
@@ -260,19 +303,29 @@ def gdn_conv1d_preprocess_prefill(
         a.stride(0), a.stride(1), a.stride(2),
         A_log.stride(0), dt.stride(0),
         HK=hk, HV=hv, D=dim, RATIO=ratio, WIDTH=width, EPS=eps,
-        BLOCK_T=block_t, num_warps=4,
+        BLOCK_T=block_t, HAS_REAL_LEN=has_real_len, num_warps=4,
     )
     keep = width - 1
-    qkv_t = qkv.transpose(1, 2)
-    if length >= keep:
-        conv_state.copy_(qkv_t[:, :, -keep:])
-    else:
-        conv_state.copy_(torch.cat([conv_state[:, :, length:], qkv_t], dim=-1))
+    if keep > 0:
+        if has_real_len:
+            block_c = 256
+            _update_conv_state_tail_kernel[(triton.cdiv(channels, block_c), batch)](
+                qkv, conv_state, real_len_dev,
+                qkv.stride(0), qkv.stride(1), qkv.stride(2),
+                conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
+                channels, KEEP=keep, BLOCK_C=block_c, num_warps=4,
+            )
+        else:
+            qkv_t = qkv.transpose(1, 2)
+            if length >= keep:
+                conv_state.copy_(qkv_t[:, :, -keep:])
+            else:
+                conv_state.copy_(torch.cat([conv_state[:, :, length:], qkv_t], dim=-1))
     return qo, ko, vo, g, beta
 
 
-# ── Shared 1-layer GDN-FLA Prefill CUDA Graph (2-slot LRU by BT=64 bucket) ────
-_GDN_FLA_GRAPH_MAX_SHAPES = 2
+# ── Shared 1-layer GDN-FLA Prefill CUDA Graph (3-slot LRU by BT=64 bucket) ────
+_GDN_FLA_GRAPH_MAX_SHAPES = 3
 _GDN_FLA_GRAPH_CHUNK_ALIGN = 64
 _GDN_FLA_GRAPH_MAX_T_PAD = 1024
 
@@ -297,6 +350,16 @@ _GDN_FLA_GRAPH_FAILED_KEYS: set[tuple] = set()
 def clear_gdn_fla_graph_cache() -> None:
     """Release cached GDN-FLA prefill CUDA graphs and their private memory pools."""
     if _GDN_FLA_GRAPH_CACHE:
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+        for entry in list(_GDN_FLA_GRAPH_CACHE.values()):
+            try:
+                entry.graph.reset()
+            except Exception:
+                pass
         _GDN_FLA_GRAPH_CACHE.clear()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -335,9 +398,12 @@ def _get_or_capture_gdn_fla_graph(
     try:
         from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule_fwd
 
-        # Evict oldest slot before capturing so peak VRAM stays capped at 2 slots.
+        # Evict oldest slot before capturing so peak VRAM stays bounded.
         while len(_GDN_FLA_GRAPH_CACHE) >= _GDN_FLA_GRAPH_MAX_SHAPES:
             _, evicted = _GDN_FLA_GRAPH_CACHE.popitem(last=False)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(evicted.q_buf.device)
+            evicted.graph.reset()
             del evicted
             torch.cuda.empty_cache()
 
@@ -407,6 +473,7 @@ def gdn_prefill_gva_fla(
     dim: int,
     eps: float = 1e-6,
     use_graph: bool = True,
+    real_len_dev: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run fused GDN conv1d/preprocess + FLA recurrence via shared 1-layer CUDA Graph.
 
@@ -423,6 +490,7 @@ def gdn_prefill_gva_fla(
     t_pad = _align_gdn_fla_t_pad(length)
     can_graph = (
         use_graph
+        and real_len_dev is None
         and batch == 1
         and qkv.is_cuda
         and qkv.dtype == torch.bfloat16
@@ -448,6 +516,7 @@ def gdn_prefill_gva_fla(
     q, k, v, g, beta = gdn_conv1d_preprocess_prefill(
         qkv, conv_w, conv_state, b, a, A_log, dt,
         hk=hk, hv=hv, dim=dim, eps=eps,
+        real_len_dev=real_len_dev,
     )
     if torch.cuda.is_available() and qkv.is_cuda and torch.cuda.is_current_stream_capturing():
         from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule_fwd

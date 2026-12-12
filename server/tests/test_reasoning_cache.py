@@ -700,6 +700,37 @@ class SashWorkflowTests(_WorkflowHarness, unittest.TestCase):
         self.assertEqual(int(ex.mtp_grammar_in.item()), 0)
         self.assertEqual(int(ex.mtp_grammar_out.item()), 0)
 
+    def test_reasoning_prefix_mtp_trim_reserves_active_headroom(self):
+        # Simulate 15 reasoning turns x 256 MTP entries (= 3840) under small mtp_max_len=4096.
+        self.ex.mtp_max_len = 4096
+        self.ex.mtp_kc = torch.zeros(1, 4096, 1, 4, dtype=torch.float64)
+        self.ex.mtp_vc = torch.zeros(1, 4096, 1, 4, dtype=torch.float64)
+        self.ex.mtp_seq.fill_(3840)
+        self.ex._mtp_seq_cpu = 3840
+        self.state.turn_mtp_counts = [256] * 15
+        self.state.reasoning_prefix_turns = 15
+
+        reserve = self.ns["_mtp_active_reserve"]()
+        self.assertEqual(reserve, 2048)
+        self.assertTrue(self.ns["_trim_reasoning_prefix_mtp"](reserve))
+        self.assertLessEqual(sum(self.state.turn_mtp_counts), 4096 - reserve)
+        self.assertEqual(int(self.ex.mtp_seq.item()), sum(self.state.turn_mtp_counts))
+        # Oldest reasoning MTP spans were dropped; newest spans remain intact.
+        self.assertEqual(self.state.turn_mtp_counts[:7], [0] * 7)
+        self.assertEqual(self.state.turn_mtp_counts[7:], [256] * 8)
+
+        # Under mtp_max_len=8192, 15 * 256 = 3840 fits comfortably with full headroom untouched.
+        self.ex.mtp_max_len = 8192
+        self.ex.mtp_kc = torch.zeros(1, 8192, 1, 4, dtype=torch.float64)
+        self.ex.mtp_vc = torch.zeros(1, 8192, 1, 4, dtype=torch.float64)
+        self.ex.mtp_seq.fill_(3840)
+        self.ex._mtp_seq_cpu = 3840
+        self.state.turn_mtp_counts = [256] * 15
+        reserve_8k = self.ns["_mtp_active_reserve"]()
+        self.assertGreaterEqual(reserve_8k, 2048)
+        self.assertFalse(self.ns["_trim_reasoning_prefix_mtp"](reserve_8k))
+        self.assertEqual(sum(self.state.turn_mtp_counts), 3840)
+
 
 class ReasoningSessionResetTests(_WorkflowHarness, unittest.TestCase):
     """Session-level resets and capacity limits on the real reasoning-mode path."""
