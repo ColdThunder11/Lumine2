@@ -317,6 +317,7 @@ def record_session(
     instruction: str,
     process_name: str | None,
     output_root: Path,
+    category: str = "quest",
     capture_method: str = "window",
     monitor_index: int = 1,
     frame_size: str = "1280x720",
@@ -344,6 +345,7 @@ def record_session(
 
     print(f"[Recorder] Session directory : {session_dir.resolve()}", flush=True)
     print(f"[Recorder] Game / Process    : {game} / {process_name or '(foreground)'}", flush=True)
+    print(f"[Recorder] Category          : {category}", flush=True)
     print(f"[Recorder] Instruction       : {instruction}", flush=True)
     print("[Recorder] Hotkeys           : Ctrl+F12 暂停/恢复 | Ctrl+F9 标记关键片段 | Ctrl+C 停止并保存", flush=True)
 
@@ -555,6 +557,7 @@ def record_session(
         meta = {
             "schema_version": 2,
             "game": game,
+            "category": category,
             "process_name": process_name,
             "instruction": instruction,
             "obs_fps": OBS_FPS,

@@ -14,6 +14,14 @@ from lumine2_client.model.frame_size import DEFAULT_FRAME_SIZE, parse_frame_size
 from lumine2_client.recorder.capture_session import record_session, verify_session
 
 
+SESSION_CATEGORIES = ("quest", "explore", "recovery")
+
+_DEFAULT_CATEGORY_INSTRUCTIONS = {
+    "explore": "严禁推进任何主线或支线任务，忽略屏幕上的任务栏和任务标点。专注大世界地图探索：主动寻找并开启附近的宝箱、收集物、未点亮的传送锚点和解谜机关，必要时打开地图查看探索度并传送到未探索区域。",
+    "recovery": "推进当前目标；当遇到墙体、死胡同、岩壁夹道或高低差地形受阻时，果断脱离卡点、大幅转身撤出死角后再绕路或利用地图传送脱困。",
+}
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Record synchronized 5 Hz game frames and 30 Hz human keyboard/mouse inputs for Lumine 2 LoRA post-training."
@@ -22,6 +30,8 @@ def parse_args(argv=None):
                         help="Verify an existing recorded session directory instead of recording")
     parser.add_argument("--game", help="Game prompt name in prompts/games/ (omit to choose interactively)")
     parser.add_argument("--instruction", help="Task goal label for this recording session")
+    parser.add_argument("--category", choices=SESSION_CATEGORIES, default="quest",
+                        help="Session data category for post-training alignment: quest, explore, or recovery (default: %(default)s)")
     parser.add_argument("--process-name", help="Game executable name (defaults to config.json games.<game>.process_name)")
     parser.add_argument("--output-dir", type=Path, default=Path("../datasets"),
                         help="Output root directory for recorded sessions (default: ../datasets)")
@@ -77,7 +87,8 @@ def main(argv=None) -> int:
     select_game(args, games)
     cfg = read_config(args.config, games)
     gcfg = cfg.get("games", {}).get(args.game, {})
-    instruction = (args.instruction or gcfg.get("instruction") or cfg["default_instruction"]).strip()
+    default_instr = _DEFAULT_CATEGORY_INSTRUCTIONS.get(args.category) or gcfg.get("instruction") or cfg["default_instruction"]
+    instruction = (args.instruction or default_instr).strip()
     process_name = (args.process_name or gcfg.get("process_name") or "").strip() or None
     if args.mouse_scale is not None:
         mouse_scale = args._mouse_scale_parsed
@@ -88,6 +99,7 @@ def main(argv=None) -> int:
     session_dir = record_session(
         game=args.game,
         instruction=instruction,
+        category=args.category,
         process_name=process_name,
         output_root=args.output_dir,
         capture_method=args.capture_method,

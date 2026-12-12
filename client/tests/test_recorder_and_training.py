@@ -942,6 +942,170 @@ class TestTrainingPipeline(unittest.TestCase):
             ]
             ast.parse("\n".join(lines), filename=f"Lumine2_Colab_LoRA_SFT_cell_{ci}.py")
 
+    def test_manual_thoughts_drop_ranges_categories_and_annotator_roundtrip(self):
+        from unittest import mock
+        import annotate_thoughts
+        from lumine2_client.recorder import cli as rec_cli
+
+        parsed = rec_cli.parse_args(["--game", "wuthering_waves_cn", "--category", "recovery"])
+        self.assertEqual(parsed.category, "recovery")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            datasets_dir = root / "datasets"
+            out_dir = root / "prepared"
+            sdir = datasets_dir / "wuthering_waves_cn" / "ww_recovery_01"
+            (sdir / "frames").mkdir(parents=True)
+
+            img = np.full((72, 128, 3), 120, dtype=np.uint8)
+            _, jpg = cv2.imencode(".jpg", img)
+            jpg_bytes = jpg.tobytes()
+
+            events = []
+            for i in range(25):
+                frel = f"frames/{i:06d}.jpg"
+                (sdir / frel).write_bytes(jpg_bytes)
+                slices = [["X"]] * 6 if i == 14 else [["W"]] * 6
+                dx = 500 if i == 15 else 15
+                events.append({
+                    "step": i, "ts": 100.0 + i * 0.2, "frame": frel,
+                    "instruction": "推进游戏主线剧情",
+                    "dx": dx, "dy": 0, "wheel": 0, "slices": slices,
+                    "action_text": format_action_string(dx, 0, 0, slices),
+                    "bookmark": (i == 14),
+                })
+            (sdir / "meta.json").write_text(
+                json.dumps({"game": "wuthering_waves_cn", "category": "quest", "total_steps": 25}),
+                encoding="utf-8",
+            )
+            (sdir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+            # Use annotate_thoughts web backend helpers to save manual_thoughts.json
+            sessions = annotate_thoughts.list_sessions(datasets_dir)
+            self.assertEqual(len(sessions), 1)
+            rel_id = sessions[0]["id"]
+
+            manual_text = "前方岩壁死角封死，先按X松墙并大幅转身180度向后撤出夹道，到开阔处再绕行。"
+            save_res = annotate_thoughts.save_session_annotations(
+                datasets_dir,
+                rel_id,
+                {
+                    "category": "recovery",
+                    "instruction": "死胡同脱困并绕路前进",
+                    "drop_ranges": [[7, 11]],  # drop stuck-fidgeting frames 7..11, splitting into 0..6 & 12..24
+                    "thoughts": {
+                        "0": "SKIP",            # suppress auto-pivot at step 0
+                        "14": manual_text,      # force manual recovery thought at step 14
+                    },
+                },
+            )
+            self.assertEqual(save_res["thoughts_count"], 1)
+            self.assertEqual(save_res["skips_count"], 1)
+            self.assertEqual(save_res["drop_ranges_count"], 1)
+
+            reloaded = annotate_thoughts.load_session_payload(datasets_dir, rel_id)
+            self.assertEqual(reloaded["category"], "recovery")
+            self.assertEqual(reloaded["instruction"], "死胡同脱困并绕路前进")
+            self.assertEqual(reloaded["thoughts"]["14"], manual_text)
+            self.assertEqual(reloaded["thoughts"]["0"], "SKIP")
+
+            # Pre-seed a conflicting thought_cache entry for step 14 to prove manual_thoughts.json wins even with --force-resynth.
+            out_dir.mkdir(parents=True)
+            (out_dir / "thought_cache.jsonl").write_text(
+                json.dumps({"key": "ww_recovery_01:14", "thought": "旧的自动缓存思考，不应覆盖手动标注"}) + "\n",
+                encoding="utf-8",
+            )
+
+            rc = prepare_dataset.main([
+                "--datasets-dir", str(datasets_dir),
+                "--output-dir", str(out_dir),
+                "--val-ratio", "0",
+                "--manual-only-categories", "recovery",
+            ])
+            self.assertEqual(rc, 0)
+            stats = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+            self.assertEqual(stats["human_episodes"], 2)  # split cleanly across drop_ranges 7..11!
+            self.assertEqual(stats["cleaning"]["dropped_manual_ranges"], 5)
+            self.assertEqual(stats["manual_thoughts_applied"], 1)
+            self.assertEqual(stats["manual_skips_applied"], 1)
+            self.assertEqual(stats["categories"], {"recovery": 20})
+
+            rows = [json.loads(l) for l in (out_dir / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            by_id = {r["id"]: r for r in rows}
+            # Steps 7..11 must be absent.
+            for dropped_s in range(7, 12):
+                self.assertFalse(any(k.endswith(f"_s{dropped_s}") for k in by_id))
+            # Step 0 must have no thought (manual SKIP).
+            row0 = next(r for k, r in by_id.items() if k.endswith("_s0"))
+            self.assertFalse(row0["has_thought"])
+            self.assertEqual(row0["instruction"], "死胡同脱困并绕路前进")
+            # Step 14 must have our exact manual recovery thought.
+            row14 = next(r for k, r in by_id.items() if k.endswith("_s14"))
+            self.assertTrue(row14["has_thought"])
+            self.assertIn(f"<|thought_start|>{manual_text}<|thought_end|>", row14["target"])
+
+            # Verify WebUI loads thought_cache.jsonl AND supports on-demand single-frame Teacher synthesis.
+            cache_file = out_dir / "thought_cache.jsonl"
+            tcache = annotate_thoughts.load_teacher_cache([cache_file])
+            payload_with_cache = annotate_thoughts.load_session_payload(
+                datasets_dir, rel_id, teacher_cache=tcache, synth_configured=True, synth_model="test-teacher",
+            )
+            self.assertEqual(payload_with_cache["teacher_thoughts"]["14"], "旧的自动缓存思考，不应覆盖手动标注")
+            self.assertEqual(payload_with_cache["thoughts"]["14"], manual_text)
+
+            captured_kwargs = {}
+            def _fake_synth(**kwargs):
+                captured_kwargs.update(kwargs)
+                return "我正面对围墙死角无法前进，先按X松墙并大幅转身撤离到开阔通道再继续绕路。"
+
+            with mock.patch.object(annotate_thoughts, "_synthesize_thought_via_api", side_effect=_fake_synth):
+                synth_res = annotate_thoughts.synthesize_single_step(
+                    datasets_dir=datasets_dir,
+                    rel_session=rel_id,
+                    step_id=20,
+                    api_url="https://example.invalid/v1/responses",
+                    model="test-teacher",
+                    api_key="sk-test",
+                    category="recovery",
+                    instruction="死胡同脱困并绕路前进",
+                    extra_hint="强调转身撤离",
+                    teacher_cache=tcache,
+                    write_cache_path=cache_file,
+                )
+            self.assertEqual(synth_res["step"], 20)
+            self.assertIn("大幅转身撤离", synth_res["thought"])
+            self.assertEqual(captured_kwargs["category"], "recovery")
+            self.assertEqual(captured_kwargs["extra_hint"], "强调转身撤离")
+            self.assertEqual(captured_kwargs["prev_thought"], manual_text)
+            self.assertEqual(tcache["ww_recovery_01:20"], synth_res["thought"])
+            reloaded_cache = annotate_thoughts.load_teacher_cache([cache_file])
+            self.assertEqual(reloaded_cache["ww_recovery_01:20"], synth_res["thought"])
+
+            # Verify mild category oversampling (fractional 1.5x + 2.0x) and causal-conv1d-aware grad_ckpt_ratio.
+            factors = train_lora.parse_category_oversample("explore=1.5,recovery=2.0,quest=1.0")
+            self.assertEqual(factors, {"explore": 1.5, "recovery": 2.0})
+            sample_rows = [
+                {"id": f"q{i}", "category": "quest", "supervised_thought_count": 0} for i in range(10)
+            ] + [
+                {"id": f"e{i}", "category": "explore", "supervised_thought_count": 1 if i == 0 else 0} for i in range(4)
+            ] + [
+                {"id": f"r{i}", "category": "recovery", "supervised_thought_count": 0} for i in range(3)
+            ]
+            over = train_lora.oversample_category_rows(sample_rows, factors, seed=42)
+            # quest=10 (unchanged), explore=4 + 2 (1.5x), recovery=3 + 3 (2.0x) -> total 22
+            self.assertEqual(len(over), 22)
+            self.assertEqual(sum(1 for r in over if r["category"] == "quest"), 10)
+            self.assertEqual(sum(1 for r in over if r["category"] == "explore"), 6)
+            self.assertEqual(sum(1 for r in over if r["category"] == "recovery"), 6)
+            # Thought-bearing explore row e0 is included in the fractional extra half.
+            self.assertEqual(sum(1 for r in over if r["id"] == "e0"), 2)
+
+            self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=95.0, has_causal_conv1d=True), 0.50)
+            self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=95.0, has_causal_conv1d=False), 0.65)
+            self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=80.0, has_causal_conv1d=True), 0.65)
+            self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=80.0, has_causal_conv1d=False), 0.75)
+            self.assertEqual(train_lora.resolve_grad_ckpt_ratio("auto", vram_gib=40.0, has_causal_conv1d=True), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
